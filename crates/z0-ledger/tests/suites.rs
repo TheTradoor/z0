@@ -1,0 +1,182 @@
+//! Payment proof suites (AG-1, DESIGN 15 of payment-air, phase 0).
+//!
+//! * Stored encoding: `tests/fixtures/pre_suites_chain.bin` holds a chain whose payments all use
+//!   the default suite, written by `tests/fixtures/gen_presuites.rs.txt` (run as a test with
+//!   `Z0_PRESUITES_OUT`). It was regenerated on 2026-11-30 when the hash domains got their final
+//!   names, so it now pins the encoding from that day on (docs/history.md). Every body
+//!   re-encodes to the same bytes, every block id is unchanged, the chain replays to the same
+//!   state digest, and the stored journal file opens and recovers.
+//! * Suites: a non-default suite changes the block id and the body bytes, round-trips through
+//!   the journal encoding, is refused when unregistered or outside its window, and a proof fact
+//!   of one suite is never reused for another.
+
+#[path = "suite_fixture/mod.rs"]
+mod suite_fixture;
+
+use suite_fixture::*;
+use z0_ledger::{
+    block_id, decode_body, encode_body, BlockBody, DurableLedger, Ledger, LedgerError, PaymentReject, PaymentSuite, PaymentTx,
+    DEFAULT_PROOF_SUITE,
+};
+
+fn fixture() -> Fixture {
+    decode_fixture(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pre_suites_chain.bin")).unwrap())
+}
+
+fn ledger() -> Ledger {
+    let mut l = Ledger::new(params(), [0; 64], Box::new(BoundVerifier(SUITE1_TAG)), Box::new(AcceptRewards));
+    l.set_finality_depth(Some(0)).unwrap();
+    l
+}
+
+#[test]
+fn pre_suite_blocks_keep_bytes_ids_and_state() {
+    let f = fixture();
+    assert!(f.blocks.iter().any(|b| !decode_body(&b.body).unwrap().payments.is_empty()), "fixture has payments");
+    let mut l = ledger();
+    for (k, b) in f.blocks.iter().enumerate() {
+        let body = decode_body(&b.body).expect("old body decodes");
+        assert!(body.payments.iter().all(|t| t.proof_suite == DEFAULT_PROOF_SUITE));
+        assert_eq!(encode_body(&body), b.body, "block {k}: body bytes unchanged");
+        assert_eq!(block_id(&b.parent, b.height, &body), b.id, "block {k}: block id unchanged");
+        let (id, _) = l.accept_block(b.parent, body).expect("old block replays");
+        assert_eq!(id, b.id);
+        if b.height == f.finalize {
+            l.finalize(f.finalize).unwrap();
+        }
+    }
+    assert_eq!(l.state_digest(), f.state_digest, "same state after replay");
+}
+
+#[test]
+fn pre_suite_journal_recovers() {
+    let f = fixture();
+    let dir = std::env::temp_dir().join(format!("z0-suites-journal-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ledger.journal");
+    std::fs::write(&path, &f.journal).unwrap();
+    let (dl, _) = DurableLedger::open_configured(&path, ledger()).expect("old journal opens");
+    assert_eq!(dl.ledger().tip_id(), f.blocks.last().unwrap().id);
+    assert_eq!(dl.ledger().state_digest(), f.state_digest);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+const SUITE2_TAG: &[u8] = b"z0.ledger.test-proof.suite-2";
+
+/// Funded ledger (block 1 with rewards, finalized) and its anchor.
+fn funded(mut l: Ledger) -> (Ledger, [u8; 64]) {
+    let g = l.genesis_id();
+    l.accept_block(g, BlockBody { header_commitment: header(1), reward_outputs: vec![[1; 64], [2; 64]], payments: vec![], reward_openings: vec![] }).unwrap();
+    l.finalize(1).unwrap();
+    let a = l.note_root_at(1).unwrap();
+    (l, a)
+}
+
+fn pay(l: &Ledger, anchor: [u8; 64], n: u8, out: u8, tag: &[u8], suite: u16) -> PaymentTx {
+    let st = statement(anchor, &[nul(n)], &[[out; 64]], 3);
+    let proof = bound_proof(tag, &st, &l.expected_context(anchor));
+    PaymentTx { statement: st, proof, reference_height: l.tip_height(), proof_suite: suite }
+}
+
+fn body(n: u64, payments: Vec<PaymentTx>) -> BlockBody {
+    BlockBody { header_commitment: header(n), reward_outputs: vec![], payments, reward_openings: vec![] }
+}
+
+fn with_suite2(activation: u64, sunset: Option<u64>) -> Ledger {
+    let mut l = ledger();
+    l.set_payment_suites(vec![
+        PaymentSuite { suite: 1, protocol_version: PROTOCOL, activation_height: 0, sunset_height: None, verifier: Box::new(BoundVerifier(SUITE1_TAG)) },
+        PaymentSuite { suite: 2, protocol_version: PROTOCOL, activation_height: activation, sunset_height: sunset, verifier: Box::new(BoundVerifier(SUITE2_TAG)) },
+    ])
+    .unwrap();
+    l
+}
+
+#[test]
+fn suite_changes_id_and_round_trips() {
+    let (l, a) = funded(with_suite2(0, None));
+    let p1 = pay(&l, a, 1, 10, SUITE1_TAG, 1);
+    let mut p2 = p1.clone();
+    p2.proof_suite = 2;
+    let parent = l.tip_id();
+    let b1 = body(2, vec![p1.clone(), p1.clone()]);
+    let b2 = body(2, vec![p1.clone(), p2.clone()]);
+    assert_ne!(block_id(&parent, 2, &b1), block_id(&parent, 2, &b2), "suite bound into the block id");
+    assert_ne!(encode_body(&b1), encode_body(&b2));
+    let back = decode_body(&encode_body(&b2)).unwrap();
+    assert_eq!(back, b2, "suite section round-trips");
+    // non-canonical suite sections are refused: an explicit default suite, or a bad index
+    let mut bytes = encode_body(&b1);
+    bytes.extend_from_slice(&u32::MAX.to_be_bytes());
+    bytes.extend_from_slice(&1u32.to_be_bytes());
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes.extend_from_slice(&1u16.to_be_bytes());
+    assert!(decode_body(&bytes).is_none(), "default suite listed");
+    let mut bytes = encode_body(&b1);
+    bytes.extend_from_slice(&u32::MAX.to_be_bytes());
+    bytes.extend_from_slice(&1u32.to_be_bytes());
+    bytes.extend_from_slice(&5u32.to_be_bytes());
+    bytes.extend_from_slice(&2u16.to_be_bytes());
+    assert!(decode_body(&bytes).is_none(), "index out of range");
+}
+
+fn reason(r: Result<impl std::fmt::Debug, LedgerError>) -> PaymentReject {
+    match r {
+        Err(LedgerError::Payment { reason, .. }) => reason,
+        other => panic!("expected a payment rejection, got {other:?}"),
+    }
+}
+
+#[test]
+fn suites_are_routed_and_windowed() {
+    // unregistered suite
+    let (mut l, a) = funded(ledger());
+    let p = pay(&l, a, 1, 10, SUITE2_TAG, 2);
+    let tip = l.tip_id();
+    assert_eq!(reason(l.accept_block(tip, body(2, vec![p]))), PaymentReject::UnknownProofSuite);
+
+    // suite 2 active from height 3: refused at 2, accepted at 3; its proof is checked by its own verifier
+    let (mut l, a) = funded(with_suite2(3, Some(5)));
+    let tip = l.tip_id();
+    let p = pay(&l, a, 1, 10, SUITE2_TAG, 2);
+    assert_eq!(reason(l.accept_block(tip, body(2, vec![p]))), PaymentReject::UnknownProofSuite, "before activation");
+    let (b2, _) = l.accept_block(tip, body(2, vec![])).unwrap();
+    let p = pay(&l, a, 1, 10, SUITE2_TAG, 2);
+    let wrong = pay(&l, a, 1, 10, SUITE1_TAG, 2);
+    assert!(matches!(reason(l.accept_block(b2, body(3, vec![wrong]))), PaymentReject::Proof(_)), "suite 2 verifier");
+    let (b3, _) = l.accept_block(b2, body(3, vec![p])).unwrap();
+    // a suite-1 proof stays valid next to it
+    let q = pay(&l, a, 2, 11, SUITE1_TAG, 1);
+    let (b4, _) = l.accept_block(b3, body(4, vec![q])).unwrap();
+    // sunset at 5
+    let p = pay(&l, a, 3, 12, SUITE2_TAG, 2);
+    assert_eq!(reason(l.accept_block(b4, body(5, vec![p]))), PaymentReject::UnknownProofSuite, "after sunset");
+}
+
+#[test]
+fn proof_fact_is_per_suite() {
+    // the same (statement, proof, context) accepted under suite 1 is not reused for suite 2,
+    // whose verifier refuses it
+    let (mut l, a) = funded(with_suite2(0, None));
+    let p1 = pay(&l, a, 1, 10, SUITE1_TAG, 1);
+    let tip = l.tip_id();
+    // accept on one branch, then try the same bytes as suite 2 on a sibling branch
+    l.accept_block(tip, body(2, vec![p1.clone()])).unwrap();
+    let mut p2 = p1.clone();
+    p2.proof_suite = 2;
+    let mut other = body(2, vec![p2]);
+    other.header_commitment[9] = 1;
+    let (side, _) = l.accept_block(tip, other).unwrap();
+    assert!(matches!(l.reorganize_to(side), Err(LedgerError::Payment { reason: PaymentReject::Proof(_), .. })));
+}
+
+#[test]
+fn registry_rules() {
+    let mut l = ledger();
+    let dup = || PaymentSuite { suite: 2, protocol_version: PROTOCOL, activation_height: 0, sunset_height: None, verifier: Box::new(BoundVerifier(SUITE2_TAG)) };
+    assert!(matches!(l.set_payment_suites(vec![dup(), dup()]), Err(LedgerError::InvalidPaymentSuites(_))));
+    let empty = PaymentSuite { suite: 3, protocol_version: PROTOCOL, activation_height: 5, sunset_height: Some(5), verifier: Box::new(BoundVerifier(SUITE2_TAG)) };
+    assert!(matches!(l.set_payment_suites(vec![empty]), Err(LedgerError::InvalidPaymentSuites(_))));
+    let (mut l, _) = funded(ledger());
+    assert_eq!(l.set_payment_suites(vec![dup()]), Err(LedgerError::PaymentSuitesLocked));
+}

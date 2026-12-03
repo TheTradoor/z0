@@ -1,0 +1,58 @@
+[package]
+name = "z0-gpu-pqzk"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Suite PA2-D2-PQZK on the GPU: the gpu/ sources (bench, diff, pa2-prover) built with payment-air feature pqzk against the stark-backend fork (feature zk)"
+
+# Own workspace and lockfile; the sources are ../src (cfg feature `pqzk`). See ../README.md.
+[workspace]
+members = []
+
+[[bin]]
+name = "z0-gpu-pqzk"
+path = "../src/main.rs"
+
+[[bin]]
+name = "pa2-prover"
+path = "../src/bin/pa2-prover.rs"
+
+[[bin]]
+name = "pa2-prover-cuda"
+path = "../src/bin/pa2-prover-cuda.rs"
+
+[dependencies]
+openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk"] }
+openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk"] }
+openvm-cuda-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk"] }
+openvm-cuda-common = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0" }
+p3-keccak-air = { version = "=0.4.3", default-features = false }
+p3-baby-bear = { version = "=0.4.3", default-features = false }
+tracing-subscriber = { version = "=0.3.20", default-features = false, features = ["fmt", "std", "env-filter", "registry"] }
+rand = { version = "0.9", default-features = false, features = ["std_rng"] }
+sha3 = "=0.12.0"
+z0-core = { path = "../../../../crates/z0-core" }
+z0-crypto = { path = "../../../../crates/z0-crypto" }
+z0-relation = { path = "../../../../crates/z0-relation", features = ["prover-input"] }
+payment-air = { path = "../..", features = ["pqzk"] }
+
+[profile.release]
+debug = 1
+
+[features]
+default = ["zeroize-on-free", "pqzk"]
+zeroize-on-free = ["openvm-cuda-common/zeroize-on-free"]
+pqzk = []
+
+[patch."https://github.com/openvm-org/stark-backend.git"]
+openvm-stark-backend = { path = "../../../../stark-backend/crates/stark-backend" }
+openvm-stark-sdk = { path = "../../../../stark-backend/crates/stark-sdk" }
+openvm-cpu-backend = { path = "../../../../stark-backend/crates/cpu-backend" }
+openvm-codec-derive = { path = "../../../../stark-backend/crates/stark-backend/codec-derive" }
+openvm-cuda-backend = { path = "../../../../stark-backend/crates/cuda-backend" }
+openvm-cuda-builder = { path = "../../../../stark-backend/crates/cuda-builder" }
+openvm-cuda-common = { path = "../../../../stark-backend/crates/cuda-common" }
+
+[patch.crates-io]
+p3-monty-31 = { path = "../../../../stark-backend/vendor/p3-monty-31" }
+p3-baby-bear = { path = "../../../../stark-backend/vendor/p3-baby-bear" }

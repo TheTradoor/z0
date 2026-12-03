@@ -1,0 +1,117 @@
+//! Node-side suite verifier: pinned per-shape keys from a manifest, byte-level verification.
+#[path = "common/fixture.rs"]
+mod fixture;
+
+use fixture::{build, build_v, encode, Keys, Opts, PARENT};
+use openvm_stark_backend::{codec::Encode, StarkEngine};
+use payment_air::{
+    engine,
+    payment::{build_payment, KeyMode, DEV_MATURITY},
+    prove_raw,
+    prover::Prover,
+    suite::{encode_vk, note_line, read_suite_manifest, sha3_hex, SuiteVerifier, MANIFEST},
+};
+
+#[test]
+fn pinned_suite_verifies_and_refuses() {
+    let dir = std::env::temp_dir().join(format!("pa2-suite-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let keys = Keys::generate(1, 2);
+    let o = Opts { reward: false, fee: 2, multi_asset: false, skew: 0 };
+    let a = build(&keys, 51, true, o);
+    let b = build(&keys, 52, true, o);
+    let built = build_payment(&a.fields, &a.fields.context, KeyMode::D2).unwrap();
+    let (_, vk) = payment_air::keygen(&engine(20), &built.airs);
+    let bytes = encode_vk(&vk);
+    std::fs::write(dir.join("vk_1x2.bin"), &bytes).unwrap();
+    let manifest = format!("1 2 {} vk_1x2.bin\n", sha3_hex(&bytes));
+    std::fs::write(dir.join(MANIFEST), &manifest).unwrap();
+    let pin = sha3_hex(manifest.as_bytes());
+    assert!(SuiteVerifier::load(&dir, &"0".repeat(128), KeyMode::D2, 20).is_err(), "wrong manifest pin");
+    let s = SuiteVerifier::load(&dir, &pin, KeyMode::D2, 20).expect("suite loads");
+    let proof = prove_raw(&engine(20), built.airs, built.traces).unwrap().encode_to_vec().unwrap();
+    s.verify(&a.fields.statement, &proof, &a.fields.context).expect("valid payment verifies");
+    assert!(s.verify(&b.fields.statement, &proof, &b.fields.context).is_err(), "proof bound to its statement");
+    let mut bad = proof.clone();
+    let k = bad.len() / 2;
+    bad[k] ^= 1;
+    assert!(s.verify(&a.fields.statement, &bad, &a.fields.context).is_err(), "tampered proof");
+    let c = build(&Keys::generate(2, 2), 53, true, o);
+    assert!(s.verify(&c.fields.statement, &proof, &c.fields.context).unwrap_err().contains("no pinned key"), "shape outside the manifest");
+    // a key file that differs from its manifest digest
+    std::fs::write(dir.join("vk_1x2.bin"), &bytes[..bytes.len() - 1]).unwrap();
+    assert!(SuiteVerifier::load(&dir, &pin, KeyMode::D2, 20).is_err());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn manifest_note_line() {
+    // the `note 3` line: once, after the maturity line and before the shapes; no line is version 2
+    let dir = std::env::temp_dir().join(format!("pa2-manifest-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let read = |text: &str| {
+        std::fs::write(dir.join(MANIFEST), text).unwrap();
+        read_suite_manifest(&dir, &sha3_hex(text.as_bytes()))
+    };
+    let shape = format!("1 2 {} vk_1x2.bin\n", "ab".repeat(64));
+    let m = read(&shape).unwrap();
+    assert_eq!((m.maturity, m.note_version, m.entries.len()), (DEV_MATURITY, 2, 1));
+    let m = read(&format!("note 3\n{shape}")).unwrap();
+    assert_eq!((m.maturity, m.note_version), (DEV_MATURITY, 3));
+    let m = read(&format!("maturity 20160\nnote 3\n{shape}{shape}")).unwrap();
+    assert_eq!((m.maturity, m.note_version, m.entries.len()), (20_160, 3, 2));
+    for bad in [
+        format!("note 2\n{shape}"),
+        format!("note 4\n{shape}"),
+        format!("note 03\n{shape}"),
+        format!("note 3 x\n{shape}"),
+        format!("note\n{shape}"),
+        format!("note 3\nnote 3\n{shape}"),
+        format!("{shape}note 3\n"),
+        format!("note 3\nmaturity 20160\n{shape}"),
+        "note 3\n".to_string(),
+    ] {
+        assert!(read(&bad).is_err(), "{bad:?}");
+    }
+    assert_eq!((note_line(2), note_line(3).as_deref()), (None, Some("note 3\n")));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn pinned_suite_of_note_version_3() {
+    // a d2 suite whose manifest says `note 3`: the wallet prover and the node verifier both take
+    // the note version from the pinned manifest
+    let root = std::env::temp_dir().join(format!("pa2-suite-v3-{}", std::process::id()));
+    let (dir, cache) = (root.join("keys"), root.join("cache"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let keys = Keys::generate(1, 2);
+    let o = Opts { reward: false, fee: 2, multi_asset: false, skew: 0 };
+    let a = build_v(&keys, 54, true, o, DEV_MATURITY, PARENT, 3);
+    let built = build_payment(&a.fields, &a.fields.context, KeyMode::D2).unwrap();
+    assert_eq!(built.note_version, 3);
+    let (_, vk) = payment_air::keygen(&engine(20), &built.airs);
+    drop(built);
+    let bytes = encode_vk(&vk);
+    std::fs::write(dir.join("vk_1x2.bin"), &bytes).unwrap();
+    let line = format!("1 2 {} vk_1x2.bin\n", sha3_hex(&bytes));
+    let manifest = format!("note 3\n{line}");
+    std::fs::write(dir.join(MANIFEST), &manifest).unwrap();
+    let pin = sha3_hex(manifest.as_bytes());
+    let s = SuiteVerifier::load(&dir, &pin, KeyMode::D2, 20).expect("suite loads");
+    assert_eq!(s.note_version, 3);
+    let p = Prover { keys: dir.clone(), manifest_sha3_512: pin.clone(), mode: KeyMode::D2, cache, log_stacked_height: 20 };
+    let proof = p.prove(&encode(&a.fields), &a.fields.context, &mut |_| {}).expect("the prover proves version 3 notes");
+    s.verify(&a.fields.statement, &proof, &a.fields.context).expect("valid payment verifies");
+    // the prover of this suite refuses an input with version 2 openings
+    let b = build(&keys, 55, true, o);
+    let refused = p.prove(&encode(&b.fields), &b.fields.context, &mut |_| {}).unwrap_err();
+    assert!(refused.contains("version 3"), "{refused}");
+    assert!(s.verify(&b.fields.statement, &proof, &b.fields.context).is_err());
+    // the same key file under a manifest without the line is a version 2 suite: it takes neither
+    std::fs::write(dir.join(MANIFEST), &line).unwrap();
+    if let Ok(s2) = SuiteVerifier::load(&dir, &sha3_hex(line.as_bytes()), KeyMode::D2, 20) {
+        assert_eq!(s2.note_version, 2);
+        assert!(s2.verify(&a.fields.statement, &proof, &a.fields.context).is_err());
+    }
+    std::fs::remove_dir_all(&root).ok();
+}

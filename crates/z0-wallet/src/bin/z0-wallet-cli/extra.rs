@@ -1,0 +1,276 @@
+//! `z0-wallet` commands for the recovery phrase, subaddresses, payment proofs, view keys and
+//! watch-only wallets (kept apart from the main command file).
+
+use std::path::{Path, PathBuf};
+
+use clap::Subcommand;
+use zeroize::Zeroizing;
+
+use z0_wallet::store::{refuse_existing, write_private};
+use z0_wallet::viewkey::{ViewKey, ViewLevel};
+use z0_wallet::{format_amount, payproof, receive::receive_watch, sync, transfers, KdfParams, Wallet, WalletError};
+
+use super::{open, passphrase, report_migration, Cli, FormOpts, NodeOpts};
+
+#[derive(Subcommand)]
+pub enum Extra {
+    /// Show the 24-word recovery phrase again (needs the passphrase; wallets made before
+    /// phrases existed, or with --no-phrase, have none).
+    ShowPhrase,
+    /// Derive a new subaddress (one per customer or per payer). Needs the passphrase to unseal
+    /// the keys, or a watch-only wallet with a full view key.
+    NewAddress {
+        /// Label kept in the wallet file (customer id, purpose).
+        #[arg(long, default_value = "")]
+        label: String,
+    },
+    /// List the primary address and all subaddresses with their balances.
+    Addresses {
+        /// Print the full addresses instead of their short form.
+        #[arg(long)]
+        full: bool,
+    },
+    /// Incoming and outgoing transfers per address.
+    Transfers {
+        #[arg(long)]
+        min_height: Option<u64>,
+        /// Only incoming.
+        #[arg(long = "in", conflicts_with = "outgoing")]
+        incoming: bool,
+        /// Only outgoing.
+        #[arg(long = "out")]
+        outgoing: bool,
+    },
+    /// Make a payment proof (z0pay1...) for a received note (by commitment) or a sent payment
+    /// (by payment id or recipient output commitment).
+    ProvePayment {
+        #[command(flatten)]
+        node: NodeOpts,
+        /// Note commitment or payment id (hex).
+        what: String,
+    },
+    /// Verify a payment proof against the node (does not need a wallet file).
+    VerifyPayment {
+        #[command(flatten)]
+        node: NodeOpts,
+        /// The proof string, or @file to read it from a file.
+        proof: String,
+        /// Also require that it pays this address.
+        #[arg(long)]
+        address: Option<String>,
+    },
+    /// Export a view key file: incoming-only (default) or full (also sees spends and can
+    /// derive subaddresses). It cannot spend, but it is secret: store it like a backup.
+    ExportViewKey {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        full: bool,
+    },
+    /// Create a watch-only wallet file (--wallet) from a view key file.
+    CreateWatch {
+        #[arg(long)]
+        view_key: PathBuf,
+        /// First height to scan.
+        #[arg(long, default_value_t = 0)]
+        birthday: u64,
+    },
+}
+
+fn key_err(e: WalletError) -> WalletError {
+    e
+}
+
+/// `create`: a wallet from a fresh recovery phrase, shown once.
+pub fn create_with_phrase(cli: &Cli, network: &str, birthday: u64, form: &FormOpts) -> Result<Wallet, WalletError> {
+    let pass = passphrase(cli)?;
+    let (mut w, phrase) = form.with(|f| Wallet::create_with_phrase_as(network, pass.as_bytes(), KdfParams::default(), f))?;
+    w.scan_mut().birthday = birthday;
+    w.save_new(&cli.wallet)?;
+    println!("created {} on {}", cli.wallet.display(), w.network());
+    println!("fingerprint: {}", w.fingerprint());
+    println!();
+    println!("RECOVERY PHRASE (24 words). Write it down on paper, in order, and keep it offline.");
+    println!("Anyone who has these words can spend this wallet. They are shown only now");
+    println!("(later: `z0-wallet show-phrase`, which needs the passphrase).");
+    println!();
+    for (i, word) in phrase.split(' ').enumerate() {
+        print!("{:>2}. {:<10}", i + 1, word);
+        if i % 6 == 5 {
+            println!();
+        }
+    }
+    println!();
+    Ok(w)
+}
+
+fn read_phrase(file: &Option<PathBuf>, env: &Option<String>) -> Result<Zeroizing<String>, WalletError> {
+    match (file, env) {
+        (Some(f), _) => Ok(Zeroizing::new(std::fs::read_to_string(f)?)),
+        (None, Some(v)) => std::env::var(v).map(Zeroizing::new).map_err(|_| WalletError::Keys(format!("environment variable {v} is not set"))),
+        (None, None) => Err(WalletError::Format("give --phrase-file or --phrase-env, or --backup with --recovery-key-file".into())),
+    }
+}
+
+/// `restore --phrase-file F | --phrase-env V [--birthday H]`.
+pub fn restore_from_phrase(cli: &Cli, network: &str, file: &Option<PathBuf>, env: &Option<String>, birthday: u64, form: &FormOpts) -> Result<(), WalletError> {
+    refuse_existing(&cli.wallet)?;
+    let phrase = read_phrase(file, env)?;
+    let pass = passphrase(cli)?;
+    let w = form.with(|f| Wallet::restore_from_phrase_as(network, &phrase, pass.as_bytes(), KdfParams::default(), birthday, f))?;
+    w.save_new(&cli.wallet)?;
+    println!("restored {} on {}; fingerprint {}", cli.wallet.display(), w.network(), w.fingerprint());
+    println!("scanning starts at height {birthday}: run `z0-wallet receive` to find its notes");
+    Ok(())
+}
+
+/// `receive` for a watch-only wallet.
+pub fn receive_watch_only(cli: &Cli, node: &NodeOpts) -> Result<(), WalletError> {
+    let mut w = open(cli)?;
+    let mut rpc = node.connect()?;
+    super::print_sync(&sync(&mut w, &mut rpc)?);
+    let r = receive_watch(&mut w, &mut rpc)?;
+    w.save(&cli.wallet)?;
+    println!("watch-only: {} new payment note(s), {} received", r.new_notes, format_amount(r.received));
+    Ok(())
+}
+
+fn read_arg_or_file(s: &str) -> Result<String, WalletError> {
+    match s.strip_prefix('@') {
+        Some(path) => Ok(std::fs::read_to_string(Path::new(path))?),
+        None => Ok(s.to_string()),
+    }
+}
+
+pub fn run(cli: &Cli, cmd: &Extra) -> Result<(), WalletError> {
+    match cmd {
+        Extra::ShowPhrase => {
+            let pass = passphrase(cli)?;
+            let w = Wallet::open(&cli.wallet, pass.as_bytes())?;
+            report_migration(w.migration_notice());
+            match w.recovery_phrase(pass.as_bytes())? {
+                Some(p) => {
+                    eprintln!("Recovery phrase: anyone who sees these words can spend this wallet.");
+                    for (i, word) in p.split(' ').enumerate() {
+                        println!("{:>2}. {word}", i + 1);
+                    }
+                }
+                None => println!(
+                    "this wallet has no recovery phrase (made before phrases, or with --no-phrase); its keys are random and cannot be shown as words: keep its `backup` files instead"
+                ),
+            }
+        }
+        Extra::NewAddress { label } => {
+            let pass = passphrase(cli)?;
+            let mut w = Wallet::open(&cli.wallet, pass.as_bytes())?;
+            let keys = if w.is_watch_only() { None } else { Some(w.unlock(pass.as_bytes())?) };
+            drop(pass);
+            let e = w.new_address(keys.as_ref(), label).map_err(key_err)?;
+            w.save(&cli.wallet)?;
+            let a = w.address_of(e.index).expect("just added");
+            println!("subaddress {} {}", e.index, if e.label.is_empty() { String::new() } else { format!("({})", e.label) });
+            if w.is_tagged() {
+                println!("a short address: it can be paid once this wallet's address is registered (`send --to self --amount 0 --register`)");
+            }
+            println!("fingerprint: {}", z0_wallet::address::short_form(&a));
+            println!("{a}");
+        }
+        Extra::Addresses { full } => {
+            let w = open(cli)?;
+            let s = w.scan();
+            let mut bal = std::collections::BTreeMap::<u32, u64>::new();
+            for n in s.notes.iter().filter(|n| n.spent_height.is_none()) {
+                *bal.entry(s.address_index(&n.commitment)).or_default() += n.amount;
+            }
+            let show = |i: u32, label: &str| {
+                let a = w.address_of(i).unwrap_or_default();
+                let shown = if *full { a.clone() } else { z0_wallet::address::short_form(&a) };
+                println!("{:>6}  {:>22}  {:<20}  {shown}", i, format_amount(bal.get(&i).copied().unwrap_or(0)), label);
+            };
+            println!("{:>6}  {:>22}  {:<20}  address", "index", "balance", "label");
+            show(0, "primary");
+            for a in w.addresses() {
+                show(a.index, &a.label);
+            }
+        }
+        Extra::Transfers { min_height, incoming, outgoing } => {
+            let w = open(cli)?;
+            let (i, o) = match (incoming, outgoing) {
+                (true, false) => (true, false),
+                (false, true) => (false, true),
+                _ => (true, true),
+            };
+            for t in transfers::list(&w, i, o, min_height.unwrap_or(0)) {
+                println!(
+                    "{:<3} {:>10} {:>22}  sub {:<4} {:>5} conf {:<9} {}",
+                    if t.direction == transfers::Direction::In { "in" } else { "out" },
+                    t.height.map_or("pending".to_string(), |h| h.to_string()),
+                    format_amount(t.amount),
+                    t.address_index,
+                    t.confirmations,
+                    if t.is_final { "final" } else { "not final" },
+                    &t.commitment[..16.min(t.commitment.len())]
+                );
+            }
+        }
+        Extra::ProvePayment { node, what } => {
+            let w = open(cli)?;
+            // Also accept a unique prefix (16+ hex) of a payment id or commitment, as `send` and
+            // `transfers` print them.
+            let what = &{
+                let p = what.to_ascii_lowercase();
+                let s = w.scan();
+                let mut all: Vec<&String> = s.notes.iter().map(|n| &n.commitment).chain(s.sent.iter().flat_map(|x| [&x.id, &x.commitment])).filter(|c| c.starts_with(&p)).collect();
+                all.sort();
+                all.dedup();
+                match all.as_slice() {
+                    [one] if p.len() >= 16 => (*one).clone(),
+                    [_, _, ..] => return Err(WalletError::Format(format!("{p} matches several payments or notes; give more characters"))),
+                    _ => p,
+                }
+            };
+            let proof = if w.scan().notes.iter().any(|n| n.commitment == what.to_ascii_lowercase()) {
+                payproof::prove_received(&w, what)?
+            } else {
+                let mut rpc = node.connect()?;
+                payproof::prove_sent(&w, &mut rpc, what)?
+            };
+            println!("{proof}");
+        }
+        Extra::VerifyPayment { node, proof, address } => {
+            let text = read_arg_or_file(proof)?;
+            let mut rpc = node.connect()?;
+            let v = payproof::verify(&mut rpc, &text, address.as_deref())?;
+            println!("valid payment proof");
+            println!("amount:        {}", format_amount(v.amount));
+            println!("to:            {}", z0_wallet::address::short_form(&v.address));
+            println!("block:         {} ({})", v.height, &v.block_id[..16.min(v.block_id.len())]);
+            println!("confirmations: {}", v.confirmations);
+            println!("final:         {}", if v.is_final { "yes" } else { "no" });
+            println!("commitment:    {}", v.commitment);
+            println!("memo:          none (z0 notes carry no memo)");
+        }
+        Extra::ExportViewKey { out, full } => {
+            refuse_existing(out)?;
+            let level = if *full { ViewLevel::Full } else { ViewLevel::Incoming };
+            let pass = passphrase(cli)?;
+            let w = Wallet::open(&cli.wallet, pass.as_bytes())?;
+            let vk = if w.is_watch_only() {
+                ViewKey::from_watch_wallet(&w, level)?
+            } else {
+                ViewKey::from_wallet(&w, &w.unlock(pass.as_bytes())?, level)?
+            };
+            write_private(out, &vk.to_json())?;
+            println!("{} view key written to {} (cannot spend; keep it secret)", if *full { "full" } else { "incoming-only" }, out.display());
+        }
+        Extra::CreateWatch { view_key, birthday } => {
+            refuse_existing(&cli.wallet)?;
+            let vk = ViewKey::from_json(&Zeroizing::new(std::fs::read(view_key)?))?;
+            let pass = passphrase(cli)?;
+            let w = Wallet::create_watch_only(&vk, pass.as_bytes(), KdfParams::default(), *birthday)?;
+            w.save_new(&cli.wallet)?;
+            println!("watch-only wallet {} on {}; fingerprint {}", cli.wallet.display(), w.network(), w.fingerprint());
+        }
+    }
+    Ok(())
+}

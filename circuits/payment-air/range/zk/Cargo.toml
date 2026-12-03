@@ -1,0 +1,18 @@
+# z0-range-zk: the same sources as z0-range (../src), built against the z0 fork's stark-backend
+# (../../../../stark-backend) instead of upstream v2.1.0, so a binary can link the range
+# checker for both backends (z0d with upstream and zero-knowledge suites).
+[package]
+name = "z0-range-zk"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "z0_range_zk"
+path = "../src/lib.rs"
+
+[dependencies]
+openvm-stark-backend = { path = "../../../../stark-backend/crates/stark-backend", default-features = false, features = ["zk", "shared-preprocessed", "compact-proof"] }
+openvm-circuit-primitives-derive = { path = "../../../../vendor/openvm-circuit-primitives-derive" }
+derive-new = "0.6.0"

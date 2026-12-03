@@ -1,0 +1,21 @@
+[package]
+name = "z0-address"
+description = "z0 address codec (Bech32m over F4Jumble of a RecipientCapability), shared by the wallet and the node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+z0-relation = { path = "../z0-relation" }
+# BLAKE2b with personalization for F4Jumble.
+blake2b_simd = { version = "=1.0.3", default-features = false }
+
+[dev-dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.145"
+hex = "=0.4.3"
+# Reference F4Jumble (librustzcash) to cross-check the implementation.
+f4jumble = "=0.1.1"

@@ -1,0 +1,50 @@
+[package]
+name = "payment-air"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "z0 payment relation v2: dedicated AIRs on openvm-stark-backend v2.1.0"
+
+[dependencies]
+# Same backend tag OpenVM v2.1.0 (commit 05f3b73e) uses. Upstream, not the zk-backend fork:
+# default (100-bit, non-ZK) parameters for now; PQ/ZK parameters come from the fork later.
+openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0" }
+openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0" }
+openvm-cpu-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0" }
+# The Keccak-f[1600] AIR that OpenVM's keccak256 extension wraps (`keccakf_perm`), same pin.
+p3-keccak-air = { version = "=0.4.3", default-features = false }
+p3-poseidon2-air = { version = "=0.4.3", default-features = false }
+# The variable range checker and bitwise lookup, vendored from OpenVM v2.1.0 as z0-range
+# (range/): imported under the old crate name so the sources are unchanged.
+openvm-circuit-primitives = { package = "z0-range", path = "range" }
+tiny-keccak = { version = "2.0.2", features = ["keccak"] }
+rand = { version = "0.9", default-features = false, features = ["std_rng"] }
+eyre = "0.6.12"
+sha3 = "=0.12.0"
+shake = "=0.1.0"
+postcard = { version = "=1.1.3", default-features = false, features = ["alloc"] }
+
+# The relation crates (read-only path dependencies): statement decoding for the verifier entry point.
+z0-relation = { path = "../../crates/z0-relation" }
+z0-crypto = { path = "../../crates/z0-crypto" }
+
+[dev-dependencies]
+# examples/verify_bench (span timings of the verifier)
+tracing-subscriber = { version = "=0.3.20", default-features = false, features = ["fmt", "std", "env-filter"] }
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
+ml-kem = { version = "=0.3.3", default-features = false, features = ["alloc"] }
+z0-crypto = { path = "../../crates/z0-crypto" }
+z0-core = { path = "../../crates/z0-core" }
+# The specification / differential oracle (read-only path dependency; the fixture encoder
+# feature only in tests).
+z0-relation = { path = "../../crates/z0-relation", features = ["prover-input"] }
+
+[features]
+# Suite PA2-D2-PQZK: the z0 fork zk configuration (see src/lib.rs). Build from pqzk/ only.
+pqzk = []
+
+[profile.release]
+debug = 1
+
+[profile.test]
+opt-level = 3

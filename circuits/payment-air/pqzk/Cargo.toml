@@ -1,0 +1,147 @@
+# Build workspace of suite PA2-D2-PQZK: payment-air with feature `pqzk`, the stark-backend git
+# source patched to the z0 fork (../../../stark-backend; mainnet engine format
+# zk = pq128 + hiding-merkle + masking, plus shared-preprocessed and compact-proof),
+# BabyBear^10 from the fork-vendored Plonky3 crates. The default payment-air build (upstream
+# v2.1.0, suites PA2-D2 / PA2-V1) is unaffected.
+#
+# payment-air is not a member of this workspace (its own build must stay upstream), so its test
+# files are declared here as this package's tests (`gen_tests.py` regenerates the list):
+#
+#   CARGO_TARGET_DIR=../target-pqzk cargo test --offline --manifest-path pqzk/Cargo.toml --test payment_air
+#   cargo build --offline --manifest-path pqzk/Cargo.toml -p payment-air --bin pa2-prover
+[package]
+name = "payment-air-pqzk"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+members = []
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+payment-air = { path = "..", features = ["pqzk"] }
+openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed", "compact-proof"] }
+openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "cpu-backend", "shared-preprocessed", "compact-proof"] }
+openvm-cpu-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed"] }
+
+[features]
+# lets the shared test files (../tests) select code for the zk proof format (cfg feature "pqzk")
+default = ["pqzk"]
+pqzk = []
+
+[dev-dependencies]
+# examples/verify_bench (span timings of the verifier)
+tracing-subscriber = { version = "=0.3.20", default-features = false, features = ["fmt", "std", "env-filter"] }
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
+ml-kem = { version = "=0.3.3", default-features = false, features = ["alloc"] }
+z0-crypto = { path = "../../../crates/z0-crypto" }
+z0-core = { path = "../../../crates/z0-core" }
+z0-relation = { path = "../../../crates/z0-relation", features = ["prover-input"] }
+rand = { version = "0.9", default-features = false, features = ["std_rng"] }
+sha3 = "=0.12.0"
+shake = "=0.1.0"
+p3-field = { version = "=0.4.3", default-features = false }
+openvm-circuit-primitives = { package = "z0-range", path = "../range" }
+
+[[test]]
+name = "absent_air"
+path = "../tests/absent_air.rs"
+
+[[test]]
+name = "aes_air"
+path = "../tests/aes_air.rs"
+
+[[test]]
+name = "aes_native"
+path = "../tests/aes_native.rs"
+
+[[test]]
+name = "checks_air"
+path = "../tests/checks_air.rs"
+
+[[test]]
+name = "d2_commit_air"
+path = "../tests/d2_commit_air.rs"
+
+[[test]]
+name = "field_binding"
+path = "../tests/field_binding.rs"
+
+[[test]]
+name = "kem_air"
+path = "../tests/kem_air.rs"
+
+[[test]]
+name = "kem_native"
+path = "../tests/kem_native.rs"
+
+[[test]]
+name = "merkle_air"
+path = "../tests/merkle_air.rs"
+
+[[test]]
+name = "mldsa_air"
+path = "../tests/mldsa_air.rs"
+
+[[test]]
+name = "mldsa_d2"
+path = "../tests/mldsa_d2.rs"
+
+[[test]]
+name = "ntt_air"
+path = "../tests/ntt_air.rs"
+
+[[test]]
+name = "payment_air"
+path = "../tests/payment_air.rs"
+
+[[test]]
+name = "prover"
+path = "../tests/prover.rs"
+
+[[test]]
+name = "sponge_air"
+path = "../tests/sponge_air.rs"
+
+[[test]]
+name = "suite"
+path = "../tests/suite.rs"
+
+[[test]]
+name = "verifier_statement"
+path = "../tests/verifier_statement.rs"
+# end of tests
+
+[[example]]
+name = "export_keys"
+path = "../examples/export_keys.rs"
+
+[[example]]
+name = "make_input"
+path = "../examples/make_input.rs"
+
+[[example]]
+name = "verify_bench"
+path = "../examples/verify_bench.rs"
+
+[patch."https://github.com/openvm-org/stark-backend.git"]
+openvm-stark-backend = { path = "../../../stark-backend/crates/stark-backend" }
+openvm-stark-sdk = { path = "../../../stark-backend/crates/stark-sdk" }
+openvm-cpu-backend = { path = "../../../stark-backend/crates/cpu-backend" }
+openvm-codec-derive = { path = "../../../stark-backend/crates/stark-backend/codec-derive" }
+openvm-cuda-backend = { path = "../../../stark-backend/crates/cuda-backend" }
+openvm-cuda-builder = { path = "../../../stark-backend/crates/cuda-builder" }
+openvm-cuda-common = { path = "../../../stark-backend/crates/cuda-common" }
+
+[patch.crates-io]
+p3-monty-31 = { path = "../../../stark-backend/vendor/p3-monty-31" }
+p3-baby-bear = { path = "../../../stark-backend/vendor/p3-baby-bear" }
+
+[profile.release]
+debug = 1
+
+[profile.test]
+opt-level = 3

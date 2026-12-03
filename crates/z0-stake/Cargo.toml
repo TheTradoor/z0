@@ -1,0 +1,30 @@
+[package]
+name = "z0-stake"
+description = "Transparent local staking relation v2 checks (bond creation, bond exit, attestation and claim) for z0 research"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# This crate is deliberately separate from z0-relation. z0-relation is
+# compiled into the pinned OpenVM payment guest; nothing here may change it.
+
+[dependencies]
+z0-core = { path = "../z0-core" }
+z0-crypto = { path = "../z0-crypto" }
+z0-relation = { path = "../z0-relation" }
+sha3 = { version = "=0.12.0", default-features = false }
+getrandom = { version = "=0.4.3", features = ["sys_rng"] }
+zeroize = { version = "=1.9.1", features = ["alloc"] }
+
+[dev-dependencies]
+# Tests and vector generation use the private fixture encoders.
+z0-stake = { path = ".", features = ["prover-input"] }
+# Cross-checks the claim opening bytes against the ledger's reward opening codec.
+z0-ledger = { path = "../z0-ledger" }
+
+[features]
+# Compiles the explicitly private prover fixture encoders. Off by default.
+prover-input = []

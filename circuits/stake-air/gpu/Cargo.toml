@@ -1,0 +1,19 @@
+[package]
+name = "stake-air-gpu"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "CUDA bench of the stake-air relations (attestation, bond exit, bond creation)"
+
+[[bin]]
+name = "stake-air-gpu"
+path = "main.rs"
+
+[dependencies]
+openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0" }
+openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0" }
+openvm-cuda-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0" }
+stake-air = { path = ".." }
+
+[profile.release]
+debug = 1

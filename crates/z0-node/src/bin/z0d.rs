@@ -1,0 +1,356 @@
+//! z0d: the z0 node.
+//! Usage: z0d [--network main|test|dev] [--proxy host:port] [--public-rpc addr:port
+//!            [--public-rpc-trust-proxy] [--public-rpc-max-request-mib N] [--public-rpc-rate R]]
+//!            [--max-inbound N] [--min-relay-fee ATOMS_PER_MIB]
+//!            [data_dir] [rpc_addr] [p2p_listen_addr] [peer ...]
+//!        z0d genesis --network main|test --premine X --founder1 X --founder2 X --development X
+//!            --pa2-keys DIR --sa2-keys DIR --anchoring FILE [--genesis-time UNIX]
+//!            --governance-key KEY [--governance-threshold N]
+//!            --aux-treasury HEX_SCRIPT|ltc:ADDR|doge:ADDR|dgb:ADDR|xec:ADDR
+//!            --initial-hashrate sha256d=H/s --initial-hashrate scrypt=H/s
+//!            --initial-hashrate qpow=H/s [--data-dir DIR] [--print]
+//!        z0d genesis --network dev --premine X [--name z0-dev...] [--dev-option a,b] [...]
+//! `X` is a z0 address or a hex capability made for that network. Networks with mainnet rules
+//! have note version 3, so `X` is a version 3 capability (`z0-wallet create --note-version 3`),
+//! and the key directories are the note version 3 packages.
+//!
+//! Networks (`z0_node::profile`):
+//! * `main` (the default, `z0-main`) and `test` (`z0-test`) run from `<data_dir>/genesis.json`.
+//!   `z0d genesis` writes it once and prints the genesis id; every node of the network holds
+//!   the identical file, and z0d checks it against the profile at every start. z0d never
+//!   creates or changes it. Initialisation: docs/deployment.md.
+//! * `dev` runs from `<data_dir>/network.json`, created with dev defaults on first start (or
+//!   written by the devnet kit, or by `z0d genesis --network dev` for mainnet rules).
+//!
+//! Defaults: data dir `z0-data`, RPC `127.0.0.1:9930`, P2P `127.0.0.1:9931` (test +10000, dev
+//! +20000).
+//! A peer is `host:port`, optionally pinned to an identity: `host:port#<64-hex fingerprint>`.
+//! `--proxy` sends every outbound peer connection through a SOCKS5 proxy (e.g. Tor's
+//! 127.0.0.1:9050; `.onion` peers then work). `<data_dir>/z0d.json` may add peers, pins, the
+//! proxy and Dandelion parameters (`z0_node::config`).
+//! The RPC token is created in `<data_dir>/rpc-token` on first start (like bitcoind's cookie);
+//! the P2P identity (ML-DSA-87) in `<data_dir>/p2p-identity` (mode 0600). Its fingerprint is
+//! printed at start: give it to operators who want to pin this node.
+//! Public light-wallet RPC (off by default, `z0_node::public_rpc`): `--public-rpc addr:port`
+//! serves the light-wallet methods without a token, rate-limited per client. Put it behind a
+//! TLS proxy and add `--public-rpc-trust-proxy` (client address from `X-Forwarded-For` on
+//! loopback). `--public-rpc-max-request-mib N` (default: one payment of the chain's largest
+//! proof), `--public-rpc-rate R` (tokens per second per client, default 20). docs/deployment.md.
+//! Limits (docs/deployment.md "Denial-of-service limits"): `--max-inbound N` inbound peers at
+//! once (default 64; 4 per address, 8 per subnet); `--min-relay-fee N` the smallest payment
+//! fee admitted, in atoms per MiB of statement and proof (default 0, the wallet's default
+//! `zero` fee tier).
+//! Proofs: main and test verify payments with the PA2 suite and stake transactions with the
+//! SA2 suite in their zero-knowledge form (build with `--features pqzk`; the key directories are
+//! named in genesis.json and pinned by their manifest digests). Native staking
+//! (`dev-stake-native`) is dev tooling and is refused on main and test.
+//! Privacy: docs/privacy.md.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use z0_node::config::NodeConfig;
+use z0_node::profile::{GenesisOptions, Profile, GENESIS_FILE, NETWORK_FILE};
+use z0_node::p2p::{Network, PeerTarget};
+use z0_node::transport::Identity;
+use z0_node::{public_rpc, rpc, Node};
+
+fn fail(msg: String) -> ! {
+    eprintln!("z0d: {msg}");
+    std::process::exit(1);
+}
+
+/// `z0d genesis --network main|test|dev ...`: write the parameters of a new chain
+/// (`genesis.json` for main and test, `network.json` for a dev network with mainnet rules)
+/// into an empty data directory and print the genesis id.
+fn genesis(raw: Vec<String>) -> ! {
+    let mut o = GenesisOptions { genesis_time: rpc::now(), ..GenesisOptions::default() };
+    let (mut network, mut dir, mut print_only) = (None, PathBuf::from("z0-data"), false);
+    let mut it = raw.into_iter();
+    while let Some(k) = it.next() {
+        if k == "--print" {
+            print_only = true;
+            continue;
+        }
+        let v = it.next().unwrap_or_else(|| fail(format!("genesis: {k} needs a value")));
+        match k.as_str() {
+            "--network" => network = Some(v),
+            "--data-dir" => dir = PathBuf::from(v),
+            "--name" => o.name = Some(v),
+            "--genesis-time" => o.genesis_time = v.parse().unwrap_or_else(|_| fail("genesis: --genesis-time is unix seconds".into())),
+            "--premine" => o.premine = v,
+            "--founder1" => o.founders[0] = Some(v),
+            "--founder2" => o.founders[1] = Some(v),
+            "--development" => o.development = Some(v),
+            "--target-bits" => o.target_bits = Some(v.parse().unwrap_or_else(|_| fail("genesis: --target-bits is 1..=255".into()))),
+            "--pa2-keys" => o.pa2_keys = Some(v),
+            "--sa2-keys" => o.sa2_keys = Some(v),
+            "--anchoring" => {
+                let text = std::fs::read(&v).unwrap_or_else(|e| fail(format!("genesis: {v}: {e}")));
+                o.anchoring = Some(serde_json::from_slice(&text).unwrap_or_else(|e| fail(format!("genesis: {v}: not anchoring pins: {e}"))));
+            }
+            "--dev-option" => o.dev_options.extend(v.split(',').map(str::to_string)),
+            "--governance-key" => o.governance_keys.push(v),
+            "--aux-treasury" => o.aux_treasury = Some(v),
+            "--initial-hashrate" => {
+                // family=hashes per second, e.g. sha256d=2.5e15
+                let (f, h) = v.split_once('=').unwrap_or_else(|| fail("genesis: --initial-hashrate is family=H/s".into()));
+                let i = match f {
+                    "sha256d" => 0,
+                    "qpow" => 1,
+                    "scrypt" => 2,
+                    _ => fail(format!("genesis: --initial-hashrate: unknown family `{f}` (sha256d, qpow, scrypt)")),
+                };
+                o.initial_hashrate[i] = Some(h.parse().unwrap_or_else(|_| fail(format!("genesis: --initial-hashrate {v}: not a number"))));
+            }
+            "--governance-threshold" => o.governance_threshold = Some(v.parse().unwrap_or_else(|_| fail("genesis: --governance-threshold is 1..=5".into()))),
+            _ => fail(format!("genesis: unknown option {k}")),
+        }
+    }
+    let profile = Profile::parse(&network.unwrap_or_else(|| fail("genesis: --network main|test|dev is required".into()))).unwrap_or_else(|e| fail(e));
+    let params = z0_node::profile::genesis_params(profile, &o).unwrap_or_else(|e| fail(format!("genesis: {e}")));
+    z0_node::profile::check_packages(&params).unwrap_or_else(|e| fail(format!("genesis: {e}")));
+    let id = z0_node::node::genesis_id(&params).unwrap_or_else(|e| fail(format!("genesis: {e:?}")));
+    let json = serde_json::to_string_pretty(&params).expect("parameters");
+    if print_only {
+        println!("{json}");
+    } else {
+        let path = dir.join(profile.file());
+        if dir.join(GENESIS_FILE).exists() || dir.join(NETWORK_FILE).exists() || dir.join("blocks.z0").exists() {
+            fail(format!("genesis: {} already holds a chain; use a new data directory", dir.display()));
+        }
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| fail(format!("genesis: {}: {e}", dir.display())));
+        std::fs::write(&path, &json).unwrap_or_else(|e| fail(format!("genesis: {}: {e}", path.display())));
+        eprintln!("z0d genesis: wrote {}", path.display());
+    }
+    eprintln!("z0d genesis: network {} (profile {}, emission {})", params.network, profile.name(), params.emission().name);
+    for s in &o.dev_options {
+        eprintln!("z0d genesis: DEV OPTION {s}");
+    }
+    println!("genesis_id {}", hex::encode(id));
+    std::process::exit(0);
+}
+
+fn main() {
+    let mut proxy_arg: Option<String> = None;
+    let mut network: Option<Profile> = None;
+    let mut public = PublicArgs::default();
+    let mut max_inbound: Option<usize> = None;
+    let mut min_relay_fee: Option<u64> = None;
+    let mut args: Vec<String> = Vec::new();
+    let mut raw = std::env::args().skip(1);
+    let first = raw.next();
+    if first.as_deref() == Some("genesis") {
+        genesis(raw.collect());
+    }
+    let mut raw = first.into_iter().chain(raw);
+    while let Some(a) = raw.next() {
+        if a == "--proxy" {
+            proxy_arg = Some(raw.next().unwrap_or_else(|| fail("--proxy needs host:port".into())));
+        } else if let Some(v) = a.strip_prefix("--proxy=") {
+            proxy_arg = Some(v.to_string());
+        } else if a == "--network" || a.starts_with("--network=") {
+            let v = a.strip_prefix("--network=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_else(|| fail("--network needs main|test|dev".into())));
+            network = Some(Profile::parse(&v).unwrap_or_else(|e| fail(e)));
+        } else if a == "--public-rpc" || a.starts_with("--public-rpc=") {
+            let v = a.strip_prefix("--public-rpc=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_else(|| fail("--public-rpc needs addr:port".into())));
+            public.addr = Some(v);
+        } else if a == "--max-inbound" || a.starts_with("--max-inbound=") {
+            let v = a.strip_prefix("--max-inbound=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default());
+            max_inbound = Some(v.parse().ok().filter(|n| (1..=4096).contains(n)).unwrap_or_else(|| fail("--max-inbound needs 1..=4096".into())));
+        } else if a == "--min-relay-fee" || a.starts_with("--min-relay-fee=") {
+            let v = a.strip_prefix("--min-relay-fee=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default());
+            min_relay_fee = Some(v.parse().unwrap_or_else(|_| fail("--min-relay-fee needs atoms per MiB (an integer)".into())));
+        } else if a == "--public-rpc-trust-proxy" {
+            public.trust_proxy = true;
+        } else if a == "--public-rpc-max-request-mib" || a.starts_with("--public-rpc-max-request-mib=") {
+            let v = a.strip_prefix("--public-rpc-max-request-mib=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default());
+            public.max_request_mib = Some(v.parse().ok().filter(|m| (1..=1536).contains(m)).unwrap_or_else(|| fail("--public-rpc-max-request-mib needs 1..=1536".into())));
+        } else if a == "--public-rpc-rate" || a.starts_with("--public-rpc-rate=") {
+            let v = a.strip_prefix("--public-rpc-rate=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default());
+            public.rate = Some(v.parse().ok().filter(|r: &f64| *r > 0.0 && *r <= 10_000.0).unwrap_or_else(|| fail("--public-rpc-rate needs tokens per second per client (0 < r <= 10000)".into())));
+        } else {
+            args.push(a);
+        }
+    }
+    let dir = PathBuf::from(args.first().map(String::as_str).unwrap_or("z0-data"));
+    // The default network is main.
+    let network = network.unwrap_or(Profile::Main);
+    let (rpc_port, p2p_port) = network.default_ports();
+    let rpc_addr = args.get(1).cloned().unwrap_or_else(|| format!("127.0.0.1:{rpc_port}"));
+    let p2p_addr = args.get(2).cloned().unwrap_or_else(|| format!("127.0.0.1:{p2p_port}"));
+    // Main and test run only from the genesis.json that `z0d genesis` wrote: z0d never
+    // invents genesis values. A dev network.json is created with dev defaults on first start.
+    let opened = match network {
+        Profile::Main | Profile::Test => {
+            if dir.join(NETWORK_FILE).exists() && !dir.join(GENESIS_FILE).exists() {
+                fail(format!("{} holds a dev network ({NETWORK_FILE}); start it with --network dev", dir.display()));
+            }
+            if !dir.join(GENESIS_FILE).exists() {
+                fail(format!(
+                    "{}: no {GENESIS_FILE}. Copy the network's {GENESIS_FILE} into the data directory, or initialise the chain with `z0d genesis --network {} --data-dir {} ...` (docs/deployment.md)",
+                    dir.display(),
+                    network.name(),
+                    dir.display()
+                ));
+            }
+            Node::open_existing(&dir)
+        }
+        Profile::Dev => Node::open(&dir, rpc::now()),
+    };
+    let (node, report) = match opened {
+        Ok(v) => v,
+        Err(e) => fail(format!("cannot open {}: {e:?}", dir.display())),
+    };
+    let have = Profile::of(node.params()).unwrap_or_else(|e| fail(e));
+    if have != network {
+        fail(format!("{} holds a {} network ({}), not {}; pass --network {}", dir.display(), have.name(), node.params().network, network.name(), have.name()));
+    }
+    eprintln!(
+        "z0d {}: network {} ({}), emission {}, {} s blocks, genesis {}",
+        env!("CARGO_PKG_VERSION"),
+        node.params().network,
+        have.name(),
+        node.params().emission().name,
+        node.params().emission().block_target_seconds,
+        hex::encode(node.chain().ledger().genesis_id())
+    );
+    let config = NodeConfig::load(&dir).unwrap_or_else(|e| fail(e));
+    let mut peers: Vec<PeerTarget> = args.iter().skip(3).map(|p| PeerTarget::parse(p).unwrap_or_else(|e| fail(e))).collect();
+    peers.extend(config.peer_targets().unwrap_or_else(|e| fail(e)));
+    let dandelion = config.dandelion_params().unwrap_or_else(|e| fail(e));
+    let proxy = proxy_arg.or(config.proxy.clone());
+    eprintln!(
+        "z0d: height {} (replayed {} blocks{})",
+        node.height(),
+        report.replayed,
+        if report.truncated_tail { ", truncated an interrupted final record" } else { "" }
+    );
+    let payment_suites: Vec<String> = node.params().payment_suites.iter().map(|s| format!("{} (suite {}, {})", s.name, s.suite, s.params_id)).collect();
+    eprintln!(
+        "z0d: private payments {}",
+        match (payment_suites.is_empty(), node.payments_enabled()) {
+            (false, _) => format!("verified by {}", payment_suites.join(", ")),
+            (true, true) => "verified by the OpenVM verifier (dev tooling; pins from network.json, docs/payments.md)".to_string(),
+            (true, false) => "refused (no verifier configured)".to_string(),
+        }
+    );
+    let stake_suites: Vec<String> = node.params().stake_suites.iter().map(|s| format!("{} (suite {}, {})", s.name, s.suite, s.params_id)).collect();
+    eprintln!(
+        "z0d: stake transactions {}",
+        match (stake_suites.is_empty(), node.stake_verifier_name()) {
+            (false, _) => format!("verified by {}", stake_suites.join(", ")),
+            (true, "openvm") => "verified by the OpenVM bond and stake guests (dev tooling; pins from network.json staking_proofs)".to_string(),
+            (true, "dev-native") => "ENABLED (DEV-NATIVE: stakers' witnesses are revealed, NOT private)".to_string(),
+            _ => "refused (no stake verifier configured)".to_string(),
+        }
+    );
+    if !payment_suites.is_empty() || !stake_suites.is_empty() || node.payments_enabled() || node.stake_verifier_name() == "openvm" {
+        eprintln!("z0d: notice: {}", z0_node::profile::rules::PROOF_NOTICE);
+    }
+    let token_path = dir.join("rpc-token");
+    if !token_path.exists() {
+        let mut t = [0u8; 24];
+        // Operating-system entropy on every platform (no /dev/urandom on Windows).
+        getrandom::fill(&mut t).unwrap_or_else(|_| fail("operating system entropy unavailable for rpc-token".into()));
+        std::fs::write(&token_path, hex::encode(t)).expect("write rpc-token");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    let token = std::fs::read_to_string(&token_path).expect("read rpc-token").trim().to_string();
+    let identity_path = dir.join("p2p-identity");
+    let identity = Identity::load_or_create(&identity_path).unwrap_or_else(|e| fail(format!("{}: {e}", identity_path.display())));
+    eprintln!("z0d: P2P identity {} ({})", hex::encode(identity.fingerprint()), identity_path.display());
+    let mut node = node;
+    if let Some(fee) = min_relay_fee {
+        node.set_min_relay_fee(fee);
+    }
+    let pool = *node.mempool().limits();
+    eprintln!(
+        "z0d: mempool up to {} MiB, {} payments, minimum relay fee {} atoms per MiB",
+        pool.max_bytes >> 20,
+        pool.max_entries,
+        pool.min_fee_per_mib
+    );
+    let node = Arc::new(Mutex::new(node));
+    let net = Network::with_identity(node.clone(), rpc::now, identity);
+    net.set_dandelion(dandelion);
+    let mut limits = net.limits();
+    if let Some(n) = max_inbound {
+        limits.max_inbound = n;
+    }
+    net.set_limits(limits);
+    eprintln!(
+        "z0d: P2P limits: messages up to {} MiB, {} inbound peers ({} per address, {} per subnet), misbehaving peers banned {} h",
+        net.max_message() >> 20,
+        limits.max_inbound,
+        limits.max_inbound_per_ip,
+        limits.max_inbound_per_subnet,
+        limits.ban_duration.as_secs() / 3600
+    );
+    eprintln!(
+        "z0d: payment relay {}",
+        if dandelion.enabled {
+            format!(
+                "Dandelion++ (epoch {} s, fluff probability {}, embargo {} s + exp(mean {} s))",
+                dandelion.epoch.as_secs(),
+                dandelion.fluff_probability,
+                dandelion.embargo_base.as_secs(),
+                dandelion.embargo_mean_extra.as_secs()
+            )
+        } else {
+            "broadcast only (Dandelion disabled in z0d.json)".into()
+        }
+    );
+    if let Some(p) = &proxy {
+        eprintln!("z0d: outbound peers through SOCKS5 proxy {p}");
+    }
+    net.set_proxy(proxy);
+    match net.listen(&p2p_addr) {
+        Ok(a) => eprintln!("z0d: P2P on {a} (encrypted transport v{})", z0_node::transport::PROTOCOL_VERSION),
+        Err(e) => fail(format!("P2P listen {p2p_addr} failed: {e}")),
+    }
+    if !peers.is_empty() {
+        let shown: Vec<String> = peers.iter().map(|p| if p.pin.is_some() { format!("{} (pinned)", p.addr) } else { p.addr.clone() }).collect();
+        eprintln!("z0d: keeping peers connected: {}", shown.join(", "));
+        net.maintain_peers(peers, std::time::Duration::from_secs(15));
+    }
+    if let Some(addr) = &public.addr {
+        let mut cfg = public_rpc::PublicRpcConfig::for_node(&node.lock().unwrap());
+        cfg.trust_proxy = public.trust_proxy;
+        if let Some(m) = public.max_request_mib {
+            cfg.max_request = m << 20;
+        }
+        if let Some(r) = public.rate {
+            cfg.rate_per_sec = r;
+            cfg.burst = (r * 4.0).max(40.0);
+        }
+        match public_rpc::spawn(node.clone(), addr, cfg.clone(), Some(net.clone())) {
+            Ok(p) => eprintln!(
+                "z0d: PUBLIC light-wallet RPC on http://{} (no token; {} methods; {} req/s per client; requests up to {} MiB{})",
+                p.addr,
+                public_rpc::PUBLIC_METHODS.len(),
+                cfg.rate_per_sec,
+                cfg.max_request >> 20,
+                if cfg.trust_proxy { "; client address from X-Forwarded-For on loopback" } else { "" }
+            ),
+            Err(e) => fail(format!("public RPC listen {addr} failed: {e}")),
+        }
+    }
+    eprintln!("z0d: RPC on http://{rpc_addr} (token in {})", token_path.display());
+    if let Err(e) = rpc::serve_with(node, &rpc_addr, token, Some(net)) {
+        fail(format!("RPC server failed: {e}"));
+    }
+}
+
+/// `--public-rpc` options (`z0_node::public_rpc`).
+#[derive(Default)]
+struct PublicArgs {
+    addr: Option<String>,
+    trust_proxy: bool,
+    max_request_mib: Option<u64>,
+    rate: Option<f64>,
+}

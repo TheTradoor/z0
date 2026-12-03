@@ -1,0 +1,38 @@
+[package]
+name = "z0-explorer"
+description = "z0 block explorer: an embedded static page and a read-only JSON proxy to a z0d node's public chain data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Node client (HttpNode) and payment-proof verification.
+z0-wallet = { path = "../z0-wallet" }
+# The emission schedule (reduction countdown, schedule chart).
+z0-core = { path = "../z0-core" }
+# The Quantus treasury account as its SS58 address (already in the tree through z0-wallet).
+z0-mining = { path = "../z0-mining" }
+# Treasury scripts as parent-chain addresses (base58check).
+sha2 = { version = "=0.10.9", default-features = false }
+serde_json = "=1.0.145"
+tiny_http = "=0.12.0"
+clap = { version = "=4.6.1", features = ["derive", "env"] }
+zeroize = { version = "=1.9.1", features = ["alloc"] }
+
+[dev-dependencies]
+z0-node = { path = "../z0-node" }
+z0-ledger = { path = "../z0-ledger" }
+z0-core = { path = "../z0-core" }
+z0-relation = { path = "../z0-relation" }
+z0-crypto = { path = "../z0-crypto" }
+sha3 = { version = "=0.12.0", default-features = false }
+getrandom = { version = "=0.4.3", features = ["sys_rng"] }
+hex = "=0.4.3"
+ureq = { version = "=2.12.1", default-features = false, features = ["json"] }
+
+[[bin]]
+name = "z0-explorer"
+path = "src/main.rs"

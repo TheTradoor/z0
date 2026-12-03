@@ -1,0 +1,18 @@
+[package]
+edition = "2021"
+name = "qpow-math"
+version = "0.1.0"
+license = "MIT"
+description = "Quantus QPoW math (from Quantus-Network/chain, used by z0-qpow tests as a cross-check)"
+
+[dependencies]
+hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
+log = { version = "0.4.22", default-features = false }
+primitive-types = { version = "0.13.1", default-features = false }
+qp-poseidon-core = { version = "3.1.0", default-features = false }
+
+[features]
+default = ["std"]
+std = [
+	"primitive-types/std",
+]

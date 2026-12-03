@@ -1,0 +1,99 @@
+[package]
+name = "openvm-stark-sdk"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "SDK for production and testing usage of STARKs."
+
+[dependencies]
+openvm-stark-backend = { workspace = true }
+openvm-cpu-backend = { workspace = true, optional = true }
+
+p3-baby-bear = { workspace = true }
+p3-field = { workspace = true }
+p3-poseidon2 = { workspace = true, optional = true }
+p3-bn254 = { workspace = true, optional = true }
+zkhash = { workspace = true, optional = true }
+
+hex-literal.workspace = true
+itertools.workspace = true
+tracing.workspace = true
+serde = { workspace = true, features = ["alloc"] }
+serde_json.workspace = true
+rand.workspace = true
+metrics = { workspace = true, optional = true }
+dashmap.workspace = true
+tracing-subscriber = { workspace = true, features = ["std", "env-filter"] }
+tracing-forest = { workspace = true, features = ["ansi", "smallvec"] }
+metrics-tracing-context.workspace = true
+metrics-util.workspace = true
+metrics-exporter-prometheus = { workspace = true, features = [
+  "push-gateway",
+], optional = true }
+tokio = { workspace = true, features = [
+  "rt",
+  "rt-multi-thread",
+], optional = true }
+rustls = { workspace = true, features = ["aws-lc-rs"], optional = true }
+eyre.workspace = true
+static_assertions.workspace = true
+derive-new.workspace = true
+num-bigint = { workspace = true, optional = true }
+nvtx = { workspace = true, optional = true }
+# z0 fork, feature `pq128`.
+sha3 = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+
+[dev-dependencies]
+# z0 fork: tests/pq128.rs
+openvm-stark-backend = { workspace = true, features = ["test-utils"] }
+num-bigint = { workspace = true }
+p3-keccak-air.workspace = true
+p3-poseidon2.workspace = true
+zkhash.workspace = true
+cfg-if.workspace = true
+sha3.workspace = true # already in tree via zkhash
+
+[features]
+default = ["parallel", "metrics", "cpu-backend"]
+baby-bear-bn254-poseidon2 = [
+  "dep:p3-bn254",
+  "dep:zkhash",
+  "dep:p3-poseidon2",
+  "dep:num-bigint",
+  "openvm-stark-backend/multi-field-transcript",
+]
+cpu-backend = ["dep:openvm-cpu-backend"]
+# z0 fork, ZK milestone 1: hiding (salted) Merkle commitments.
+hiding-merkle = ["openvm-stark-backend/hiding-merkle", "openvm-cpu-backend?/hiding-merkle"]
+# z0 fork, ZK milestone 2: post-quantum configurations (BabyBear^10 / BabyBear^6, Poseidon2-BabyBear-24
+# with 16-element digests, SHA3-512 Merkle + SHAKE256 transcript) and the PQ estimator mode.
+pq128 = [
+  "openvm-stark-backend/pq128",
+  "openvm-cpu-backend?/pq128",
+  "p3-baby-bear/z0-pq-ext",
+  "dep:sha3",
+  "dep:thiserror",
+]
+# z0 fork, ZK milestone 3.4: zero-knowledge proofs (see openvm-stark-backend).
+zk = ["pq128", "hiding-merkle", "openvm-stark-backend/zk", "openvm-cpu-backend?/zk"]
+# z0 fork, M5: compact proof encoding (see openvm-stark-backend).
+compact-proof = ["openvm-stark-backend/compact-proof"]
+# z0 fork, M5: shared preprocessed commitment (see openvm-stark-backend).
+shared-preprocessed = ["openvm-stark-backend/shared-preprocessed", "openvm-cpu-backend?/shared-preprocessed"]
+parallel = ["openvm-stark-backend/parallel", "openvm-cpu-backend?/parallel"]
+mimalloc = ["openvm-stark-backend/mimalloc"]
+jemalloc = ["openvm-stark-backend/jemalloc"]
+jemalloc-prof = ["openvm-stark-backend/jemalloc-prof"]
+metrics = ["dep:metrics", "openvm-stark-backend/metrics", "openvm-cpu-backend?/metrics"]
+prometheus = [
+  "metrics",
+  "dep:metrics-exporter-prometheus",
+  "dep:tokio",
+  "dep:rustls",
+]
+nvtx = ["dep:nvtx"]

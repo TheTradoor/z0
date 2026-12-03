@@ -1,0 +1,24 @@
+[package]
+name = "z0-mining"
+description = "z0 mining: SHA256d merged-mining (AuxPoW) verification, 60 s integer ASERT, time rules, work and fork choice over z0-ledger"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+z0-ledger = { path = "../z0-ledger" }
+z0-relation = { path = "../z0-relation" }
+z0-qpow = { path = "../z0-qpow" }
+sha2 = { version = "=0.10.9", default-features = false }
+sha3 = { version = "=0.12.0", default-features = false }
+scrypt = { version = "0.11", default-features = false }
+
+[dev-dependencies]
+hex = "0.4"
+z0-stake = { path = "../z0-stake" }
+# Registry update signatures in the governance tests.
+z0-crypto = { path = "../z0-crypto" }
+zeroize = { version = "=1.9.1", features = ["alloc"] }

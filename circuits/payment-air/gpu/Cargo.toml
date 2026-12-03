@@ -1,0 +1,35 @@
+[package]
+name = "z0-gpu-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "payment-air on the stark-backend v2.1.0 CUDA backend: GPU bench and prover"
+
+[dependencies]
+openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0" }
+openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0" }
+openvm-cuda-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0" }
+# the z0 fork's cuda-common (patched below): feature zeroize-on-free
+openvm-cuda-common = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0" }
+p3-keccak-air = { version = "=0.4.3", default-features = false }
+p3-baby-bear = { version = "=0.4.3", default-features = false }
+tracing-subscriber = { version = "=0.3.20", default-features = false, features = ["fmt", "std", "env-filter", "registry"] }
+rand = { version = "0.9", default-features = false, features = ["std_rng"] }
+sha3 = "=0.12.0"
+z0-core = { path = "../../../crates/z0-core" }
+z0-crypto = { path = "../../../crates/z0-crypto" }
+z0-relation = { path = "../../../crates/z0-relation", features = ["prover-input"] }
+payment-air = { path = ".." }
+
+[profile.release]
+debug = 1
+
+[features]
+default = ["zeroize-on-free"]
+# zero freed device memory (fork openvm-cuda-common); pa2-prover refuses to prove without it
+zeroize-on-free = ["openvm-cuda-common/zeroize-on-free"]
+# suite PA2-D2-PQZK (set by the pqzk Windows build; see payment-air/pqzk)
+pqzk = []
+
+[patch."https://github.com/openvm-org/stark-backend.git"]
+openvm-cuda-common = { path = "../../../stark-backend/crates/cuda-common" }

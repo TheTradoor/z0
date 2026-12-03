@@ -1,0 +1,50 @@
+//! Generator of `tests/fixtures/pre_suites_chain.bin` for `tests/suites.rs`: a chain whose
+//! payments all use the default suite. Copy this file to tests/gen_presuites.rs and run
+//!
+//!   Z0_PRESUITES_OUT=/abs/path/pre_suites_chain.bin \
+//!     cargo test -p z0-ledger --test gen_presuites -- --ignored
+//!
+//! then remove the copy. Last run: 2026-11-30, after the hash domains got their final names.
+#[path = "suite_fixture/mod.rs"]
+mod suite_fixture;
+
+use suite_fixture::*;
+use z0_ledger::{encode_body, BlockBody, DurableLedger, PaymentTx};
+
+#[test]
+#[ignore]
+fn generate_pre_suites_fixture() {
+    let dir = std::env::temp_dir().join(format!("z0-presuites-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ledger.journal");
+    let (mut dl, _) = DurableLedger::open(&path, params(), [0; 64], Box::new(BoundVerifier(SUITE1_TAG)), Box::new(AcceptRewards)).unwrap();
+    let mut blocks = vec![];
+    let mut push = |dl: &mut DurableLedger, body: BlockBody| {
+        let parent = dl.ledger().tip_id();
+        let height = dl.ledger().tip_height() + 1;
+        let bytes = encode_body(&body);
+        let (id, _) = dl.accept_block(parent, body).unwrap();
+        blocks.push(FixtureBlock { parent, height, body: bytes, id });
+    };
+    let reward = |n: u8| [n; 64];
+    push(&mut dl, BlockBody { header_commitment: header(1), reward_outputs: vec![reward(1), reward(2), reward(3), reward(4)], payments: vec![], reward_openings: vec![] });
+    dl.finalize(1).unwrap();
+    let anchor = dl.ledger().note_root_at(1).unwrap();
+    let pay = |dl: &DurableLedger, n: &[u8], outs: &[u8]| {
+        let st = statement(anchor, &n.iter().map(|&x| nul(x)).collect::<Vec<_>>(), &outs.iter().map(|&x| [x; 64]).collect::<Vec<_>>(), 3);
+        let proof = bound_proof(SUITE1_TAG, &st, &dl.ledger().expected_context(anchor));
+        PaymentTx { statement: st, proof, reference_height: dl.ledger().tip_height(), proof_suite: z0_ledger::DEFAULT_PROOF_SUITE }
+    };
+    let p1 = pay(&dl, &[1], &[10, 11]);
+    let p2 = pay(&dl, &[2, 3], &[12]);
+    push(&mut dl, BlockBody { header_commitment: header(2), reward_outputs: vec![], payments: vec![p1, p2], reward_openings: vec![] });
+    let p3 = pay(&dl, &[4], &[13, 14]);
+    push(&mut dl, BlockBody { header_commitment: header(3), reward_outputs: vec![reward(5)], payments: vec![p3], reward_openings: vec![] });
+    push(&mut dl, BlockBody { header_commitment: header(4), reward_outputs: vec![], payments: vec![], reward_openings: vec![] });
+    let state_digest = dl.ledger().state_digest();
+    drop(dl);
+    let journal = std::fs::read(&path).unwrap();
+    let f = Fixture { blocks, finalize: 1, state_digest, journal };
+    let out = std::env::var("Z0_PRESUITES_OUT").expect("Z0_PRESUITES_OUT");
+    std::fs::write(out, encode_fixture(&f)).unwrap();
+}

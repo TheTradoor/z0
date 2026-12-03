@@ -1,0 +1,55 @@
+# z0 block explorer (optional), one instance per network: z0-explorer@main, ...
+#
+# Serves the explorer page and its read-only JSON API on localhost. Put a reverse proxy (TLS)
+# in front of it for a public instance. Stateless: no StateDirectory. The node's RPC token
+# reaches it as a systemd credential and is never sent to browsers.
+
+[Unit]
+Description=z0 block explorer (%i)
+Requires=z0d@%i.service
+After=z0d@%i.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=z0-explorer
+EnvironmentFile=/etc/z0/%i.env
+LoadCredential=node-token:/var/lib/z0d/%i/rpc-token
+ExecStart=/usr/local/bin/z0-explorer \
+    --listen ${Z0_EXPLORER_LISTEN} \
+    --node ${Z0_NODE_URL} \
+    --token-file ${CREDENTIALS_DIRECTORY}/node-token
+Restart=on-failure
+RestartSec=10
+
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

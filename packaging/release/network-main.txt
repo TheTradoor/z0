@@ -1,0 +1,23 @@
+z0 main network (z0-main)
+
+Profile: main. Address prefix z01. Chain id: the name z0-main, zero padded to 32 bytes.
+Blocks: 30 s overall, three proof families (SHA256d, Scrypt, QPoW).
+Ports: node RPC 9930 (localhost only), P2P 9931, wallet RPC 9940, explorer 9950.
+
+A main node starts only from the network bundle, which it never creates itself:
+
+  genesis.json        the genesis parameters, written once by `z0d genesis --network main`
+  payment-suites/     the payment suite key package pinned by genesis.json
+  stake-suites/       the stake suite key package pinned by genesis.json
+
+Copy all three into the data directory before the first start. z0d checks genesis.json against
+the main profile at every start and refuses anything else.
+
+Check the bundle against the launch announcement:
+
+  sha256sum genesis.json          must equal the published genesis.json SHA-256
+  the genesis id z0d prints       must equal the published genesis id
+
+When this archive was built with a bundle, it sits in this directory with genesis.json.sha256.
+Otherwise take it from the launch announcement, together with the seed nodes
+(host:9931#fingerprint) that you pass to z0d as peers.

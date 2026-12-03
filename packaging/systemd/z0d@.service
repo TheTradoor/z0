@@ -1,0 +1,65 @@
+# z0 node, one instance per network: z0d@main, z0d@test, z0d@<dev-name>.
+#
+# Install: copy to /etc/systemd/system/, create the users (sysusers.d/z0.conf), copy
+# env/<network>.env to /etc/z0/<network>.env, then
+#   systemctl daemon-reload && systemctl enable --now z0d@main
+#
+# Data: /var/lib/z0d/<network> (blocks.z0, ledger journal, rpc-token, p2p-identity, network.json).
+# Until z0d has --network/--datadir flags (mainnet plan 3.1) it takes the positional form
+# `z0d <data_dir> <rpc_addr> <p2p_addr> [peer ...]`, which is what ExecStart uses.
+# The binary path assumes the tarball install (/usr/local/bin); the .deb uses /usr/bin.
+
+[Unit]
+Description=z0 node (%i)
+Documentation=https://github.com/z0-Network/z0
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=z0
+Group=z0
+EnvironmentFile=/etc/z0/%i.env
+ExecStart=/usr/local/bin/z0d $Z0D_ARGS /var/lib/z0d/%i ${Z0D_RPC} ${Z0D_P2P} $Z0D_PEERS
+Restart=on-failure
+RestartSec=10
+# z0d replays and re-verifies the whole chain on start (plan 3.2 / phase 2 removes that).
+TimeoutStartSec=infinity
+TimeoutStopSec=120
+KillSignal=SIGTERM
+LimitNOFILE=8192
+
+# State: /var/lib/z0d/<network>, owned by z0, mode 0700.
+StateDirectory=z0d/%i
+StateDirectoryMode=0700
+UMask=0077
+
+# Hardening.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

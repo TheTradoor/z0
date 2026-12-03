@@ -1,0 +1,19 @@
+[package]
+name = "z0-qpow"
+description = "z0: Quantus-compatible QPoW work (Poseidon2/Goldilocks) with the z0 commitment in the nonce"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+qp-poseidon-core = { version = "=3.1.0", default-features = false }
+# U512 for Quantus difficulty (`relay`), as qpow-math uses it.
+primitive-types = { version = "0.13.1", default-features = false }
+
+[dev-dependencies]
+hex = "0.4"
+# Upstream cross-check only: clone Quantus-Network/chain @ 75fe2ccc8a77f93a016259b9e8772cb386cb23ee into ~/z0/vendor/quantus-chain.
+qpow-math = { path = "../../vendor/qpow-math" }

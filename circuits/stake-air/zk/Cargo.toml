@@ -1,0 +1,32 @@
+# stake-air-zk: stake-air's sources (../src) in the zero-knowledge configuration (stake suite
+# SA2-PQZK), built on payment-air-zk and the z0 fork's stark-backend (../../../stark-backend)
+# rather than by patching the upstream git source, so z0d can link stake-air
+# for both backends. Tests, examples and sa2-prover stay in pqzk/.
+[package]
+name = "stake-air-zk"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "stake-air in the zero-knowledge configuration, built against the z0 fork"
+
+[lib]
+name = "stake_air_zk"
+path = "../src/lib.rs"
+
+[dependencies]
+payment-air = { package = "payment-air-zk", path = "../../payment-air/zk" }
+openvm-stark-backend = { path = "../../../stark-backend/crates/stark-backend", features = ["zk", "shared-preprocessed", "compact-proof"] }
+openvm-stark-sdk = { path = "../../../stark-backend/crates/stark-sdk", features = ["zk", "cpu-backend", "shared-preprocessed", "compact-proof"] }
+openvm-circuit-primitives = { package = "z0-range-zk", path = "../../payment-air/range/zk" }
+eyre = "0.6.12"
+sha3 = "=0.12.0"
+postcard = { version = "=1.1.3", default-features = false, features = ["alloc"] }
+z0-core = { path = "../../../crates/z0-core" }
+z0-crypto = { path = "../../../crates/z0-crypto" }
+z0-relation = { path = "../../../crates/z0-relation" }
+z0-stake = { path = "../../../crates/z0-stake" }
+
+[features]
+default = ["pqzk"]
+# selects the zero-knowledge suite kind in ../src/suite.rs (always on for this package)
+pqzk = []

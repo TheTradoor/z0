@@ -1,0 +1,30 @@
+[package]
+name = "openvm-backend-tests"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "Shared backend-generic test suite for the SWIRL proof system"
+
+[dependencies]
+openvm-stark-backend = { workspace = true, features = ["test-utils"] }
+openvm-stark-sdk.workspace = true
+
+p3-baby-bear.workspace = true
+p3-field.workspace = true
+p3-matrix.workspace = true
+p3-util.workspace = true
+
+itertools.workspace = true
+rand.workspace = true
+eyre.workspace = true
+tracing.workspace = true
+
+[features]
+# z0 fork: also build the shared suite over the PQ inner configuration (module `pq`).
+pq128 = ["openvm-stark-sdk/pq128"]
+# z0 fork: the suite under feature `zk` (zero-knowledge proofs, M3.4).
+zk = ["pq128", "openvm-stark-sdk/zk"]

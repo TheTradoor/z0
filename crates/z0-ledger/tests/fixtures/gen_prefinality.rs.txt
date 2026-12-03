@@ -1,0 +1,158 @@
+//! Generator of `tests/fixtures/pre_finality_chain.bin`: a chain without stake proof suites or
+//! finality records. Copy this file to tests/gen_prefinality.rs, run the command below, then
+//! remove the copy. Last run: 2026-11-30, after the hash domains got their final names.
+//!
+//!   Z0_PREFINALITY_OUT=/abs/path/pre_finality_chain.bin \
+//!     cargo test -p z0-ledger --test gen_prefinality -- --ignored
+//!
+//! Writes `tests/fixtures/pre_finality_chain.bin` for `tests/finality_compat.rs`: four coins at
+//! height 1, four bonds (three of 1k, one of 10k) created at 10081 (epoch 7, active from 9),
+//! their four attestations for epoch 9 at 9*1440 + 60, and empty blocks up to 13030, with
+//! `finalize(tip - 60)` after every block. Dev-native stake verifier (NOT private).
+mod finality_fixture;
+mod stake_fixtures;
+
+use finality_fixture::*;
+use sha3::{Digest, Sha3_512};
+use stake_fixtures::*;
+use z0_ledger::paths::{note_path, origin_path};
+use z0_ledger::stake::stake_leaf;
+use z0_ledger::{encode_block_body, DurableLedger, NativeStakeVerifier, PaymentProofVerifier, StakeTx};
+use z0_relation::{Digest64, TransportContext, OriginKindClaim, OriginRecord, RECIPIENT_NOTE_VERSION};
+
+const NET: Net = Net { chain: CHAIN, protocol: PROTOCOL, tag: TAG };
+const L: u64 = 1440;
+
+struct NoPayments;
+impl PaymentProofVerifier for NoPayments {
+    fn verify(&self, _: &[u8], _: &[u8], _: &TransportContext) -> Result<(), String> {
+        Err("no payments".into())
+    }
+}
+
+struct G {
+    dl: DurableLedger,
+    leaves: Vec<(Digest64, u64, bool)>,
+    counts: Vec<usize>,
+    special: Vec<(u64, Vec<u8>)>,
+    ids: [u8; 64],
+}
+
+impl G {
+    fn tip(&self) -> u64 {
+        self.dl.ledger().tip_height()
+    }
+
+    fn block(&mut self, coins: &[&Coin], stake: Vec<StakeTx>) {
+        let height = self.tip() + 1;
+        let mut body = empty_body(height);
+        body.reward_outputs = coins.iter().map(|c| c.commitment(NET.chain, NET.protocol)).collect();
+        body.reward_openings = coins.iter().map(|c| c.opening.to_bytes()).collect();
+        if !coins.is_empty() || !stake.is_empty() {
+            self.special.push((height, encode_block_body(&body, &stake)));
+        }
+        let parent = self.dl.ledger().tip_id();
+        let (id, _) = self.dl.accept_block_full(parent, body, stake.clone()).unwrap();
+        self.ids = chain_ids(&self.ids, &id);
+        for c in coins {
+            self.leaves.push((c.commitment(NET.chain, NET.protocol), height, true));
+        }
+        for tx in &stake {
+            if let Some((c, reward, _)) = stake_leaf(tx).unwrap() {
+                self.leaves.push((c, height, reward));
+            }
+        }
+        self.counts.push(self.leaves.len());
+        if height > DEPTH {
+            self.dl.finalize(height - DEPTH).unwrap();
+        }
+    }
+
+    fn mine_to(&mut self, h: u64) {
+        while self.tip() < h {
+            self.block(&[], vec![]);
+        }
+    }
+
+    fn note_path(&self, c: &Digest64, at: u64) -> (u64, Vec<Digest64>) {
+        let all: Vec<Digest64> = self.leaves[..self.counts[at as usize]].iter().map(|l| l.0).collect();
+        let i = self.leaves.iter().position(|l| l.0 == *c).unwrap();
+        let (_, s) = note_path(&NET.chain, &all, i).unwrap();
+        (i as u64, s)
+    }
+
+    fn create(&self, bond: &Bond, coin: &Coin, r: u64) -> StakeTx {
+        let l = self.dl.ledger();
+        let a = l.finalized_height().min(r);
+        let c = coin.commitment(NET.chain, NET.protocol);
+        let (leaf_index, siblings) = self.note_path(&c, a);
+        let (count, _) = l.origin_snapshot_at(r).unwrap();
+        let records: Vec<Digest64> = self.leaves[..count as usize]
+            .iter()
+            .map(|(c, h, reward)| {
+                let kind = if *reward { OriginKindClaim::Reward } else { OriginKindClaim::Ordinary };
+                OriginRecord::new(NET.chain, *c, RECIPIENT_NOTE_VERSION, NET.protocol, NET.tag, *h, kind).commitment()
+            })
+            .collect();
+        let i = self.leaves.iter().position(|l| l.0 == c).unwrap();
+        let (_, origin_siblings) = origin_path(&NET.chain, &records, i).unwrap();
+        let context = l.bond_create_context(l.note_root_at(a).unwrap(), r).unwrap();
+        let input = Input { coin, leaf_index, siblings, origin_height: self.leaves[i].1, origin_index: i as u64, origin_siblings };
+        bond_create(&NET, bond, &[input], &context, FEE)
+    }
+}
+
+#[test]
+#[ignore]
+fn generate_pre_finality_fixture() {
+    let dir = std::env::temp_dir().join(format!("z0-prefinality-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ledger.journal");
+    let _ = std::fs::remove_file(&path);
+    let rewards = Box::new(MintRewards { chain: NET.chain, protocol: NET.protocol });
+    let (dl, _) = DurableLedger::open_with_stake(&path, params(), [0; 64], Box::new(NoPayments), rewards, Box::new(NativeStakeVerifier)).unwrap();
+    let mut g = G { dl, leaves: vec![], counts: vec![0], special: vec![], ids: [0; 64] };
+    let d10k = 10 * D1000;
+    let coins = [Coin::new(NET.chain, 0x20, D1000 + FEE), Coin::new(NET.chain, 0x21, D1000 + FEE), Coin::new(NET.chain, 0x22, D1000 + FEE), Coin::new(NET.chain, 0x23, d10k + FEE)];
+    let bonds = [
+        Bond { seed: 0x40, denomination: D1000, creation_epoch: 7, term: 30 },
+        Bond { seed: 0x50, denomination: D1000, creation_epoch: 7, term: 30 },
+        Bond { seed: 0x60, denomination: D1000, creation_epoch: 7, term: 30 },
+        Bond { seed: 0x70, denomination: d10k, creation_epoch: 7, term: 30 },
+    ];
+    g.block(&coins.iter().collect::<Vec<_>>(), vec![]);
+    g.mine_to(10_080);
+    let creates: Vec<StakeTx> = bonds.iter().zip(&coins).map(|(b, c)| g.create(b, c, 10_080)).collect();
+    g.block(&[], creates);
+    g.mine_to(9 * L + 59);
+    let ctx = g.dl.ledger().attestation_context().unwrap();
+    let attests: Vec<StakeTx> = bonds
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let (leaf_index, siblings) = g.note_path(&b.commitment(&NET), 9 * L);
+            attest(&NET, b, leaf_index, siblings, &ctx, 0x80 + 4 * i as u8).0
+        })
+        .collect();
+    g.block(&[], attests);
+    g.mine_to(13_030);
+    let l = g.dl.ledger();
+    let (tip_height, tip_id, state_digest, finalized) = (l.tip_height(), l.tip_id(), l.state_digest(), l.finalized_height());
+    let ids_digest = g.ids;
+    let special = std::mem::take(&mut g.special);
+    drop(g);
+    let journal = std::fs::read(&path).unwrap();
+    let f = PreFinality {
+        special,
+        tip_height,
+        tip_id,
+        ids_digest,
+        state_digest,
+        finalized,
+        journal_sha3: Sha3_512::digest(&journal).into(),
+        journal_len: journal.len() as u64,
+    };
+    let out = std::env::var("Z0_PREFINALITY_OUT").expect("Z0_PREFINALITY_OUT");
+    std::fs::write(out, encode_fixture(&f)).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}

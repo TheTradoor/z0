@@ -1,0 +1,23 @@
+[package]
+name = "z0-recursion"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "z0 fork, M5: recursion / aggregation root circuit (SWIRL verifier AIRs over BabyBear^10 / Poseidon2-24)"
+
+[dependencies]
+openvm-stark-backend = { path = "../stark-backend", default-features = false, features = ["pq128", "parallel"] }
+p3-baby-bear = { workspace = true, features = ["z0-pq-ext"] }
+p3-poseidon2-air = { version = "=0.4.3", default-features = false }
+
+[dev-dependencies]
+openvm-stark-backend = { path = "../stark-backend", default-features = false, features = ["pq128", "parallel", "test-utils"] }
+openvm-stark-sdk = { path = "../stark-sdk", default-features = false, features = ["pq128"] }
+rand.workspace = true
+
+[features]
+# One commitment for the preprocessed traces of all AIRs (plan 13.15). It changes keys and proofs
+# of everything built with it: the node circuit and the proofs it verifies.
+shared-preprocessed = ["openvm-stark-backend/shared-preprocessed", "openvm-stark-sdk/shared-preprocessed"]
+compact-proof = ["openvm-stark-backend/compact-proof"]

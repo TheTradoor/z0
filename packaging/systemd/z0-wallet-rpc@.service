@@ -1,0 +1,74 @@
+# z0 exchange wallet API, one instance per network: z0-wallet-rpc@main, ...
+#
+# Runs as its own user (z0-wallet), not as the node's user: the wallet file and passphrase are
+# never readable by z0d, and the node's RPC token reaches this service only as a systemd
+# credential (LoadCredential reads it as root at start and hands the service a private copy).
+#
+# Files:
+#   /var/lib/z0-wallet-rpc/<network>/z0-wallet.json   wallet (full, or watch-only for deposits)
+#   /var/lib/z0-wallet-rpc/<network>/rpc-token        this server's bearer token (created 0600)
+#   /etc/z0/wallet-rpc-<network>.passphrase           root:root 0600, first line = passphrase
+#   /etc/z0/<network>.env                             ports and node URL (env/<network>.env)
+#
+# Order: the node creates its rpc-token on first start. If this unit starts before that file
+# exists, LoadCredential fails and Restart= retries after RestartSec.
+
+[Unit]
+Description=z0 wallet RPC (%i)
+Requires=z0d@%i.service
+After=z0d@%i.service
+
+[Service]
+Type=simple
+User=z0-wallet
+Group=z0-wallet
+EnvironmentFile=/etc/z0/%i.env
+LoadCredential=node-token:/var/lib/z0d/%i/rpc-token
+LoadCredential=passphrase:/etc/z0/wallet-rpc-%i.passphrase
+ExecStart=/usr/local/bin/z0-wallet-rpc \
+    --wallet /var/lib/z0-wallet-rpc/%i/z0-wallet.json \
+    --passphrase-file ${CREDENTIALS_DIRECTORY}/passphrase \
+    --listen ${Z0_WALLET_RPC_LISTEN} \
+    --token-file /var/lib/z0-wallet-rpc/%i/rpc-token \
+    --node ${Z0_NODE_URL} \
+    --node-token-file ${CREDENTIALS_DIRECTORY}/node-token
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+
+StateDirectory=z0-wallet-rpc/%i
+StateDirectoryMode=0700
+UMask=0077
+
+# Hardening (as z0d). The wallet holds spending keys in memory: no core dumps.
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

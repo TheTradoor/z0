@@ -1,0 +1,59 @@
+//! z0-explorer: serve the block explorer page and its read-only JSON API.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::Parser;
+use z0_explorer::{serve, Explorer, NodeFactory};
+use z0_wallet::{HttpNode, NodeRpc};
+use zeroize::Zeroizing;
+
+#[derive(Parser)]
+#[command(name = "z0-explorer", version, about = "z0 block explorer: public chain data only")]
+struct Cli {
+    /// Listen address.
+    #[arg(long, default_value = "127.0.0.1:9950")]
+    listen: String,
+    /// z0d RPC URL.
+    #[arg(long, default_value = "http://127.0.0.1:9930")]
+    node: String,
+    /// z0d RPC token file (kept in this process, never sent to browsers).
+    #[arg(long, default_value = "z0-data/rpc-token")]
+    token_file: PathBuf,
+    /// History store for charts and 24 hour figures (a JSON lines file of public block data).
+    /// Without it the history lives in memory and restarts with the process.
+    #[arg(long)]
+    history_file: Option<PathBuf>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let token = match std::fs::read_to_string(&cli.token_file) {
+        Ok(t) => Zeroizing::new(t.trim().to_string()),
+        Err(e) => {
+            eprintln!("z0-explorer: cannot read {}: {e}", cli.token_file.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let url = cli.node.clone();
+    let factory: NodeFactory = Arc::new(move || Box::new(HttpNode::new(&url, &token)) as Box<dyn NodeRpc>);
+    eprintln!("z0-explorer: http://{} (node {})", cli.listen, cli.node);
+    let history = match &cli.history_file {
+        Some(path) => match z0_explorer::history::History::open(path) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("z0-explorer: cannot open {}: {e}", path.display());
+                return ExitCode::FAILURE;
+            }
+        },
+        None => z0_explorer::history::History::memory(),
+    };
+    match serve(Arc::new(Explorer::with_history(factory, history)), &cli.listen) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("z0-explorer: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

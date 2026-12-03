@@ -1,0 +1,832 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>z0 explorer</title>
+<style>
+/* The z0 design system (same tokens as the desktop wallet, crates/z0-wallet-gui/ui/theme.slint):
+   "z0 Iris" violet with an "Aqua" second hue, a 4-point spacing scale, radii 6/10/16/22, three
+   elevations, and light/dark palettes whose text pairs meet WCAG AA. */
+:root {
+  --bg: #f6f7fb; --surface: #ffffff; --raised: #ffffff; --surface-alt: #f1f2f8; --hover: #eceef5; --pressed: #e2e5ef;
+  --border: #e3e6ee; --border-strong: #ccd1de; --input: #ffffff;
+  --bar: #fffffff2; --bar-border: #e1e4ed;
+  --text: #10131c; --muted: #535b6d; --faint: #646c7f;
+  --accent: #5b4bf0; --accent-hover: #4f3fe3; --accent-text: #4b3bdb; --accent-soft: #5b4bf01a; --accent-line: #5b4bf055;
+  --aqua: #0f7fb8; --focus: #5b4bf0;
+  --success: #087a51; --success-soft: #087a5116; --warning: #8f5a00; --warning-soft: #f59e0b1f; --danger: #c42b2b; --danger-soft: #c42b2b14;
+  --miner: #5b4bf0; --dev: #0f7fb8; --stake: #087a51; --fund: #a0560e; --issued: #10131c; --remaining: #e3e6ee;
+  --shadow-1: #10131c0f; --shadow-2: #10131c24; --shadow-3: #10131c33;
+  --glow: #5b45f522;
+  --brand: linear-gradient(120deg, #5038e6 0%, #1469a8 100%);
+  --r-xs: 6px; --r-sm: 10px; --r: 16px; --r-lg: 22px;
+  --mono: ui-monospace, "SFMono-Regular", "Cascadia Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0a0b10; --surface: #13151d; --raised: #191c26; --surface-alt: #1c1f2b; --hover: #232737; --pressed: #2b3044;
+    --border: #252a38; --border-strong: #353b4d; --input: #0f1118;
+    --bar: #171a24f2; --bar-border: #2c3244;
+    --text: #eceef5; --muted: #a3aabb; --faint: #828a9e;
+    --accent-hover: #6c5df5; --accent-text: #a69bff; --accent-soft: #5b4bf033; --accent-line: #5b4bf080;
+    --aqua: #38c8f0; --focus: #a69bff;
+    --success: #3ddc97; --success-soft: #3ddc9722; --warning: #f5b83d; --warning-soft: #f5b83d1f; --danger: #ff7b7b; --danger-soft: #ff7b7b1f;
+    --miner: #8b7cff; --dev: #38c8f0; --stake: #3ddc97; --fund: #f0a050; --issued: #eceef5; --remaining: #252a38;
+    --shadow-1: #00000000; --shadow-2: #00000099; --shadow-3: #000000b3;
+    --glow: #5b45f533;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0a0b10; --surface: #13151d; --raised: #191c26; --surface-alt: #1c1f2b; --hover: #232737; --pressed: #2b3044;
+  --border: #252a38; --border-strong: #353b4d; --input: #0f1118;
+  --bar: #171a24f2; --bar-border: #2c3244;
+  --text: #eceef5; --muted: #a3aabb; --faint: #828a9e;
+  --accent-hover: #6c5df5; --accent-text: #a69bff; --accent-soft: #5b4bf033; --accent-line: #5b4bf080;
+  --aqua: #38c8f0; --focus: #a69bff;
+  --success: #3ddc97; --success-soft: #3ddc9722; --warning: #f5b83d; --warning-soft: #f5b83d1f; --danger: #ff7b7b; --danger-soft: #ff7b7b1f;
+  --miner: #8b7cff; --dev: #38c8f0; --stake: #3ddc97; --fund: #f0a050; --issued: #eceef5; --remaining: #252a38;
+  --shadow-1: #00000000; --shadow-2: #00000099; --shadow-3: #000000b3;
+  --glow: #5b45f533;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; color: var(--text); }
+body {
+  font: 14px/1.5 Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: radial-gradient(1200px 520px at 50% -160px, var(--glow), transparent 70%) no-repeat, var(--bg);
+  min-height: 100vh; -webkit-font-smoothing: antialiased;
+}
+.mono { font-family: var(--mono); font-size: 12.5px; }
+a { color: var(--accent-text); text-decoration: none; }
+a:hover { text-decoration: underline; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 6px; }
+button { font: inherit; color: inherit; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* ---- Floating pill navigation ---- */
+header { position: sticky; top: 16px; z-index: 20; display: flex; justify-content: center; padding: 0 12px; margin-top: 16px; }
+nav {
+  display: flex; align-items: center; gap: 2px; padding: 7px; border-radius: 999px; max-width: 100%; min-width: 0;
+  background: var(--bar); border: 1px solid var(--bar-border); box-shadow: 0 10px 32px var(--shadow-2);
+  backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+}
+.brand { display: flex; align-items: center; gap: 10px; padding: 0 12px 0 2px; font-weight: 750; white-space: nowrap; color: var(--text); }
+.brand:hover { text-decoration: none; }
+.brand svg { width: 38px; height: 38px; display: block; }
+.items { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; min-width: 0; }
+.items::-webkit-scrollbar { display: none; }
+nav a.item {
+  display: flex; align-items: center; gap: 8px; color: var(--text); padding: 0 15px; height: 40px; border-radius: 999px;
+  white-space: nowrap; font-weight: 550; transition: background .15s;
+}
+nav a.item svg { width: 17px; height: 17px; color: var(--muted); }
+nav a.item:hover { background: var(--hover); text-decoration: none; }
+nav a.item.active { background: var(--accent); color: #fff; box-shadow: 0 4px 14px #5b45f540; }
+nav a.item.active svg { color: #fff; }
+.sep { width: 1px; height: 24px; background: var(--border); margin: 0 6px; flex: none; }
+.search { position: relative; flex: none; }
+.search input {
+  width: 330px; height: 40px; border: 1px solid var(--border); background: var(--surface-alt); color: var(--text);
+  border-radius: 999px; padding: 0 14px 0 38px; font: inherit; font-size: 13.5px; outline: none; transition: border-color .15s, box-shadow .15s;
+}
+.search input::placeholder { color: var(--faint); }
+.search input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); background: var(--input); }
+.search > svg { position: absolute; left: 13px; top: 12px; width: 16px; height: 16px; color: var(--faint); pointer-events: none; }
+.hint {
+  position: absolute; left: 0; right: 0; top: 48px; padding: 10px 12px; border-radius: 12px; font-size: 12.5px;
+  background: var(--raised); border: 1px solid var(--border); box-shadow: 0 12px 32px var(--shadow-3); color: var(--muted); display: none;
+}
+.hint.show { display: block; }
+.hint b { color: var(--text); }
+.icon-btn {
+  width: 40px; height: 40px; border-radius: 999px; border: 0; background: transparent; cursor: pointer; display: grid; place-items: center; color: var(--muted); flex: none;
+}
+.icon-btn:hover { background: var(--hover); color: var(--text); }
+.icon-btn svg { width: 18px; height: 18px; }
+.net-badge[hidden] { display: none; }
+.net-badge { font-size: 11px; font-weight: 750; letter-spacing: .08em; color: var(--warning); background: var(--warning-soft); padding: 4px 10px; border-radius: 999px; white-space: nowrap; margin: 0 4px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--success); box-shadow: 0 0 0 4px var(--success-soft); flex: none; margin-left: 6px; }
+.dot.off { background: var(--danger); box-shadow: 0 0 0 4px var(--danger-soft); }
+.search-row { display: none; }
+
+/* ---- Page ---- */
+main { max-width: 1120px; margin: 0 auto; padding: 34px 28px 64px; min-width: 0; }
+html, body { overflow-x: hidden; }
+.page-head { display: flex; align-items: flex-end; gap: 16px; margin-bottom: 22px; flex-wrap: wrap; }
+.page-head > div:first-child { flex: 1; min-width: 240px; }
+.crumb { font-size: 12.5px; font-weight: 650; display: inline-flex; gap: 6px; align-items: center; margin-bottom: 4px; }
+h1 { font-size: 28px; line-height: 1.2; margin: 0 0 6px; letter-spacing: -.02em; font-weight: 750; }
+h2 { font-size: 15px; margin: 0; font-weight: 650; }
+.sub { color: var(--muted); margin: 0; }
+.grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); margin-bottom: 16px; }
+.cols { display: grid; gap: 16px; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); margin-bottom: 16px; }
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); padding: 20px;
+  box-shadow: 0 3px 16px var(--shadow-1); margin-bottom: 16px; min-width: 0;
+}
+.grid .card, .cols .card { margin-bottom: 0; }
+.card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.card-head .tile { width: 30px; height: 30px; border-radius: 9px; background: var(--accent-soft); color: var(--accent-text); display: grid; place-items: center; flex: none; }
+.card-head .tile svg { width: 16px; height: 16px; }
+.card-head .spacer { flex: 1; }
+.card.flush { padding: 0; overflow: hidden; }
+.card.flush .card-head { padding: 18px 20px 0; }
+.k { color: var(--muted); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; }
+.v { font-size: 22px; font-weight: 700; margin-top: 6px; font-variant-numeric: tabular-nums; letter-spacing: -.01em; overflow-wrap: anywhere; }
+.v small { font-size: 12px; color: var(--muted); font-weight: 650; margin-left: 3px; }
+.note { color: var(--muted); font-size: 12.5px; margin: 10px 0 0; }
+.faint { color: var(--faint); }
+
+/* Hero */
+.hero {
+  position: relative; overflow: hidden; border-radius: var(--r-lg); padding: 28px; color: #fff; margin-bottom: 16px;
+  background: var(--brand); box-shadow: 0 14px 36px #5b45f540;
+}
+.hero::before, .hero::after { content: ""; position: absolute; border-radius: 50%; pointer-events: none; }
+.hero::before { width: 320px; height: 320px; right: -90px; top: -130px; border: 36px solid #ffffff10; }
+.hero::after { width: 180px; height: 180px; right: 60px; bottom: -110px; border: 18px solid #ffffff0c; }
+.hero .k { color: #ffffffd9; }
+.hero-row { display: flex; gap: 32px; flex-wrap: wrap; align-items: flex-end; position: relative; z-index: 1; }
+.hero-main { flex: 1; min-width: 220px; }
+.hero-main .big { font-size: 44px; font-weight: 750; letter-spacing: -.03em; line-height: 1.1; margin-top: 6px; font-variant-numeric: tabular-nums; }
+.hero-stat .v { color: #fff; font-size: 20px; }
+.hero-stat .note { color: #ffffffd9; margin-top: 2px; }
+.hero .meter { margin-top: 20px; }
+
+/* Bars and legends */
+.meter { height: 10px; border-radius: 99px; background: var(--surface-alt); overflow: hidden; display: flex; }
+.meter span { display: block; height: 100%; }
+.hero .meter { background: #ffffff2a; }
+.legend { display: flex; gap: 8px 18px; flex-wrap: wrap; color: var(--muted); font-size: 12.5px; margin-top: 12px; }
+.legend i { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 7px; vertical-align: 0; }
+.legend b { color: var(--text); font-weight: 650; margin-left: 4px; }
+.hero .legend { color: #ffffffd9; }
+.hero .legend b { color: #fff; }
+
+/* Donut */
+.donut-wrap { display: flex; gap: 22px; align-items: center; flex-wrap: wrap; }
+.donut { width: 168px; height: 168px; flex: none; }
+.donut text { fill: var(--text); }
+.donut .pct { font-size: 22px; font-weight: 750; }
+.donut .lbl { font-size: 10.5px; fill: var(--muted); font-weight: 600; letter-spacing: .06em; }
+.rows { flex: 1; min-width: 200px; display: grid; gap: 10px; }
+.row { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.row i { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+.row span { color: var(--muted); flex: 1; }
+.row b { font-variant-numeric: tabular-nums; font-weight: 650; }
+
+/* Tables */
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th { text-align: left; color: var(--muted); font-weight: 700; font-size: 11px; letter-spacing: .07em; text-transform: uppercase; padding: 10px 14px; border-bottom: 1px solid var(--border); white-space: nowrap; background: var(--surface); }
+td { padding: 11px 14px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+tr:last-child td { border-bottom: none; }
+tbody tr { transition: background .12s; }
+tbody tr:hover td { background: var(--hover); }
+tbody tr.link { cursor: pointer; }
+td.r, th.r { text-align: right; }
+.scroll { overflow-x: auto; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 99px; font-size: 12px; font-weight: 650; white-space: nowrap; }
+.pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.pill.plain::before { display: none; }
+.p-sha256d { background: var(--accent-soft); color: var(--accent-text); }
+.p-qpow { background: var(--success-soft); color: var(--success); }
+.p-scrypt { background: var(--warning-soft); color: var(--warning); }
+.ok { background: var(--success-soft); color: var(--success); }
+.no { background: var(--warning-soft); color: var(--warning); }
+.neutral { background: var(--surface-alt); color: var(--muted); }
+.kv { display: grid; grid-template-columns: 190px 1fr; gap: 0; }
+.kv > div { padding: 11px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; min-width: 0; }
+.kv > div:nth-child(odd) { color: var(--muted); }
+.kv > div:nth-last-child(-n+2) { border-bottom: none; }
+.copy {
+  border: 1px solid var(--border); background: var(--surface); border-radius: 8px; padding: 3px 9px; font-size: 12px; cursor: pointer; color: var(--muted);
+  margin-left: 8px; vertical-align: 1px; white-space: nowrap;
+}
+.copy:hover { background: var(--hover); color: var(--text); }
+.copy.done { color: var(--success); border-color: var(--success); }
+.hash { display: inline; word-break: break-all; }
+
+/* Block list as cards (overview) */
+.blist { display: grid; }
+.bitem { display: grid; grid-template-columns: 52px 1fr auto; gap: 14px; align-items: center; padding: 12px 20px; border-top: 1px solid var(--border); color: inherit; }
+.bitem:hover { background: var(--hover); text-decoration: none; }
+.bnum { width: 52px; height: 44px; border-radius: 12px; background: var(--accent-soft); color: var(--accent-text); display: grid; place-items: center; font-weight: 750; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.bmeta { min-width: 0; }
+.bmeta .t { font-weight: 650; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.bmeta .s { color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bright { text-align: right; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.bright b { color: var(--text); font-weight: 650; font-variant-numeric: tabular-nums; display: block; font-size: 13px; }
+
+/* Chart */
+.chart svg { display: block; width: 100%; height: auto; }
+.chart text { fill: var(--faint); font-size: 11px; font-family: inherit; }
+.chart .grid-line { stroke: var(--border); }
+.tip { position: absolute; pointer-events: none; background: var(--raised); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; font-size: 12px; box-shadow: 0 10px 28px var(--shadow-3); display: none; white-space: nowrap; z-index: 5; }
+.tip b { font-variant-numeric: tabular-nums; }
+.chart { position: relative; }
+
+/* Buttons, pager */
+.btn {
+  display: inline-flex; align-items: center; gap: 8px; height: 38px; padding: 0 16px; border-radius: 11px; font-weight: 600; cursor: pointer;
+  border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); font-size: 13.5px;
+}
+.btn:hover { background: var(--hover); text-decoration: none; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.primary:hover { background: var(--accent-hover); }
+.btn[aria-disabled="true"] { opacity: .45; pointer-events: none; }
+.btn svg { width: 16px; height: 16px; }
+.pager { display: flex; gap: 10px; justify-content: space-between; align-items: center; padding: 14px 20px; border-top: 1px solid var(--border); flex-wrap: wrap; }
+.pager .faint { font-size: 12.5px; }
+
+/* States */
+.state { text-align: center; padding: 44px 24px; }
+.emblem { width: 88px; height: 88px; border-radius: 50%; background: color-mix(in srgb, var(--accent-soft) 40%, transparent); display: grid; place-items: center; margin: 0 auto 16px; }
+.emblem > div { width: 64px; height: 64px; border-radius: 50%; background: var(--accent-soft); display: grid; place-items: center; color: var(--accent-text); }
+.emblem svg { width: 28px; height: 28px; }
+.state.err .emblem > div { background: var(--danger-soft); color: var(--danger); }
+.state h2 { font-size: 17px; margin-bottom: 6px; }
+.state p { color: var(--muted); margin: 0 auto 16px; max-width: 520px; font-size: 13.5px; }
+.sk { border-radius: 8px; background: var(--surface-alt); animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .5; } }
+.badge-type { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 750; letter-spacing: .08em; text-transform: uppercase; color: var(--accent-text); background: var(--accent-soft); padding: 4px 10px; border-radius: 99px; margin-bottom: 10px; }
+.privacy { display: flex; gap: 12px; align-items: flex-start; background: var(--accent-soft); border-radius: var(--r-sm); padding: 14px; font-size: 13px; color: var(--muted); margin-top: 14px; }
+.privacy svg { width: 18px; height: 18px; color: var(--accent-text); flex: none; margin-top: 1px; }
+.privacy b { color: var(--text); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.fam { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
+footer { text-align: center; color: var(--faint); font-size: 12px; padding: 8px 16px 32px; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+/* ---- Responsive ---- */
+@media (max-width: 1080px) {
+  nav .search { display: none; }
+  .search-row { display: block; max-width: 1120px; margin: 18px auto 0; padding: 0 28px; }
+  .search-row .search input { width: 100%; }
+}
+@media (max-width: 860px) {
+  .cols { grid-template-columns: minmax(0, 1fr); }
+  nav a.item span { display: none; }
+  nav a.item { padding: 0 12px; }
+  .brand b { display: none; }
+}
+@media (max-width: 640px) {
+  .brand { padding-right: 4px; }
+  nav a.item { padding: 0 10px; }
+  .sep { margin: 0 3px; }
+  main { padding: 24px 16px 48px; }
+  .search-row { padding: 0 16px; }
+  .hero { padding: 22px; }
+  .hero-main .big { font-size: 34px; }
+  .kv { grid-template-columns: 1fr; }
+  .kv > div:nth-child(odd) { padding-bottom: 0; border-bottom: none; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; font-weight: 700; }
+  .kv > div:nth-child(even) { padding-top: 4px; }
+  h1 { font-size: 24px; }
+  .net-badge { display: none; }
+  .bitem { grid-template-columns: 46px 1fr; }
+  .bright { grid-column: 2; text-align: left; }
+  .bright b { display: inline; margin-right: 8px; }
+  .hide-sm { display: none; }
+}
+</style>
+</head>
+<body>
+<header>
+  <nav aria-label="Explorer">
+    <a class="brand" href="#/" aria-label="z0 explorer home">
+      <svg viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5038e6"/><stop offset="1" stop-color="#1469a8"/></linearGradient></defs><rect width="64" height="64" rx="18" fill="url(#lg)"/><circle cx="32" cy="32" r="14.5" fill="none" stroke="#fff" stroke-width="5.5"/><path d="M21.5 42.5L42.5 21.5" stroke="#fff" stroke-width="5.5" stroke-linecap="round"/><circle cx="46.5" cy="17.5" r="3" fill="#7fe3ff"/></svg>
+      <b>z0 explorer</b>
+    </a>
+    <div class="items">
+      <a class="item" href="#/" data-r=""><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/></svg><span>Overview</span></a>
+      <a class="item" href="#/blocks" data-r="blocks"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/></svg><span>Blocks</span></a>
+      <a class="item" href="#/supply" data-r="supply"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V10"/><path d="M10 20V4"/><path d="M16 20v-7"/><path d="M21 20H3"/></svg><span>Supply</span></a>
+      <a class="item" href="#/devfund" data-r="devfund"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 8l-4 4 4 4"/><path d="M16 8l4 4-4 4"/><path d="M13.5 5l-3 14"/></svg><span>Dev fund</span></a>
+      <a class="item" href="#/staking" data-r="staking"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg><span>Staking</span></a>
+    </div>
+    <span class="sep"></span>
+    <form class="search" id="sf" role="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg><label class="sr" for="q">Search</label><input id="q" placeholder="Height, block id, commitment, nullifier or z0pay1 proof" autocomplete="off" spellcheck="false"><div class="hint" id="qh" role="status"></div></form>
+    <span class="dot" id="nodedot" title="Node"></span>
+    <span class="net-badge" id="net" hidden></span>
+    <button class="icon-btn" id="theme" type="button" aria-label="Theme: system"></button>
+  </nav>
+</header>
+<div class="search-row"><form class="search" id="sf2" role="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg><label class="sr" for="q2">Search</label><input id="q2" placeholder="Height, block id, commitment, nullifier or z0pay1 proof" autocomplete="off" spellcheck="false"><div class="hint" id="qh2" role="status"></div></form></div>
+<main id="app" aria-live="polite"></main>
+<footer>z0 explorer · shows only what the chain publishes: payment amounts and parties are encrypted and never shown.</footer>
+<script>
+"use strict";
+const ATOMS = 100000000n;
+const app = document.getElementById("app");
+const NS = "http://www.w3.org/2000/svg";
+const ICON = {
+  block: '<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>',
+  supply: '<path d="M4 20V10"/><path d="M10 20V4"/><path d="M16 20v-7"/><path d="M21 20H3"/>',
+  coin: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v9"/><path d="M9.5 9.5h4a1.5 1.5 0 0 1 0 3h-3a1.5 1.5 0 0 0 0 3h4"/>',
+  chart: '<path d="M4 19l5-6 4 3 7-9"/><path d="M15 7h5v5"/>',
+  shield: '<path d="M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/>',
+  lock: '<rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/>',
+  alert: '<circle cx="12" cy="12" r="9"/><path d="M12 7.5v5"/><path d="M12 16h.01"/>',
+  search: '<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>',
+  inbox: '<path d="M3.5 13.5l2.6-7.2A2 2 0 0 1 8 5h8a2 2 0 0 1 1.9 1.3l2.6 7.2"/><path d="M3.5 13.5V18a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-4.5h-5l-1.5 2.5h-4l-1.5-2.5z"/>',
+  code: '<path d="M8 8l-4 4 4 4"/><path d="M16 8l4 4-4 4"/><path d="M13.5 5l-3 14"/>',
+  left: '<path d="M15 6l-6 6 6 6"/>', right: '<path d="M9 6l6 6-6 6"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/>',
+  moon: '<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/>',
+  monitor: '<rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M8.5 20h7M12 16.5V20"/>',
+  key: '<circle cx="8" cy="15" r="4"/><path d="M11 12l9-9"/><path d="M16 7l3 3"/>',
+  eyeoff: '<path d="M10.6 5.6A9.8 9.8 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a17 17 0 0 1-2.6 3.4"/><path d="M6.6 6.7C3.9 8.4 2.5 12 2.5 12S6 18.5 12 18.5c1.8 0 3.3-.5 4.6-1.3"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/><path d="M3 3l18 18"/>',
+};
+function icon(name, cls) {
+  const s = document.createElementNS(NS, "svg");
+  s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("fill", "none"); s.setAttribute("stroke", "currentColor");
+  s.setAttribute("stroke-width", "1.8"); s.setAttribute("stroke-linecap", "round"); s.setAttribute("stroke-linejoin", "round");
+  s.setAttribute("aria-hidden", "true"); if (cls) s.setAttribute("class", cls);
+  s.innerHTML = ICON[name] || "";
+  return s;
+}
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") e.className = v; else if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v);
+  }
+  for (const k of kids.flat()) if (k !== null && k !== undefined && k !== false) e.append(k instanceof Node ? k : String(k));
+  return e;
+}
+function z0(atoms, digits) {
+  if (atoms === null || atoms === undefined) return "–";
+  const a = BigInt(atoms), w = a / ATOMS, f = (a % ATOMS).toString().padStart(8, "0");
+  const frac = digits === undefined ? f.replace(/0+$/, "") : f.slice(0, digits);
+  return w.toLocaleString("en-US") + (frac ? "." + frac : "");
+}
+const z0t = (a, d) => z0(a, d) + " Z0";
+const num = n => Number(n || 0).toLocaleString("en-US");
+function short(h, n) { n = n || 10; return h && h.length > 2 * n ? h.slice(0, n) + "…" + h.slice(-6) : (h || "–"); }
+function shortAddr(a) { if (!a) return "–"; const s = a.indexOf("1"); return a.slice(0, s + 9) + "…" + a.slice(-8); }
+function ago(t) {
+  if (!t) return "–";
+  const s = Math.max(0, Math.floor(Date.now() / 1000) - t);
+  if (s < 90) return s + " s ago"; if (s < 5400) return Math.round(s / 60) + " min ago";
+  if (s < 172800) return Math.round(s / 3600) + " h ago"; return Math.round(s / 86400) + " d ago";
+}
+function utc(t) { return t ? new Date(t * 1000).toISOString().replace("T", " ").slice(0, 19) + " UTC" : "–"; }
+function fam(f) { return f ? el("span", { class: "pill p-" + f }, f) : el("span", { class: "pill neutral" }, "genesis"); }
+function finalPill(b) { return el("span", { class: "pill " + (b ? "ok" : "no") }, b ? "final" : "not final yet"); }
+async function api(path) {
+  let r;
+  try { r = await fetch(path, { cache: "no-store" }); } catch (e) { throw new Error("The explorer server did not answer. Is it still running?"); }
+  let j = null;
+  try { j = await r.json(); } catch (e) { /* not JSON */ }
+  if (!r.ok || !j || j.error) {
+    const err = new Error((j && j.error) || ("HTTP " + r.status));
+    err.status = r.status; throw err;
+  }
+  return j;
+}
+function copyBtn(text, label) {
+  const b = el("button", { class: "copy", type: "button", "aria-label": "Copy " + (label || "") }, "Copy");
+  b.addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; b.classList.add("done"); }
+    catch (e) { b.textContent = "Select and copy"; }
+    setTimeout(() => { b.textContent = "Copy"; b.classList.remove("done"); }, 1800);
+  });
+  return b;
+}
+function stat(k, v, sub, unit) {
+  return el("div", { class: "card" }, el("div", { class: "k" }, k), el("div", { class: "v" }, v, unit ? el("small", {}, unit) : null), sub ? el("p", { class: "note" }, sub) : null);
+}
+function cardHead(title, ic, ...extra) {
+  return el("div", { class: "card-head" }, ic ? el("span", { class: "tile" }, icon(ic)) : null, el("h2", {}, title), el("span", { class: "spacer" }), ...extra);
+}
+function blockLink(h) { return el("a", { href: "#/block/" + h }, num(h)); }
+function table(head, rows, right, onRow) {
+  right = right || [];
+  return el("div", { class: "scroll" }, el("table", {},
+    el("thead", {}, el("tr", {}, head.map((h, i) => el("th", { class: right.includes(i) ? "r" : "", scope: "col" }, h)))),
+    el("tbody", {}, rows.map((r, ri) => {
+      const tr = el("tr", { class: onRow ? "link" : "" }, r.map((c, i) => el("td", { class: right.includes(i) ? "r" : "" }, c)));
+      if (onRow) tr.addEventListener("click", ev => { if (!ev.target.closest("a,button")) onRow(ri); });
+      return tr;
+    }))));
+}
+function head(title, sub, crumb, ...extra) {
+  return el("div", { class: "page-head" }, el("div", {}, crumb || null, el("h1", {}, title), sub ? el("p", { class: "sub" }, sub) : null), ...extra);
+}
+function show(...nodes) { app.replaceChildren(...nodes.filter(n => n !== null && n !== undefined && n !== false)); window.scrollTo(0, 0); }
+function emptyState(ic, title, text, action) {
+  return el("div", { class: "state" }, el("div", { class: "emblem" }, el("div", {}, icon(ic))), el("h2", {}, title), el("p", {}, text), action || null);
+}
+function fail(e) {
+  const offline = e.status === 502 || /node|connect|refused/i.test(e.message);
+  show(el("div", { class: "card" }, el("div", { class: "state err" },
+    el("div", { class: "emblem" }, el("div", {}, icon("alert"))),
+    el("h2", {}, offline ? "The node is not answering" : "Something went wrong"),
+    el("p", {}, e.message),
+    el("button", { class: "btn primary", type: "button", onclick: () => route() }, "Try again"))));
+}
+function skeleton() {
+  const line = (w, h) => el("div", { class: "sk", style: `width:${w};max-width:100%;height:${h}px;margin-bottom:12px` });
+  show(el("div", {}, line("220px", 30), line("420px", 14)),
+    el("div", { class: "grid" }, [0, 1, 2, 3].map(() => el("div", { class: "card" }, line("40%", 10), line("70%", 22)))),
+    el("div", { class: "card" }, line("30%", 14), line("100%", 160)));
+}
+
+/* ---- Charts ---- */
+function svgEl(tag, a, text) { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(a)) e.setAttribute(k, v); if (text !== undefined) e.textContent = text; return e; }
+function donut(parts, total, centre, label) {
+  const R = 64, C = 2 * Math.PI * R, svg = svgEl("svg", { viewBox: "0 0 168 168", class: "donut", role: "img", "aria-label": label });
+  svg.append(svgEl("circle", { cx: 84, cy: 84, r: R, fill: "none", stroke: "var(--remaining)", "stroke-width": 18 }));
+  let off = 0;
+  for (const [v, c] of parts) {
+    const frac = total > 0 ? Number(v) / total : 0;
+    if (frac <= 0) continue;
+    const len = Math.max(frac * C, 1.5);
+    svg.append(svgEl("circle", { cx: 84, cy: 84, r: R, fill: "none", stroke: c, "stroke-width": 18, "stroke-dasharray": `${len} ${C - len}`, "stroke-dashoffset": -off, transform: "rotate(-90 84 84)" }));
+    off += frac * C;
+  }
+  svg.append(svgEl("text", { x: 84, y: 84, "text-anchor": "middle", class: "pct" }, centre));
+  svg.append(svgEl("text", { x: 84, y: 104, "text-anchor": "middle", class: "lbl" }, "ISSUED"));
+  return svg;
+}
+function pctOf(v, cap) {
+  const p = 100 * Number(v) / Number(cap);
+  return p === 0 ? "0%" : p < 0.01 ? "<0.01%" : p.toLocaleString("en-US", { maximumFractionDigits: p < 1 ? 3 : 1 }) + "%";
+}
+// Stacked area of miner / development / staking issuance over height, with a hover read-out.
+function issuanceChart(points) {
+  const W = 1000, H = 280, L = 74, B = 30, T = 12, R = 14;
+  const wrap = el("div", { class: "chart" });
+  if (!points || points.length < 2) { wrap.append(el("p", { class: "note" }, "Not enough blocks yet to draw issuance.")); return wrap; }
+  const maxH = Math.max(1, ...points.map(p => p.height)), minH = Math.min(...points.map(p => p.height));
+  const maxV = Math.max(1, ...points.map(p => p.issued));
+  const x = h => L + (W - L - R) * (h - minH) / Math.max(1, maxH - minH), y = v => T + (H - T - B) * (1 - v / maxV);
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Issuance over time by recipient" });
+  const defs = svgEl("defs", {});
+  for (const [id, c] of [["gm", "var(--miner)"], ["gd", "var(--dev)"], ["gs", "var(--stake)"]]) {
+    const g = svgEl("linearGradient", { id, x1: 0, y1: 0, x2: 0, y2: 1 });
+    g.append(svgEl("stop", { offset: "0", "stop-color": c, "stop-opacity": ".55" }), svgEl("stop", { offset: "1", "stop-color": c, "stop-opacity": ".12" }));
+    defs.append(g);
+  }
+  svg.append(defs);
+  for (let i = 0; i <= 4; i++) {
+    const v = maxV * i / 4;
+    svg.append(svgEl("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), class: "grid-line", "stroke-dasharray": i ? "3 5" : "" }));
+    svg.append(svgEl("text", { x: L - 10, y: y(v) + 4, "text-anchor": "end" }, (v / 1e8).toLocaleString("en-US", { maximumFractionDigits: v / 1e8 < 10 ? 2 : 0 })));
+  }
+  svg.append(svgEl("text", { x: L, y: H - 8 }, "height " + num(minH)));
+  svg.append(svgEl("text", { x: W - R, y: H - 8, "text-anchor": "end" }, "height " + num(maxH)));
+  // Stack: miner at the bottom, development, then staking claims.
+  const layers = [["miner", "url(#gm)", "var(--miner)"], ["development", "url(#gd)", "var(--dev)"], ["staking_claims", "url(#gs)", "var(--stake)"]];
+  const base = points.map(() => 0);
+  for (const [k, fill, stroke] of layers) {
+    const top = points.map((p, i) => base[i] + Number(p[k] || 0));
+    const up = points.map((p, i) => `${x(p.height).toFixed(1)} ${y(top[i]).toFixed(1)}`);
+    const down = points.map((p, i) => `${x(p.height).toFixed(1)} ${y(base[i]).toFixed(1)}`).reverse();
+    svg.append(svgEl("path", { d: "M" + up.join(" L") + " L" + down.join(" L") + " Z", fill }));
+    svg.append(svgEl("path", { d: "M" + up.join(" L"), fill: "none", stroke, "stroke-width": 1.6 }));
+    top.forEach((t, i) => base[i] = t);
+  }
+  const cursor = svgEl("line", { y1: T, y2: H - B, stroke: "var(--border-strong)", "stroke-dasharray": "3 3", visibility: "hidden" });
+  svg.append(cursor);
+  const tip = el("div", { class: "tip" });
+  wrap.append(svg, tip);
+  svg.addEventListener("mousemove", ev => {
+    const r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) * W / r.width;
+    const h = minH + (px - L) / (W - L - R) * (maxH - minH);
+    let best = points[0];
+    for (const p of points) if (Math.abs(p.height - h) < Math.abs(best.height - h)) best = p;
+    cursor.setAttribute("x1", x(best.height)); cursor.setAttribute("x2", x(best.height)); cursor.setAttribute("visibility", "visible");
+    tip.replaceChildren(el("div", {}, "Height ", el("b", {}, num(best.height))), el("div", {}, "Issued ", el("b", {}, z0t(best.issued, 2))),
+      el("div", { class: "faint" }, "Miners " + z0(best.miner, 2) + " · Dev " + z0(best.development, 2) + " · Staking " + z0(best.staking_claims, 2)));
+    tip.style.display = "block";
+    const left = (ev.clientX - r.left) + 14, w = tip.offsetWidth;
+    tip.style.left = Math.min(left, r.width - w - 4) + "px"; tip.style.top = "8px";
+  });
+  svg.addEventListener("mouseleave", () => { tip.style.display = "none"; cursor.setAttribute("visibility", "hidden"); });
+  return wrap;
+}
+function supplyLegend(s, onHero) {
+  return el("div", { class: "legend" },
+    el("span", {}, el("i", { style: "background:" + (onHero ? "#fff" : "var(--miner)") }), "Miners", el("b", {}, z0(s.issued_by.miner, 2))),
+    el("span", {}, el("i", { style: "background:" + (onHero ? "#ffffffb0" : "var(--dev)") }), "Development", el("b", {}, z0(s.issued_by.development, 2))),
+    el("span", {}, el("i", { style: "background:" + (onHero ? "#ffffff70" : "var(--stake)") }), "Staking claims", el("b", {}, z0(s.issued_by.staking_claims, 2))),
+    ...fundParts(s).map(([v, label]) => el("span", {}, el("i", { style: "background:" + (onHero ? "#ffffff40" : "var(--fund)") }), label, el("b", {}, z0(v, 2)))));
+}
+/* Emission v2: genesis premine (launch reserve) and founders' reward; empty on networks with dev rules. */
+function fundParts(s) {
+  const by = s.issued_by || {}, f = by.founders || [0, 0];
+  const parts = [[Number(by.premine || 0), "Premine (launch reserve)"], [Number(f[0] || 0) + Number(f[1] || 0), "Founders"]];
+  return parts.filter(([v]) => v > 0);
+}
+function supplyMeter(s, onHero) {
+  const cap = Number(s.max_supply), p = v => (100 * Number(v) / cap) + "%";
+  return el("div", { class: "meter", role: "img", "aria-label": "Issued " + pctOf(s.issued, cap) + " of the maximum supply" },
+    el("span", { style: `width:${p(s.issued_by.miner)};background:${onHero ? "#fff" : "var(--miner)"}` }),
+    el("span", { style: `width:${p(s.issued_by.development)};background:${onHero ? "#ffffffb0" : "var(--dev)"}` }),
+    el("span", { style: `width:${p(s.issued_by.staking_claims)};background:${onHero ? "#ffffff70" : "var(--stake)"}` }),
+    ...fundParts(s).map(([v]) => el("span", { style: `width:${p(v)};background:${onHero ? "#ffffff40" : "var(--fund)"}` })));
+}
+function supplyDonut(s) {
+  const cap = Number(s.max_supply);
+  return el("div", { class: "donut-wrap" },
+    donut([[s.issued_by.miner, "var(--miner)"], [s.issued_by.development, "var(--dev)"], [s.issued_by.staking_claims, "var(--stake)"], ...fundParts(s).map(([v]) => [v, "var(--fund)"])], cap, pctOf(s.issued, cap), "Issued " + pctOf(s.issued, cap) + " of the maximum supply"),
+    el("div", { class: "rows" },
+      el("div", { class: "row" }, el("i", { style: "background:var(--miner)" }), el("span", {}, "Miners"), el("b", {}, z0t(s.issued_by.miner, 2))),
+      el("div", { class: "row" }, el("i", { style: "background:var(--dev)" }), el("span", {}, "Development fund"), el("b", {}, z0t(s.issued_by.development, 2))),
+      el("div", { class: "row" }, el("i", { style: "background:var(--stake)" }), el("span", {}, "Staking claims"), el("b", {}, z0t(s.issued_by.staking_claims, 2))),
+      ...fundParts(s).map(([v, label]) => el("div", { class: "row" }, el("i", { style: "background:var(--fund)" }), el("span", {}, label), el("b", {}, z0t(v, 2)))),
+      el("div", { class: "row" }, el("i", { style: "background:var(--remaining);border:1px solid var(--border-strong)" }), el("span", {}, "Not yet issued"), el("b", {}, z0t(s.remaining, 0)))));
+}
+
+/* ---- Pages ---- */
+function blockItem(b) {
+  return el("a", { class: "bitem", href: "#/block/" + b.height },
+    el("span", { class: "bnum", "aria-hidden": "true" }, "#" + (b.height % 10000)),
+    el("span", { class: "bmeta" },
+      el("span", { class: "t" }, "Block " + num(b.height), fam(b.family)),
+      el("span", { class: "s mono" }, short(b.id, 12))),
+    el("span", { class: "bright" }, el("b", {}, b.payments + (b.payments === 1 ? " payment" : " payments")), ago(b.time)));
+}
+function blocksTable(blocks) {
+  return table(["Height", "Block id", "Family", "Time", "Miner", "Dev fund", "Payments", "Fees", "Size"],
+    blocks.map(b => [blockLink(b.height), el("span", { class: "mono" }, short(b.id)), fam(b.family), el("span", { title: utc(b.time) }, ago(b.time)),
+      z0(b.miner, 4), z0(b.development, 4), String(b.payments), z0(b.fees || 0), num(b.size || 0) + " B"]),
+    [4, 5, 6, 7, 8], i => { location.hash = "#/block/" + blocks[i].height; });
+}
+
+async function overview() {
+  const [s, b, h] = await Promise.all([api("/api/summary"), api("/api/blocks?count=8"), api("/api/issuance?points=120").catch(() => null)]);
+  setNetwork(s.network, true);
+  const sup = s.supply, cap = Number(sup.max_supply);
+  const times = b.blocks.map(x => x.time).filter(Boolean);
+  const avg = times.length > 1 ? Math.round((times[0] - times[times.length - 1]) / (times.length - 1)) : null;
+  const famCounts = {};
+  for (const x of b.blocks) if (x.family) famCounts[x.family] = (famCounts[x.family] || 0) + 1;
+  show(
+    head("z0 network", "A private post-quantum cash chain. This page shows only what the chain publishes: payment amounts and parties are encrypted."),
+    el("section", { class: "hero", "aria-label": "Chain summary" },
+      el("div", { class: "hero-row" },
+        el("div", { class: "hero-main" }, el("div", { class: "k" }, "Block height"), el("div", { class: "big" }, num(s.height))),
+        el("div", { class: "hero-stat" }, el("div", { class: "k" }, "Finalized"), el("div", { class: "v" }, num(s.finalized_height)), el("p", { class: "note" }, num(s.height - s.finalized_height) + " blocks behind the tip")),
+        el("div", { class: "hero-stat" }, el("div", { class: "k" }, "Mempool"), el("div", { class: "v" }, num(s.mempool)), el("p", { class: "note" }, s.mempool === 1 ? "payment waiting" : "payments waiting")),
+        el("div", { class: "hero-stat" }, el("div", { class: "k" }, "Block time"), el("div", { class: "v" }, avg ? avg + " s" : "–"), el("p", { class: "note" }, "average, last " + b.blocks.length + " blocks"))),
+      supplyMeter(sup, true),
+      el("div", { class: "legend" }, el("span", {}, "Issued", el("b", {}, z0t(sup.issued, 0)), " of " + z0(sup.max_supply, 0) + " (" + pctOf(sup.issued, cap) + ")"))),
+    el("div", { class: "cols" },
+      el("div", { class: "card" }, cardHead("Supply", "coin", el("a", { href: "#/supply" }, "Details →")), supplyDonut(sup),
+        el("p", { class: "note" }, "Fees: " + z0t(sup.fees.total) + (sup.fees.destination === "miner" ? ", paid to miners." : ", burned.") + " Staking budget reserved: " + z0t(sup.reserved_staking, 2) + ".")),
+      el("div", { class: "card flush" }, cardHead("Latest blocks", "block", el("a", { href: "#/blocks" }, "All blocks →")), el("div", { style: "height:10px" }),
+        el("div", { class: "blist" }, b.blocks.length ? b.blocks.slice(0, 6).map(blockItem) : emptyState("inbox", "No blocks yet", "The chain has only its genesis block.")))),
+    el("div", { class: "card" }, cardHead("Issuance over time", "chart", el("a", { href: "#/supply" }, "Supply →")), h ? issuanceChart(h.points) : el("p", { class: "note" }, "Issuance history is not available from this node."),
+      el("div", { class: "legend" }, el("span", {}, el("i", { style: "background:var(--miner)" }), "Miners"), el("span", {}, el("i", { style: "background:var(--dev)" }), "Development"), el("span", {}, el("i", { style: "background:var(--stake)" }), "Staking claims")),
+      Object.keys(famCounts).length ? el("div", { class: "fam" }, el("span", { class: "note", style: "margin:0" }, "Proof families in the latest blocks:"), Object.entries(famCounts).map(([f, n]) => el("span", {}, fam(f), " ", el("span", { class: "faint" }, "× " + n)))) : null),
+    s.staking && s.staking.enabled ? el("div", { class: "grid" },
+      stat("Staking epoch", num(s.staking.epoch)), stat("Bonds", num(s.staking.bonds), s.staking.slashed ? num(s.staking.slashed) + " slashed" : null),
+      stat("Eligible weight", z0(s.staking.eligible_weight, 0), null, "Z0"), stat("Reserved budget", z0(s.staking.reserved_staking, 2), null, "Z0")) : null);
+}
+
+async function blocks(from) {
+  const q = from !== undefined ? `/api/blocks?count=25&from=${from}` : "/api/blocks?count=25";
+  const b = await api(q);
+  const first = b.blocks.length ? b.blocks[0].height : 0, last = b.blocks.length ? b.blocks[b.blocks.length - 1].height : 0;
+  const newer = first < b.tip_height ? Math.min(b.tip_height, first + 25) : null;
+  show(head("Blocks", `Tip ${num(b.tip_height)} · finalized ${num(b.finalized_height)}. Newest first.`),
+    el("div", { class: "card flush" },
+      b.blocks.length ? blocksTable(b.blocks) : emptyState("inbox", "No blocks here", "Nothing at these heights yet."),
+      el("div", { class: "pager" },
+        el("a", { class: "btn", href: newer !== null ? "#/blocks/" + newer : "#/blocks", "aria-disabled": newer === null ? "true" : null }, icon("left"), "Newer"),
+        el("span", { class: "faint" }, b.blocks.length ? `Heights ${num(last)}–${num(first)}` : ""),
+        el("a", { class: "btn", href: "#/blocks/" + (last - 1), "aria-disabled": last <= 0 ? "true" : null }, "Older", icon("right")))));
+}
+
+async function block(key) {
+  const b = await api("/api/block/" + encodeURIComponent(key));
+  const rewards = table(["Role", "Amount", "Recipient (public coinbase opening)", "Note commitment"],
+    b.rewards.map(r => [el("span", { class: "pill " + (r.role === "miner" ? "p-sha256d" : r.role === "development" ? "neutral" : "ok") }, r.role), z0t(r.amount),
+      r.address ? el("span", {}, el("span", { class: "mono", title: r.address }, shortAddr(r.address)), copyBtn(r.address, "recipient address")) : "–",
+      el("span", { class: "mono" }, short(r.commitment))]), [1]);
+  const pays = b.payments.length ? table(["Payment", "Fee", "Statement", "Proof", "Nullifiers (spent notes)", "Output commitments"],
+    b.payments.map(p => [el("span", { class: "mono" }, short(p.id, 8)), z0t(p.fee || 0), num(p.statement_bytes) + " B", num(p.proof_bytes) + " B",
+      el("div", {}, (p.nullifiers || []).map(n => el("div", {}, el("a", { class: "mono", href: "#/tx/" + n }, short(n, 8))))),
+      el("div", {}, (p.commitments || []).map(c => el("div", {}, el("a", { class: "mono", href: "#/tx/" + c }, short(c, 8)))))]), [1, 2, 3])
+    : emptyState("lock", "No payments in this block", "Only the coinbase. Payments that are included show here as fees, sizes, nullifiers and commitments: never amounts or parties.");
+  show(head("Block " + num(b.height), null, el("a", { class: "crumb", href: "#/blocks" }, icon("left"), "Blocks"),
+      el("div", { style: "display:flex;gap:8px" },
+        el("a", { class: "btn", href: "#/block/" + (b.height - 1), "aria-disabled": b.height <= 0 ? "true" : null, "aria-label": "Previous block" }, icon("left")),
+        el("a", { class: "btn", href: "#/block/" + (b.height + 1), "aria-disabled": b.confirmations <= 1 ? "true" : null, "aria-label": "Next block" }, icon("right")))),
+    el("div", { class: "grid" },
+      stat("Status", finalPill(b.final), num(b.confirmations) + (b.confirmations === 1 ? " confirmation" : " confirmations")),
+      stat("Proof family", fam(b.family)),
+      stat("Time", ago(b.time), utc(b.time)),
+      stat("Size", num(b.size || 0), null, "bytes")),
+    el("div", { class: "card" }, cardHead("Header", "block"), el("div", { class: "kv" },
+      el("div", {}, "Block id"), el("div", {}, el("span", { class: "mono hash" }, b.id), copyBtn(b.id, "block id")),
+      el("div", {}, "Parent"), el("div", {}, b.height > 0 ? el("a", { class: "mono hash", href: "#/block/" + (b.height - 1) }, b.parent) : "–"),
+      el("div", {}, "Payment fees"), el("div", {}, z0t(b.payment_fees || 0)),
+      el("div", {}, "Stake transactions"), el("div", {}, b.stake.length ? el("div", { class: "chips" }, b.stake.map(s => el("span", { class: "pill neutral plain" }, s.kind))) : "none"))),
+    el("div", { class: "card flush" }, cardHead("Coinbase", "coin"), el("div", { style: "height:6px" }), rewards),
+    el("div", { class: "card flush" }, cardHead("Payments", "lock", el("span", { class: "pill neutral plain" }, String(b.payments.length))), el("div", { style: "height:6px" }), pays,
+      el("div", { style: "padding:0 20px 18px" }, el("div", { class: "privacy" }, icon("eyeoff"), el("span", {}, el("b", {}, "Private by design. "), "Amounts, senders and recipients of payments are encrypted to the recipient; only fees, sizes, nullifiers and output commitments are public.")))));
+}
+
+async function supply() {
+  const [s, h] = await Promise.all([api("/api/supply"), api("/api/issuance?points=200")]);
+  const cap = Number(s.max_supply);
+  show(head("Supply", `At height ${num(s.height)}. Values come from the node's ledger; the coinbase split is the sum of the public reward openings.`),
+    el("div", { class: "grid" },
+      stat("Maximum supply", z0(s.max_supply, 0), "Fixed cap", "Z0"), stat("Issued", z0(s.issued, 4), pctOf(s.issued, cap) + " of the cap", "Z0"),
+      stat("Remaining", z0(s.remaining, 4), "Still to be issued", "Z0"), stat("Outstanding", z0(s.outstanding, 4), "Issued minus burned fees", "Z0")),
+    el("div", { class: "cols" },
+      el("div", { class: "card" }, cardHead("Issued by recipient", "coin"), supplyDonut(s), el("div", { style: "height:14px" }), supplyMeter(s), supplyLegend(s)),
+      el("div", { class: "card" }, cardHead("Ledger", "shield"), el("div", { class: "kv" },
+        el("div", {}, "Reserved staking budget"), el("div", {}, z0t(s.reserved_staking), el("div", { class: "note", style: "margin:2px 0 0" }, "Open epochs, not issued yet")),
+        el("div", {}, "Unreserved capacity"), el("div", {}, z0t(s.unreserved_capacity)),
+        el("div", {}, "Fees"), el("div", {}, z0t(s.fees.total), el("div", { class: "note", style: "margin:2px 0 0" }, z0t(s.fees.burned) + " burned · " + z0t(s.fees.paid_to_miners) + " paid to miners")),
+        el("div", {}, "Consistency"), el("div", {}, s.consistent ? el("span", { class: "pill ok" }, "miners + development + claims = issued") : el("span", { class: "pill no" }, "inconsistent"))))),
+    el("div", { class: "card" }, cardHead("Issuance over time", "chart"), issuanceChart(h.points),
+      el("div", { class: "legend" }, el("span", {}, el("i", { style: "background:var(--miner)" }), "Miners"), el("span", {}, el("i", { style: "background:var(--dev)" }), "Development"), el("span", {}, el("i", { style: "background:var(--stake)" }), "Staking claims"), el("span", { class: "faint" }, "Hover for values"))));
+}
+
+async function devfund() {
+  const d = await api("/api/devfund?count=200");
+  show(head("Development fund", "10% of every block reward goes to the development fund. Its coinbase notes are public by design."),
+    el("div", { class: "grid" }, stat("Received", z0(d.total, 4), "Since genesis", "Z0"), stat("Receipts", num(d.receipts), "One per block")),
+    el("div", { class: "card flush" }, cardHead("Receipts", "code", el("span", { class: "faint", style: "font-size:12.5px" }, "Newest " + d.list.length)), el("div", { style: "height:6px" }),
+      d.list.length ? table(["Height", "Amount", "Note commitment"], d.list.map(r => [blockLink(r.height), z0t(r.amount), el("span", { class: "mono" }, short(r.commitment, 12))]), [1], i => { location.hash = "#/block/" + d.list[i].height; })
+        : emptyState("inbox", "No receipts yet", "The development fund receives its share from the first block on.")));
+}
+
+async function staking() {
+  const s = await api("/api/staking");
+  if (!s.enabled) {
+    show(head("Staking", null), el("div", { class: "card" }, emptyState("shield", "Staking is not enabled on this node", "This node does not verify stake transactions. Bond totals and checkpoint tallies appear here on a network that enables staking.")));
+    return;
+  }
+  const epochs = s.open_epochs || [], maxB = Math.max(1, ...epochs.map(e => Number(e.budget)));
+  show(head("Staking", "Bond totals and checkpoint tallies. Information only at this stage: tallies do not finalize blocks yet."),
+    el("div", { class: "grid" }, stat("Epoch", num(s.epoch), "1 epoch = 1,440 blocks"), stat("Bonds", num(s.bonds), s.slashed ? num(s.slashed) + " slashed" : "none slashed"),
+      stat("Eligible weight", z0(s.eligible_weight, 0), null, "Z0"), stat("Reserved budget", z0(s.reserved_staking, 2), "Open epochs", "Z0")),
+    el("div", { class: "cols" },
+      el("div", { class: "card" }, cardHead("Open epoch budgets", "coin"),
+        epochs.length ? el("div", { style: "display:grid;gap:14px" }, epochs.map(e => el("div", {},
+          el("div", { style: "display:flex;justify-content:space-between;font-size:13px;margin-bottom:6px" }, el("b", {}, "Epoch " + num(e.epoch)), el("span", { class: "faint" }, z0t(e.claimed, 2) + " claimed of " + z0t(e.budget, 2))),
+          el("div", { class: "meter", style: "height:8px" }, el("span", { style: `width:${100 * Number(e.claimed) / maxB}%;background:var(--stake)` }), el("span", { style: `width:${100 * Number(e.unclaimed) / maxB}%;background:var(--accent-soft)` })))))
+          : emptyState("inbox", "No open epochs", "Budgets appear once an epoch opens.")),
+      el("div", { class: "card flush" }, cardHead("Checkpoint tallies", "shield"), el("div", { style: "height:6px" }),
+        (s.tallies || []).length ? table(["Epoch", "Attestations", "Weight"], s.tallies.map(t => [num(t.epoch), num(t.count), z0t(t.weight, 0)]), [1, 2]) : emptyState("inbox", "No attestations yet", "Bonds attest one checkpoint per epoch."))));
+}
+
+function txView(t) {
+  if (t.type === "commitment") {
+    const s = t.status;
+    return el("div", { class: "card" }, el("span", { class: "badge-type" }, s.kind === "reward_output" ? "Reward note" : "Payment output"),
+      el("div", { class: "kv" },
+        el("div", {}, "Commitment"), el("div", {}, el("span", { class: "mono hash" }, t.key), copyBtn(t.key, "commitment")),
+        el("div", {}, "Block"), el("div", {}, blockLink(s.height)),
+        el("div", {}, "Confirmations"), el("div", {}, num(s.confirmations)),
+        el("div", {}, "Status"), el("div", {}, finalPill(s.final))),
+      el("div", { class: "privacy" }, icon("eyeoff"), el("span", {}, "The amount and recipient of a payment output are encrypted. A ", el("b", {}, "z0pay1"), " payment proof from its sender or recipient can reveal them to you.")));
+  }
+  if (t.type === "nullifier") {
+    const s = t.status;
+    return el("div", { class: "card" }, el("span", { class: "badge-type" }, "Spent note · nullifier"),
+      el("div", { class: "kv" },
+        el("div", {}, "Nullifier"), el("div", {}, el("span", { class: "mono hash" }, t.key), copyBtn(t.key, "nullifier")),
+        el("div", {}, "Block"), el("div", {}, s.found ? blockLink(s.height) : (s.in_mempool ? "in the mempool" : "–")),
+        el("div", {}, "Confirmations"), el("div", {}, s.found ? num(s.confirmations) : "–"),
+        el("div", {}, "Status"), el("div", {}, s.found ? finalPill(s.final) : "–")),
+      el("div", { class: "privacy" }, icon("eyeoff"), el("span", {}, "A nullifier says that some note was spent, never which one.")));
+  }
+  return el("div", { class: "card" }, emptyState("search", "Not found on the best chain", "No block, note commitment or nullifier matches " + short(t.key, 16) + ". It may not be mined yet, or it belongs to another network."));
+}
+
+function proofView(p) {
+  if (!p.valid) return el("div", { class: "card" }, el("div", { class: "state err" }, el("div", { class: "emblem" }, el("div", {}, icon("alert"))), el("h2", {}, "This payment proof does not check out"), el("p", {}, p.error)));
+  return el("div", { class: "card" }, el("span", { class: "badge-type" }, "Valid payment proof"),
+    el("div", { class: "privacy", style: "margin:0 0 14px" }, icon("key"), el("span", {}, el("b", {}, "Revealed by the proof's holder. "), "A payment proof discloses this one note, and only to whoever holds the proof; the chain itself never shows it.")),
+    el("div", { class: "kv" },
+      el("div", {}, "Amount"), el("div", {}, el("b", {}, z0t(p.amount))),
+      el("div", {}, "Paid to"), el("div", {}, el("span", { class: "mono hash" }, p.address)),
+      el("div", {}, "Block"), el("div", {}, blockLink(p.height)),
+      el("div", {}, "Confirmations"), el("div", {}, num(p.confirmations)),
+      el("div", {}, "Status"), el("div", {}, finalPill(p.final)),
+      el("div", {}, "Made by"), el("div", {}, p.creator),
+      el("div", {}, "Note commitment"), el("div", {}, el("span", { class: "mono hash" }, p.commitment)),
+      el("div", {}, "Memo"), el("div", {}, "none (z0 notes carry no memo)")),
+    el("p", { class: "note" }, "The proof does not reveal the note's nullifier, so it cannot show whether the note was spent later."));
+}
+
+// What a search query is, before it is sent.
+function classify(q) {
+  q = q.trim();
+  if (!q) return null;
+  if (/^\d+$/.test(q)) return { kind: "Block height", ok: true, text: "Go to block " + Number(q).toLocaleString("en-US") };
+  if (/^z0pay1/i.test(q)) return { kind: "Payment proof", ok: true, text: "Verify a z0pay1 proof against the node" };
+  if (/^[0-9a-f]{128}$/i.test(q)) return { kind: "64-byte hex", ok: true, text: "Block id, note commitment or nullifier" };
+  if (/^[0-9a-f]+$/i.test(q)) return { kind: "Hex", ok: false, text: q.length + " of 128 hex characters" };
+  if (/^z0(dev|t)?1/i.test(q)) return { kind: "Address", ok: false, text: "Addresses are not searchable: nothing on chain links payments to an address" };
+  return { kind: "Not recognised", ok: false, text: "Try a height, a 128-character hex id, or a z0pay1 proof" };
+}
+
+async function search(q) {
+  const c = classify(q);
+  if (c && !c.ok) {
+    show(head("Search", null), el("div", { class: "card" }, emptyState("search", c.kind, c.text + ".")));
+    return;
+  }
+  const r = await api("/api/search?q=" + encodeURIComponent(q));
+  if (r.type === "block") { location.replace("#/block/" + r.block.height); return; }
+  show(head(r.type === "payment_proof" ? "Payment proof" : r.type === "unknown" ? "Search" : "Note", null, el("span", { class: "crumb mono faint" }, short(q, 24))), r.type === "payment_proof" ? proofView(r.proof) : txView(r));
+}
+
+let netSet = false;
+function setNetwork(n, ok) {
+  // The network badge: none on the main network, the network's short name elsewhere.
+  const badge = document.getElementById("net"), main = !n || n === "z0-main";
+  badge.hidden = main;
+  badge.textContent = main ? "" : n.replace(/^z0-/, "").toUpperCase();
+  const d = document.getElementById("nodedot"); d.classList.toggle("off", !ok); d.title = ok ? "Node online" : "Node not answering";
+  netSet = true;
+}
+
+async function route() {
+  const h = decodeURIComponent(location.hash.replace(/^#\/?/, ""));
+  const [r, arg] = [h.split("/")[0], h.split("/").slice(1).join("/")];
+  for (const a of document.querySelectorAll("nav a.item")) {
+    const on = a.dataset.r === (r === "block" ? "blocks" : r);
+    a.classList.toggle("active", on); if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  }
+  const titles = { "": "Overview", blocks: "Blocks", block: "Block " + arg, supply: "Supply", devfund: "Dev fund", staking: "Staking", tx: "Note", search: "Search" };
+  document.title = (titles[r] !== undefined ? titles[r] + " · " : "") + "z0 explorer";
+  skeleton();
+  try {
+    if (r === "") await overview();
+    else if (r === "blocks") await blocks(arg ? Number(arg) : undefined);
+    else if (r === "block") await block(arg);
+    else if (r === "supply") await supply();
+    else if (r === "devfund") await devfund();
+    else if (r === "staking") await staking();
+    else if (r === "tx") { const t = await api("/api/tx/" + encodeURIComponent(arg)); show(head("Note", null), txView(t)); }
+    else if (r === "search") await search(arg);
+    else show(el("div", { class: "card" }, emptyState("search", "Page not found", "There is no explorer page at #/" + h + ".", el("a", { class: "btn primary", href: "#/" }, "Go to the overview"))));
+    if (!netSet) api("/api/summary").then(s => setNetwork(s.network, true)).catch(() => setNetwork(null, false));
+  } catch (e) {
+    if (e.status === 502) setNetwork(null, false);
+    fail(e);
+  }
+}
+
+// Search boxes (nav and the narrow-screen row) with a live hint of what the query is.
+for (const [fid, qid, hid] of [["sf", "q", "qh"], ["sf2", "q2", "qh2"]]) {
+  const f = document.getElementById(fid), q = document.getElementById(qid), hint = document.getElementById(hid);
+  const update = () => {
+    const c = classify(q.value);
+    if (!c) { hint.classList.remove("show"); return; }
+    hint.replaceChildren(el("b", {}, c.kind), " · " + c.text + (c.ok ? " — press Enter" : ""));
+    hint.classList.add("show");
+  };
+  q.addEventListener("input", update);
+  q.addEventListener("focus", update);
+  q.addEventListener("blur", () => setTimeout(() => hint.classList.remove("show"), 150));
+  q.addEventListener("keydown", ev => { if (ev.key === "Escape") { q.value = ""; hint.classList.remove("show"); q.blur(); } });
+  f.addEventListener("submit", ev => {
+    ev.preventDefault();
+    const v = q.value.trim();
+    if (v) { location.hash = "#/search/" + encodeURIComponent(v); hint.classList.remove("show"); q.blur(); }
+  });
+}
+document.addEventListener("keydown", ev => {
+  if (ev.key === "/" && !/input|textarea/i.test(document.activeElement.tagName)) {
+    ev.preventDefault();
+    const q = getComputedStyle(document.getElementById("sf")).display !== "none" ? "q" : "q2";
+    document.getElementById(q).focus();
+  }
+});
+
+// Theme: system, light, dark (remembered in this browser only).
+const themeBtn = document.getElementById("theme");
+const MODES = ["system", "light", "dark"];
+function applyTheme(m) {
+  if (m === "system") document.documentElement.removeAttribute("data-theme"); else document.documentElement.setAttribute("data-theme", m);
+  themeBtn.replaceChildren(icon(m === "light" ? "sun" : m === "dark" ? "moon" : "monitor"));
+  themeBtn.setAttribute("aria-label", "Theme: " + m + " (click to change)");
+  themeBtn.title = "Theme: " + m;
+}
+let mode = "system";
+try { mode = localStorage.getItem("z0-explorer-theme") || "system"; } catch (e) { /* storage blocked */ }
+if (!MODES.includes(mode)) mode = "system";
+const qs = new URLSearchParams(location.search).get("theme");
+if (MODES.includes(qs)) mode = qs;
+applyTheme(mode);
+themeBtn.addEventListener("click", () => {
+  mode = MODES[(MODES.indexOf(mode) + 1) % 3];
+  applyTheme(mode);
+  try { localStorage.setItem("z0-explorer-theme", mode); } catch (e) { /* storage blocked */ }
+});
+
+window.addEventListener("hashchange", route);
+route();
+</script>
+</body>
+</html>

@@ -1,0 +1,60 @@
+[package]
+name = "z0-wallet"
+description = "z0 wallet core: encrypted key file, receive identity, reward-note scanner, balance and a node RPC client; toolkit-independent so a GUI can be a thin shell over it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+z0-core = { path = "../z0-core" }
+z0-crypto = { path = "../z0-crypto" }
+# prover-input: the private prover-input encoder (send builds the prover input locally).
+z0-relation = { path = "../z0-relation", features = ["prover-input"] }
+z0-ledger = { path = "../z0-ledger" }
+# prover-input: the private dev stake transports (bond creation, exit, attestation) that
+# the dev-native stake verifier checks. NOT private (docs/wallet.md, "Staking").
+z0-stake = { path = "../z0-stake", features = ["prover-input"] }
+z0-address = { path = "../z0-address" }
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "zeroize"] }
+sha3 = { version = "=0.12.0", default-features = false }
+# Constant-time compare of the wallet RPC token.
+subtle = { version = "=2.6.1", default-features = false }
+# BIP-39 checksum (SHA-256) and SHAKE256 key derivation from the recovery phrase.
+sha2 = { version = "=0.10.9", default-features = false }
+shake = { version = "=0.1.0", default-features = false, features = ["zeroize"] }
+getrandom = { version = "=0.4.3", features = ["sys_rng"] }
+zeroize = { version = "=1.9.1", features = ["alloc"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.145"
+hex = "=0.4.3"
+# `tls`: https to public nodes (light mode) with rustls (pure Rust, ring crypto) and the
+# webpki-roots CA set built in (no OpenSSL, no OS certificate store; same on Linux and
+# Windows gnu).
+ureq = { version = "=2.12.1", default-features = false, features = ["json", "tls"] }
+clap = { version = "=4.6.1", features = ["derive", "env"] }
+# z0-wallet-rpc HTTP server (the same server crate as z0d).
+tiny_http = "=0.12.0"
+
+[dev-dependencies]
+# Test-only hooks (fixture chains, template rewards) and dev-native stake verification for
+# tests/stake_timing.rs; dev-dependency features never reach a z0d build (resolver 2).
+z0-node = { path = "../z0-node", features = ["test-hooks", "dev-stake-native"] }
+z0-mining = { path = "../z0-mining" }
+z0-qpow = { path = "../z0-qpow" }
+
+[[bin]]
+name = "z0-wallet"
+path = "src/bin/z0-wallet.rs"
+
+[[bin]]
+name = "z0-wallet-rpc"
+path = "src/bin/z0-wallet-rpc.rs"
+
+[features]
+# Explicit opt-in for local bridge tests with revealed stake witnesses.
+# This does not enable any daemon or change normal wallet dependency features.
+test-stake-native = ["z0-ledger/dev-stake-native", "z0-stake/prover-input"]

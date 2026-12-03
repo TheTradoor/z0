@@ -1,0 +1,259 @@
+//! Finality S2a end to end with the wallet's staking daemon against an embedded z0d (dev-native,
+//! NOT private; fake PoW): the wallet stakes one 1k bond (all the weight), the daemon proves a
+//! day of session-key registrations ahead into its queue, releases each at its own random
+//! height, votes with the registered keys, and checkpoints become final. A second installation
+//! of the same keys (another journal) registers nothing new and never votes.
+//!
+//! Runs ~14.6k blocks, on tmpfs where available.
+
+#[path = "../../z0-ledger/tests/stake_fixtures/mod.rs"]
+mod stake_fixtures;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use stake_fixtures::{MintRewards, D1000};
+use z0_ledger::issuance::{RewardOpening, RewardRole};
+use z0_ledger::finality::session_key_duty_id;
+use z0_ledger::{StakeKind, DEFAULT_STAKE_PROOF_SUITE};
+use z0_mining::miner::mine_with;
+use z0_mining::parents::{build_coinbase, ProofFamily, ECASH};
+use z0_mining::treasury::TreasuryParams;
+use z0_mining::{Seal, Submitted, U320};
+use z0_node::node::TemplateInfo;
+use z0_node::params::FinalityPins;
+use z0_node::{rpc, NetworkParams, Node};
+use z0_wallet::node::unwrap_response;
+use z0_wallet::stake;
+use z0_wallet::stake_daemon::{DaemonConfig, StakingDaemon};
+use z0_wallet::{sync, KdfParams, NodeRpc, Wallet, WalletError};
+
+const T0: u64 = 1_900_000_000;
+const A: u64 = 14_400;
+const ROOT: u64 = A / 10;
+const PASS: &[u8] = b"finality daemon passphrase";
+
+fn params() -> NetworkParams {
+    let mut p = NetworkParams::dev(T0);
+    p.sha256d_target_bits = 255;
+    p.dev_stake_native = true;
+    p.finality = Some(FinalityPins::dev(A));
+    p
+}
+
+fn dir(tag: &str) -> PathBuf {
+    let base = if Path::new("/dev/shm").is_dir() { PathBuf::from("/dev/shm") } else { std::env::temp_dir() };
+    let d = base.join(format!("z0-finality-daemon-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn open_node(d: &Path) -> Node {
+    let p = params();
+    let rewards = Box::new(MintRewards { chain: p.chain().chain_id, protocol: p.chain().protocol_version });
+    Node::open_test_fixture(&d.join("node"), p.clone(), p.chain(), rewards).unwrap().0
+}
+
+fn seal_for(t: &TemplateInfo) -> Seal {
+    let target = U320::from_le_bytes(&t.header.target);
+    let script = TreasuryParams::dev().sha256d_script.clone();
+    Seal::AuxPow(mine_with(t.commitment, 0x7A30, &target, None, 1, move |root, size, nonce| {
+        build_coinbase(&ECASH, 1, root, size, nonce, &[(100, script.clone())], b"").unwrap()
+    }))
+}
+
+fn mine(node: &Mutex<Node>, openings: &[RewardOpening]) -> TemplateInfo {
+    let mut n = node.lock().unwrap();
+    let time = T0 + 600 * (n.height() + 1);
+    let c = n.params().chain();
+    let outs = openings.iter().map(|o| o.commitment(c.chain_id, c.protocol_version).unwrap()).collect();
+    let opens = openings.iter().map(|o| o.to_bytes()).collect();
+    let t = n.template_with_rewards(ProofFamily::Sha256dAuxPow, outs, opens, time).unwrap();
+    let seal = seal_for(&t);
+    assert_eq!(n.submit(&t.header.to_bytes(), &seal.to_bytes(), &t.body_bytes(), time).unwrap(), Submitted::Extended);
+    t
+}
+
+fn mine_to(node: &Mutex<Node>, height: u64) {
+    while node.lock().unwrap().height() < height {
+        mine(node, &[]);
+    }
+}
+
+struct Local<'a>(&'a Mutex<Node>);
+
+impl NodeRpc for Local<'_> {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
+        unwrap_response(rpc::handle(self.0, &json!({"method": method, "params": params})))
+    }
+}
+
+fn cfg() -> DaemonConfig {
+    DaemonConfig { window_fraction: 0.0, resubmit_after_blocks: 5, ..Default::default() }
+}
+
+fn instant() -> f64 {
+    0.0
+}
+
+fn fin(rpc: &mut Local) -> Value {
+    rpc.call("getfinality", json!({})).unwrap()
+}
+
+#[test]
+fn staking_daemon_pre_proves_registrations_and_finalizes_checkpoints() {
+    let d = dir("e2e");
+    let node = Mutex::new(open_node(&d));
+    let wpath = d.join("wallet.json");
+    let w = Wallet::create("z0-dev", PASS, KdfParams::insecure_for_tests()).unwrap();
+    w.save_new(&wpath).unwrap();
+    let chain = w.chain_id();
+    let mut w = w;
+    mine(&node, &[RewardOpening { role: RewardRole::Miner, capability: w.capability().to_vec(), amount: D1000, serial: [0x22; 32], blinding: [0x5A; 32] }]);
+    mine_to(&node, 10_080 + 2 + 70);
+    let mut rpc = Local(&node);
+    let (mut w2, keys) = Wallet::open_with_keys(&wpath, PASS).unwrap();
+    sync(&mut w2, &mut rpc).unwrap();
+    stake::create_bond(&mut w2, &keys, &mut rpc, &wpath, D1000, 30, 0).unwrap();
+    w2.save(&wpath).unwrap();
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+    sync(&mut w2, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w2, &mut rpc).unwrap();
+    let key = stake::keystore_key(&mut w2).unwrap();
+    w2.save(&wpath).unwrap();
+    drop((w, w2, keys));
+
+    // The daemon starts in epoch 7 (its new journal's restore barrier: epoch 7, so epoch 9's
+    // attestation and registrations may be signed).
+    let (mut daemon, start) = StakingDaemon::start_with_rng(&wpath, key.clone(), chain, &mut rpc, cfg(), instant).unwrap();
+    assert_eq!(start.barrier, Some(7));
+    mine_to(&node, 13_900);
+    let r = daemon.step(&mut rpc).unwrap();
+    assert!(r.messages.is_empty(), "{r:?}");
+
+    // Online once in epoch 9: one step proves every registration whose window is open (periods
+    // 240.. up to the epoch-9 deadline 14399), queued with independent random release heights.
+    let queue = wpath.with_extension("registrations");
+    let queued: Vec<Value> = serde_json::from_slice(&std::fs::read(&queue).unwrap()).unwrap();
+    let periods: BTreeSet<u64> = queued.iter().map(|q| q["period"].as_u64().unwrap()).collect();
+    assert!(periods.contains(&240) && periods.contains(&241), "{periods:?}");
+    assert!(periods.iter().all(|q| *q >= 240), "no registrations for periods before activation");
+    assert!(queued.iter().all(|q| q["deadline_height"].as_u64() == Some(A - 1)));
+
+    // The wallet goes offline; only the voting part keeps running (it proves nothing).
+    let mut inclusion = BTreeSet::new();
+    while node.lock().unwrap().height() < A + 75 {
+        daemon.step(&mut rpc).unwrap();
+        let t = mine(&node, &[]);
+        let regs = t.stake.iter().filter(|s| s.kind == StakeKind::Attestation).count();
+        if regs > 0 {
+            inclusion.insert(t.height);
+        }
+    }
+    assert!(inclusion.len() > 1, "a bond's registrations are not released together: {inclusion:?}");
+    let keys240 = rpc.call("getvotekeys", json!({"period": 240})).unwrap();
+    assert_eq!(keys240["keys"].as_array().unwrap().len(), 1);
+    let f = fin(&mut rpc);
+    assert!(f["final_slot"].as_u64().unwrap() >= ROOT + 1, "{f}");
+    assert_eq!(f["mode"], json!("checkpoint"));
+    let journal = std::fs::read_to_string(wpath.with_extension("votes")).unwrap();
+    assert!(journal.lines().count() > 5, "every vote was reserved in the journal first");
+
+    // A second installation of the same keys (another journal: a VPS paired with the same
+    // bundle) sees the first installation's keys registered and stays silent.
+    let other = d.join("vps");
+    std::fs::create_dir_all(&other).unwrap();
+    let opath = other.join("wallet.json");
+    for ext in ["json", "staking-keystore", "keystore"] {
+        let src = wpath.with_extension(ext);
+        if src.exists() {
+            std::fs::copy(&src, opath.with_extension(ext)).unwrap();
+        }
+    }
+    let _ = std::fs::copy(stake::keystore_path(&wpath), stake::keystore_path(&opath));
+    drop(daemon);
+    let (mut vps, _) = StakingDaemon::start_with_rng(&opath, key.clone(), chain, &mut rpc, cfg(), instant).unwrap();
+    let before = node.lock().unwrap().vote_pool().len();
+    let r = vps.step(&mut rpc).unwrap();
+    assert!(!r.messages.iter().any(|m| m.contains("vote: voted")), "{r:?}");
+    assert_eq!(node.lock().unwrap().vote_pool().len(), before);
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// A registration proof that runs as long as it likes (here: until the test ends) is on the
+/// daemon's worker thread: every step returns at once and keeps voting, and checkpoints become
+/// final while that proof is still running.
+#[test]
+fn a_slow_registration_proof_does_not_delay_votes() {
+    let d = dir("slow");
+    let node = Mutex::new(open_node(&d));
+    let wpath = d.join("wallet.json");
+    let w = Wallet::create("z0-dev", PASS, KdfParams::insecure_for_tests()).unwrap();
+    w.save_new(&wpath).unwrap();
+    let chain = w.chain_id();
+    mine(&node, &[RewardOpening { role: RewardRole::Miner, capability: w.capability().to_vec(), amount: D1000, serial: [0x23; 32], blinding: [0x5B; 32] }]);
+    mine_to(&node, 10_080 + 2 + 70);
+    let mut rpc = Local(&node);
+    let (mut w2, keys) = Wallet::open_with_keys(&wpath, PASS).unwrap();
+    sync(&mut w2, &mut rpc).unwrap();
+    stake::create_bond(&mut w2, &keys, &mut rpc, &wpath, D1000, 30, 0).unwrap();
+    w2.save(&wpath).unwrap();
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+    sync(&mut w2, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w2, &mut rpc).unwrap();
+    let key = stake::keystore_key(&mut w2).unwrap();
+    w2.save(&wpath).unwrap();
+    drop((w, w2, keys));
+
+    let (mut daemon, _) = StakingDaemon::start_with_rng(&wpath, key, chain, &mut rpc, cfg(), instant).unwrap();
+    // Periods 240 and 241 (the ones voted in below) prove at once; the next proof never ends
+    // until the daemon cancels it.
+    let fast = [session_key_duty_id(240), session_key_duty_id(241)];
+    let slow_started = Arc::new(AtomicUsize::new(0));
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let (started, stopped) = (slow_started.clone(), cancelled.clone());
+    daemon.set_registration_prover(Some(Arc::new(move |transport: &[u8], duty: &[u8; 32], cancel: &AtomicBool| {
+        if !fast.contains(duty) {
+            started.fetch_add(1, Ordering::SeqCst);
+            let pause = (Mutex::new(()), Condvar::new());
+            let mut g = pause.0.lock().unwrap();
+            while !cancel.load(Ordering::Relaxed) {
+                g = pause.1.wait_timeout(g, Duration::from_millis(20)).unwrap().0;
+            }
+            stopped.fetch_add(1, Ordering::SeqCst);
+            return Err(WalletError::Format("cancelled".into()));
+        }
+        Ok((transport.to_vec(), DEFAULT_STAKE_PROOF_SUITE))
+    })));
+    mine_to(&node, 13_900);
+    let mut votes_during_slow_proof = 0;
+    while node.lock().unwrap().height() < A + 75 {
+        let t0 = Instant::now();
+        let r = daemon.step(&mut rpc).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(5), "a step waited for the registration prover: {r:?}");
+        if slow_started.load(Ordering::SeqCst) > 0 && r.messages.iter().any(|m| m.contains("vote: voted")) {
+            votes_during_slow_proof += 1;
+        }
+        mine(&node, &[]);
+    }
+    assert_eq!(slow_started.load(Ordering::SeqCst), 1, "one registration proof at a time");
+    assert!(daemon.registration_in_flight().is_some_and(|(_, q)| q >= 242), "{:?}", daemon.registration_in_flight());
+    assert!(votes_during_slow_proof >= 5, "votes while the proof ran: {votes_during_slow_proof}");
+    let f = fin(&mut rpc);
+    assert!(f["final_slot"].as_u64().unwrap() >= ROOT + 1, "{f}");
+    assert_eq!(f["mode"], json!("checkpoint"));
+
+    // Stopping the daemon cancels the running proof (and releases the prover slot).
+    drop(daemon);
+    let t0 = Instant::now();
+    while cancelled.load(Ordering::SeqCst) == 0 && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+    std::fs::remove_dir_all(&d).ok();
+}

@@ -1,0 +1,92 @@
+[package]
+name = "openvm-stark-backend"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "Multi-matrix STARK backend for the SWIRL proof system"
+
+[dependencies]
+openvm-codec-derive.workspace = true
+
+p3-air.workspace = true
+p3-challenger.workspace = true
+p3-dft.workspace = true
+p3-field.workspace = true
+p3-interpolation.workspace = true
+p3-matrix.workspace = true
+p3-maybe-rayon.workspace = true
+p3-symmetric.workspace = true
+p3-util.workspace = true
+
+itertools.workspace = true
+rayon.workspace = true
+hex-literal.workspace = true
+serde = { workspace = true, features = [
+    "derive",
+    "alloc",
+    "rc",
+] }
+derive-new.workspace = true
+tracing.workspace = true
+getset.workspace = true
+cfg-if.workspace = true
+thiserror.workspace = true
+eyre.workspace = true
+derivative.workspace = true
+postcard = { workspace = true, features = ["alloc"] }
+num-bigint = { workspace = true, optional = true }
+rustc-hash.workspace = true
+serde_json.workspace = true
+metrics = { workspace = true, optional = true }
+# z0 fork, feature `pq128`: Poseidon2-BabyBear-24 hasher (hasher_p24.rs).
+p3-baby-bear = { workspace = true, optional = true }
+# z0 fork: CSPRNG for hiding Merkle salts (feature `hiding-merkle`).
+rand = { workspace = true, optional = true, features = ["os_rng"] }
+
+[target.'cfg(unix)'.dependencies]
+tikv-jemallocator = { version = "0.6", optional = true }
+
+mimalloc = { version = "0.1.43", optional = true }
+
+[dev-dependencies]
+openvm-stark-backend = { path = ".", default-features = false, features = ["test-utils"] }
+openvm-stark-sdk = { path = "../stark-sdk", default-features = false } # dev-dependency is not circular
+openvm-backend-tests = { path = "../backend-tests", default-features = false }
+p3-baby-bear.workspace = true
+p3-bn254.workspace = true
+rand.workspace = true
+test-case.workspace = true
+
+[features]
+default = ["parallel", "metrics"]
+parallel = ["p3-maybe-rayon/parallel"]
+jemalloc = ["dep:tikv-jemallocator"]
+jemalloc-prof = ["jemalloc", "tikv-jemallocator?/profiling"]
+metrics = ["dep:metrics"]
+multi-field-transcript = ["dep:num-bigint"]
+test-utils = []
+lean = ["openvm-codec-derive/lean"] # feature for Lean constraint codegen
+soundness-bchks25-optimized = [] # use brute force optimized parameters for [BCHKS25] proximity gaps security
+# z0 fork, ZK milestone 1: salted (hiding) Merkle leaves for the common main trace commitment and
+# WHIR codeword commitments. Changes the proof format; not zero-knowledge on its own.
+hiding-merkle = ["dep:rand"]
+# z0 fork, ZK milestone 2: post-quantum configurations support. Enables the PQ estimator mode
+# (`soundness::pq`) and transcript impls whose digest length differs from the sponge rate. Does not
+# change any upstream configuration's behaviour.
+pq128 = ["dep:p3-baby-bear", "dep:rand"]
+# z0 fork, ZK milestone 3.4: the masked (zero-knowledge) protocol wired into the real prover and
+# verifier (ZK-GKR, masked batch-constraint and stacked-reduction sumchecks, one salted mask
+# commitment per proof). Changes the proof format; without it nothing changes.
+zk = ["pq128", "hiding-merkle"]
+# z0 fork, M5: de-duplicating wire encoding of the WHIR Merkle paths (`compact_paths`). Changes the
+# encoded bytes only (flagged codec version); transcripts, proofs in memory and the verifier are
+# unchanged.
+compact-proof = []
+# z0 fork, M5: one preprocessed commitment shared by all AIRs (instead of one per AIR), opened as
+# a single WHIR commitment. Changes keys and proofs; every AIR with a preprocessed trace must be
+# present in a proof. Not yet mirrored by the CUDA prover.
+shared-preprocessed = []

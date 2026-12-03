@@ -1,0 +1,1418 @@
+//! z0-wallet: command-line shell over the `z0_wallet` core.
+//!
+//! Passphrase: every command needs it, because the wallet file is encrypted at rest (format
+//! version 2: only the network and KDF header are plaintext). It is read from the environment
+//! variable named by `--passphrase-env` (default `Z0_WALLET_PASSPHRASE`) or from
+//! `--passphrase-file`. There is no interactive prompt yet; the passphrase is never printed or
+//! logged. `address`, `sync`, `balance`, `notes` and `pending` decrypt only the wallet data;
+//! `receive`, `send` and `backup` also unseal the spending keys. A version 1 file is upgraded
+//! on first open (the message is printed to stderr). `send` runs the external OpenVM prover
+//! (`--prover`, `--openvm-toml`, `--vmexe` or `Z0_PROVER`, `Z0_OPENVM_TOML`, `Z0_VMEXE`); see
+//! docs/wallet.md "Send".
+//!
+//! Staking (NOT PRIVATE while the node verifies stake transactions natively; see
+//! docs/wallet.md "Staking"): `stake --amount` splits any amount into bonds and creates them
+//! (or `stake --denomination` one bond from one note of exactly denomination + fee), `bonds`
+//! lists them, `unstake` ends open-ended bonds (stake statement v3: the funds return 7 epochs
+//! after the request's epoch) or exits a fixed-term one at unlock + 7, `withdraw` exits every
+//! bond that is ready, `recover-bonds` re-finds bonds after a restore, and `staking-daemon`
+//! attests and claims automatically (foreground).
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+
+#[path = "z0-wallet-cli/extra.rs"]
+mod extra;
+use zeroize::Zeroizing;
+
+use z0_wallet::send::resolve_recipient;
+use z0_wallet::stake::{self, DEV_NATIVE_NOTICE, PROOF_NOTICE};
+use z0_wallet::stake_daemon::{DaemonConfig, StakingDaemon};
+use z0_wallet::store::{refuse_existing, write_private};
+use z0_wallet::{
+    format_amount, is_standard_fee, parse_amount, parse_fee, prove, receive, record_pending, submit_suite, sync, check_suite, AddressBook, BackupFile, KdfParams,
+    NoteRole, Pa2Config, ProverConfig, SendRequest, Wallet, WalletError, FEE_TIERS,
+};
+
+/// z0d RPC endpoint.
+#[derive(clap::Args)]
+pub(crate) struct NodeOpts {
+    /// z0d RPC URL.
+    #[arg(long, default_value = "http://127.0.0.1:9930")]
+    pub(crate) node: String,
+    /// z0d RPC token file (`<data_dir>/rpc-token`).
+    #[arg(long, default_value = "z0-data/rpc-token")]
+    pub(crate) token_file: PathBuf,
+    /// Light mode: a public node (`z0d --public-rpc`, e.g. https://node.example); repeat it for
+    /// failover. Replaces --node and --token-file. Keys and scanning stay local.
+    #[arg(long = "public-node", value_name = "URL")]
+    pub(crate) public_nodes: Vec<String>,
+}
+
+impl NodeOpts {
+    /// The node client: the public nodes when given, else the own node with its token.
+    pub(crate) fn connect(&self) -> Result<z0_wallet::NodeClient, WalletError> {
+        let choice = match self.public_nodes.is_empty() {
+            true => z0_wallet::NodeChoice::Own { url: self.node.clone(), token_file: self.token_file.clone() },
+            false => z0_wallet::NodeChoice::Public { urls: self.public_nodes.clone() },
+        };
+        z0_wallet::connect(&choice, None)
+    }
+}
+
+/// Which address a new wallet gets: it must be the note version of the wallet's network
+/// (`getinfo.note_version` on its node).
+#[derive(clap::Args)]
+pub(crate) struct FormOpts {
+    /// Note version of the network: 2, or 3 (subaddresses by tag, short addresses, burns).
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u16).range(2..=3))]
+    pub(crate) note_version: u16,
+    /// Note version 3 on a network whose payment suite is a `pa2-d2...` kind: the payment-air
+    /// prover (`pa2-prover`) that computes the owner key binding of the new address.
+    #[arg(long, requires = "binding_kind")]
+    pub(crate) binding_prover: Option<PathBuf>,
+    /// The suite kind for --binding-prover (`getpaymentsuites` on the node), e.g. pa2-d2-pqzk.
+    #[arg(long, requires = "binding_prover")]
+    pub(crate) binding_kind: Option<String>,
+}
+
+impl FormOpts {
+    /// Run `f` with the capability form these options name.
+    pub(crate) fn with<T>(&self, f: impl FnOnce(z0_wallet::CapabilityForm<'_>) -> Result<T, WalletError>) -> Result<T, WalletError> {
+        match (self.note_version, &self.binding_prover, &self.binding_kind) {
+            (3, Some(exe), Some(kind)) => f(z0_wallet::CapabilityForm::V3(Some(&|pk: &[u8]| z0_wallet::prover::owner_binding(exe, kind, pk)))),
+            (3, _, _) => f(z0_wallet::CapabilityForm::V3(None)),
+            (_, None, _) => f(z0_wallet::CapabilityForm::V2),
+            _ => Err(WalletError::Format("--binding-prover needs --note-version 3".into())),
+        }
+    }
+}
+
+/// The external OpenVM prover (pipeline/prover) and the pinned guest.
+#[derive(clap::Args)]
+struct ProverOpts {
+    /// `z0-openvm-prover` executable.
+    #[arg(long, env = "Z0_PROVER")]
+    prover: Option<PathBuf>,
+    /// The guest's `openvm.toml`.
+    #[arg(long, env = "Z0_OPENVM_TOML")]
+    openvm_toml: Option<PathBuf>,
+    /// The pinned guest program (`z0-openvm-payment-guest.vmexe`).
+    #[arg(long, env = "Z0_VMEXE")]
+    vmexe: Option<PathBuf>,
+    /// Run the prover at normal priority instead of `nice -n 10`.
+    #[arg(long)]
+    no_nice: bool,
+    /// Prove with the payment-air prover (`pa2-prover`) for a payment suite >= 2 instead of the
+    /// OpenVM prover (then --prover/--openvm-toml/--vmexe are not needed).
+    #[arg(long, env = "Z0_PA2_PROVER")]
+    pa2_prover: Option<PathBuf>,
+    /// Payment suite id of the payment-air prover (network.json `payment_suites`).
+    #[arg(long, env = "Z0_PA2_SUITE", default_value_t = 2)]
+    pa2_suite: u16,
+    /// Suite kind, as the node names it: `pa2-d2-pqzk` (mainnet, zero-knowledge), `pa2-v1-pqzk`,
+    /// or on dev networks the upstream `pa2-v1` / `pa2-d2`. It must be a kind the `pa2-prover`
+    /// build proves.
+    #[arg(long, env = "Z0_PA2_KIND", default_value = "pa2-d2-pqzk")]
+    pa2_kind: String,
+    /// The suite's key directory (manifest.txt + verifying keys, as pinned by the node).
+    #[arg(long, env = "Z0_PA2_KEYS")]
+    pa2_keys: Option<PathBuf>,
+    /// SHA3-512 of the key manifest (compared with the node's pin before proving).
+    #[arg(long, env = "Z0_PA2_MANIFEST")]
+    pa2_manifest: Option<String>,
+    /// Proving-key cache directory (default: <keys>/../pa2-cache).
+    #[arg(long, env = "Z0_PA2_CACHE")]
+    pa2_cache: Option<PathBuf>,
+    /// This machine's prover slot: an exclusive lock file (`flock`) shared by every prover here.
+    /// Taken before the witness is built and held while proving, so waiting for another proof
+    /// never ages the witness. The prover itself must not take the same lock.
+    #[arg(long, env = "Z0_PROVER_SLOT")]
+    prover_slot: Option<PathBuf>,
+}
+
+/// The external OpenVM prover and the pinned stake guests (staking P2), used when the node
+/// verifies OpenVM stake proofs (`getstakinginfo.verifier = "openvm"`). Not needed for a
+/// dev-native node.
+#[derive(clap::Args)]
+struct StakeProverOpts {
+    /// `z0-openvm-prover` executable.
+    #[arg(long, env = "Z0_PROVER")]
+    prover: Option<PathBuf>,
+    /// The guests' `openvm.toml` (the same VM config for both).
+    #[arg(long, env = "Z0_OPENVM_TOML")]
+    openvm_toml: Option<PathBuf>,
+    /// The pinned bond guest (`z0-openvm-bond-guest.vmexe`): bond creation and exit.
+    #[arg(long, env = "Z0_BOND_VMEXE")]
+    bond_vmexe: Option<PathBuf>,
+    /// The pinned stake guest (`z0-openvm-stake-guest.vmexe`): attestation + claim.
+    #[arg(long, env = "Z0_STAKE_VMEXE")]
+    stake_vmexe: Option<PathBuf>,
+    /// Run the prover at normal priority instead of `nice -n 10`.
+    #[arg(long)]
+    no_nice: bool,
+    /// Prove with the stake-air prover (`sa2-prover`, CPU) for a stake suite >= 2 instead of the
+    /// OpenVM guests (then --prover/--openvm-toml/--bond-vmexe/--stake-vmexe are not needed).
+    #[arg(long, env = "Z0_SA2_PROVER")]
+    sa2_prover: Option<PathBuf>,
+    /// Stake suite id of the stake-air prover (network.json `stake_suites`).
+    #[arg(long, env = "Z0_SA2_SUITE", default_value_t = 2)]
+    sa2_suite: u16,
+    /// The suite's key directory (manifest.txt + verifying keys, as pinned by the node).
+    #[arg(long, env = "Z0_SA2_KEYS")]
+    sa2_keys: Option<PathBuf>,
+    /// SHA3-512 of the key manifest (default: computed from <keys>/manifest.txt); compared with
+    /// the node's pin before proving.
+    #[arg(long, env = "Z0_SA2_MANIFEST")]
+    sa2_manifest: Option<String>,
+    /// Proving-key cache directory (default: <keys>/../sa2-cache).
+    #[arg(long, env = "Z0_SA2_CACHE")]
+    sa2_cache: Option<PathBuf>,
+    /// This machine's prover slot (exclusive `flock` lock file), taken before a stake witness is
+    /// built and held while proving. The prover itself must not take the same lock.
+    #[arg(long, env = "Z0_PROVER_SLOT")]
+    prover_slot: Option<PathBuf>,
+    /// A bond creation must be mined in the epoch it is made for: with fewer than this many
+    /// blocks left in the epoch, the wallet waits for the next epoch and makes it for that one.
+    #[arg(long, default_value_t = 30)]
+    epoch_margin: u64,
+    /// Build a new witness and prove again when fewer than this many blocks of the node's
+    /// reference window (`payment_window`: 240 on the dev profile) would be left when the proof
+    /// is done.
+    #[arg(long, default_value_t = 40)]
+    window_margin: u64,
+}
+
+/// The payment prover of `stake --amount` (the self-payments that make the exact notes); the
+/// `--prover`, `--openvm-toml`, `--no-nice` and `--prover-slot` of the stake prover are shared.
+#[derive(clap::Args)]
+struct PayProverOpts {
+    /// The pinned payment guest (`z0-openvm-payment-guest.vmexe`).
+    #[arg(long, env = "Z0_VMEXE")]
+    vmexe: Option<PathBuf>,
+    /// The payment-air prover (`pa2-prover`) for a payment suite >= 2.
+    #[arg(long, env = "Z0_PA2_PROVER")]
+    pa2_prover: Option<PathBuf>,
+    #[arg(long, env = "Z0_PA2_SUITE", default_value_t = 2)]
+    pa2_suite: u16,
+    #[arg(long, env = "Z0_PA2_KIND", default_value = "pa2-v1")]
+    pa2_kind: String,
+    #[arg(long, env = "Z0_PA2_KEYS")]
+    pa2_keys: Option<PathBuf>,
+    #[arg(long, env = "Z0_PA2_MANIFEST")]
+    pa2_manifest: Option<String>,
+    #[arg(long, env = "Z0_PA2_CACHE")]
+    pa2_cache: Option<PathBuf>,
+}
+
+impl PayProverOpts {
+    fn with(&self, s: &StakeProverOpts) -> ProverOpts {
+        ProverOpts {
+            prover: s.prover.clone(),
+            openvm_toml: s.openvm_toml.clone(),
+            vmexe: self.vmexe.clone(),
+            no_nice: s.no_nice,
+            pa2_prover: self.pa2_prover.clone(),
+            pa2_suite: self.pa2_suite,
+            pa2_kind: self.pa2_kind.clone(),
+            pa2_keys: self.pa2_keys.clone(),
+            pa2_manifest: self.pa2_manifest.clone(),
+            pa2_cache: self.pa2_cache.clone(),
+            prover_slot: s.prover_slot.clone(),
+        }
+    }
+}
+
+impl StakeProverOpts {
+    /// When stake witnesses are built and proofs submitted ([`stake::StakeTiming`]).
+    fn timing(&self) -> stake::StakeTiming {
+        stake::StakeTiming { epoch_margin: self.epoch_margin, window_margin: self.window_margin, ..Default::default() }
+    }
+
+    /// The stake-air prover when `--sa2-prover` is given; otherwise `None` unless all four OpenVM
+    /// paths are given (a dev-native node needs none).
+    fn config(&self) -> Option<z0_wallet::stake_prover::StakeProver> {
+        let slot = z0_wallet::prover_slot::ProverSlot { path: self.prover_slot.clone() };
+        let nice = |p: z0_wallet::stake_prover::StakeProver| (if self.no_nice { p.with_nice(None) } else { p }).with_slot(slot.clone());
+        if let Some(exe) = &self.sa2_prover {
+            let keys = self.sa2_keys.clone().unwrap_or_default();
+            let manifest = self.sa2_manifest.clone().unwrap_or_else(|| {
+                use sha3::{Digest, Sha3_512};
+                std::fs::read(keys.join("manifest.txt")).map(|m| hex::encode(Sha3_512::digest(&m))).unwrap_or_default()
+            });
+            let cache = self.sa2_cache.clone().unwrap_or_else(|| keys.parent().unwrap_or(&keys).join("sa2-cache"));
+            let sa2 = z0_wallet::sa2_prover::Sa2Config { exe: exe.clone(), suite: self.sa2_suite, keys, manifest_sha3_512: manifest, cache, nice: Some(10), work_dir: None };
+            return Some(nice(z0_wallet::stake_prover::StakeProver::sa2(sa2)));
+        }
+        let p = z0_wallet::stake_prover::StakeProver::new(self.prover.clone()?, self.openvm_toml.clone()?, self.bond_vmexe.clone()?, self.stake_vmexe.clone()?);
+        Some(nice(p))
+    }
+}
+
+/// `stake --amount` (or a resumed queue): plan, queue, prepare exact notes, create the bonds.
+#[allow(clippy::too_many_arguments)]
+/// Extend the claim keys of the wallet's open-ended bonds (watch list and keystore) when fewer
+/// than `OPEN_CLAIM_TOP_UP_EPOCHS` are left past the node's epoch. The caller saves the wallet.
+fn top_up_claim_keys(cli: &Cli, w: &mut Wallet, keys: &z0_relation::WalletKeys, rpc: &mut z0_wallet::NodeClient) -> Result<(), WalletError> {
+    if !w.staking().bonds.iter().any(|b| b.is_open()) {
+        return Ok(());
+    }
+    let info = stake::staking_info(rpc)?;
+    let n = stake::top_up_open_bonds(w, keys, &cli.wallet, info.epoch)?;
+    if n > 0 {
+        eprintln!("extended the claim keys of {n} open-ended bond(s)");
+    }
+    Ok(())
+}
+
+fn stake_amount(
+    cli: &Cli,
+    w: &mut Wallet,
+    keys: &z0_relation::WalletKeys,
+    rpc: &mut z0_wallet::NodeClient,
+    prover: &StakeProverOpts,
+    pay: &PayProverOpts,
+    amount: Option<&str>,
+    max_bonds: usize,
+    dry_run: bool,
+    term: u64,
+    fee: u64,
+    send_fee: u64,
+) -> Result<(), WalletError> {
+    let info = stake::staking_info(rpc)?;
+    if let Some(a) = amount {
+        let amount = parse_amount(a)?;
+        let (menu, _) = stake::menu_for(info.open_bonds);
+        let plan = stake::plan_stake(amount, &menu, max_bonds)?;
+        let classes = |s: &stake::StakeSplit| s.classes().iter().map(|(d, n)| format!("{n} x {}", format_amount(*d))).collect::<Vec<_>>().join(" + ");
+        println!("{} in {} bond(s): {}", format_amount(plan.split.staked), plan.split.bonds.len(), classes(&plan.split));
+        if plan.split.liquid > 0 {
+            println!("{} stays in your balance{}", format_amount(plan.split.liquid), if plan.capped { " (the bond cap dropped the smallest bonds)" } else { "" });
+        }
+        let first = info.epoch + z0_stake::ACTIVATION_DELAY_EPOCHS;
+        println!("earning from epoch {first} (height {}); about {} per epoch at today's rate", first * info.epoch_blocks, format_amount(plan.split.bonds.iter().map(|d| stake::estimate_epoch_reward(*d, &info, true)).sum()));
+        if plan.split.bonds.len() > stake::WARN_BONDS || !plan.alternatives.is_empty() {
+            for a in &plan.alternatives {
+                let add = if a.add > 0 { format!(" (add {})", format_amount(a.add)) } else { String::new() };
+                println!("lighter: {} in {} bond(s){add}: --amount {}", format_amount(a.staked), a.bonds.len(), a.staked / 100_000_000);
+            }
+        }
+        if dry_run {
+            println!("dry run: nothing created");
+            return Ok(());
+        }
+        stake::queue_stake(w, &plan.split.bonds);
+        w.save(&cli.wallet)?;
+    } else if w.staking().stake_queue.is_empty() {
+        return Err(WalletError::Format("pass --amount or --denomination (no stake queue to resume)".into()));
+    } else {
+        println!("resuming the stake queue: {} bond(s) left", w.staking().stake_queue.len());
+    }
+    let sp = prover.config();
+    let pay_cfg = prover_config(&pay.with(prover));
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let path = cli.wallet.clone();
+    let made = stake::run_stake_queue(
+        w,
+        keys,
+        rpc,
+        &path,
+        term,
+        fee,
+        send_fee,
+        sp.as_ref(),
+        &prover.timing(),
+        &mut |p| {
+            let cfg = pay_cfg.as_ref().map_err(|e| WalletError::Format(format!("{e}")))?;
+            let out = prove(cfg, &p.prover_input, &mut |_| {}, &cancel)?;
+            Ok((out.proof, out.proof_suite))
+        },
+        &mut print_stake_progress,
+        &mut |m| eprintln!("{m}"),
+        &mut |w| w.save(&path),
+    )?;
+    println!("{} bond(s) submitted; run `z0-wallet staking-daemon` (or turn on auto-attest in the GUI) to attest and claim", made.len());
+    Ok(())
+}
+
+fn print_stake_progress(p: &z0_wallet::ProveProgress) {
+    let s = p.elapsed.as_secs();
+    if s > 0 && s % 60 == 0 {
+        eprintln!("proving: {} min ({})", s / 60, p.last_line.chars().take(100).collect::<String>());
+    }
+}
+
+#[derive(Parser)]
+#[command(name = "z0-wallet", version, about = "z0 wallet: receive, scan and balance against a z0d node")]
+pub(crate) struct Cli {
+    /// Wallet file.
+    #[arg(long, env = "Z0_WALLET_FILE", default_value = "z0-wallet.json", global = true)]
+    pub(crate) wallet: PathBuf,
+    /// Environment variable holding the passphrase.
+    #[arg(long, default_value = "Z0_WALLET_PASSPHRASE", global = true)]
+    passphrase_env: String,
+    /// File holding the passphrase (first line; overrides the environment variable).
+    #[arg(long, global = true)]
+    passphrase_file: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Registry updates, offline (docs/governance.md): make a key, build an update, sign it,
+    /// show it. No wallet file and no node needed.
+    Governance {
+        #[command(subcommand)]
+        cmd: GovernanceCmd,
+    },
+    /// Create a new wallet from a fresh 24-word recovery phrase (printed once).
+    Create {
+        /// Network name (must match the node's network).
+        #[arg(long, default_value = "z0-main")]
+        network: String,
+        /// Random keys without a recovery phrase (the old behaviour; tests).
+        #[arg(long)]
+        no_phrase: bool,
+        /// First height to scan (the current tip for a brand-new wallet).
+        #[arg(long, default_value_t = 0)]
+        birthday: u64,
+        /// Also write the public backup file here.
+        #[arg(long, requires = "recovery_key_out")]
+        backup_out: Option<PathBuf>,
+        /// Also write the backup's recovery key here (keep it apart from the backup).
+        #[arg(long, requires = "backup_out")]
+        recovery_key_out: Option<PathBuf>,
+        #[command(flatten)]
+        form: FormOpts,
+    },
+    /// Restore a wallet from its 24-word recovery phrase, or from a backup file and its
+    /// recovery key.
+    Restore {
+        #[arg(long, requires = "recovery_key_file", conflicts_with_all = ["phrase_file", "phrase_env"])]
+        backup: Option<PathBuf>,
+        #[arg(long, requires = "backup")]
+        recovery_key_file: Option<PathBuf>,
+        /// File holding the 24 words.
+        #[arg(long)]
+        phrase_file: Option<PathBuf>,
+        /// Environment variable holding the 24 words.
+        #[arg(long)]
+        phrase_env: Option<String>,
+        /// First height to scan (at or below the wallet's first transaction).
+        #[arg(long, default_value_t = 0)]
+        birthday: u64,
+        /// Network name (phrase restores).
+        #[arg(long, default_value = "z0-main")]
+        network: String,
+        /// For a phrase restore: the same form the wallet was created with.
+        #[command(flatten)]
+        form: FormOpts,
+    },
+    /// Export the backup file and its recovery key (needs the passphrase).
+    Backup {
+        #[arg(long)]
+        backup_out: PathBuf,
+        #[arg(long)]
+        recovery_key_out: PathBuf,
+    },
+    /// Show the receive address (z0 address and its short fingerprint).
+    Address {
+        /// Print only the raw hex capability (legacy encoding, for older scripts).
+        #[arg(long)]
+        hex: bool,
+        /// Print a `z0:` payment-request link instead (for a QR code or a "pay" link).
+        #[arg(long, conflicts_with = "hex")]
+        request: bool,
+        /// With --request: amount in Z0.
+        #[arg(long, requires = "request")]
+        amount: Option<String>,
+        /// With --request: who is asking (display only, not sent on chain).
+        #[arg(long, requires = "request")]
+        label: Option<String>,
+        /// With --request: what the payment is for (display only, not sent on chain).
+        #[arg(long, requires = "request")]
+        message: Option<String>,
+    },
+    /// Scan the node's best chain for this wallet's notes (the passphrase decrypts the wallet
+    /// file; received payments are found by `receive`, which also unseals the keys).
+    Sync {
+        #[command(flatten)]
+        node: NodeOpts,
+    },
+    /// Sync, then trial-decrypt payment outputs to find payments to this wallet and its change
+    /// (unseals the spending keys).
+    Receive {
+        #[command(flatten)]
+        node: NodeOpts,
+    },
+    /// Send a private payment: build the witness, prove it (about 20 minutes, 4.3 GB RAM) and
+    /// submit it to the node. One input note per payment (plus change).
+    Send {
+        #[command(flatten)]
+        node: NodeOpts,
+        #[command(flatten)]
+        prover: ProverOpts,
+        /// Recipient: an address-book label, a z0 address (z0dev1...), a `z0:` payment-request link,
+        /// or a legacy hex receive identity.
+        #[arg(long)]
+        to: String,
+        /// Amount in Z0 (up to 8 decimals). Optional when the `z0:` link names an amount; if both
+        /// are given they must agree.
+        #[arg(long)]
+        amount: Option<String>,
+        /// Fee: a standard tier (zero, low = 0.00001, normal = 0.0001, high = 0.001) or an amount
+        /// in Z0. The fee is public: a non-standard amount fingerprints this wallet (a warning is
+        /// printed). Carried by the statement; it goes to the block's miner.
+        #[arg(long, default_value = "zero")]
+        fee: String,
+        /// Spend up to N notes (1..=8) when no single note covers amount + fee (payment-air
+        /// shapes 1, 2, 3, 4, 6 and 8 -> 2; dev key packages pin only up to 4). The input count is public; the default 1 keeps every payment of
+        /// this wallet in the same 1 -> 2 shape. Use it to consolidate small notes (`--to self`).
+        #[arg(long, default_value_t = 1)]
+        max_inputs: usize,
+        /// With --max-inputs 2..=8: when the payment needs more notes than that, do NOT merge
+        /// notes first (by default the wallet merges notes to itself in rounds, waits until the
+        /// merges are final, then pays).
+        #[arg(long)]
+        no_consolidate: bool,
+        /// Notes per merge (a pinned shape: 4 on dev key packages, 8 on the mainnet package).
+        #[arg(long, default_value_t = 8)]
+        merge_inputs: usize,
+        /// Build and check the witness locally, then stop (no proof, nothing submitted).
+        #[arg(long)]
+        dry_run: bool,
+        /// Note version 3 networks: also register this wallet's address for its short form
+        /// (the registry burn is added to the fee). `--to self --amount 0 --register` does
+        /// only that.
+        #[arg(long)]
+        register: bool,
+        /// Do not register automatically. By default a note version 3 wallet whose address is
+        /// not registered yet registers it with this payment when its funds cover the registry
+        /// burn too (docs/short-addresses.md 2.3).
+        #[arg(long)]
+        no_auto_register: bool,
+    },
+    /// Merge small notes into fewer large ones (payments to this wallet): when it holds more than
+    /// --many spendable notes, the smallest are merged --merge-inputs at a time.
+    Consolidate {
+        #[command(flatten)]
+        node: NodeOpts,
+        #[command(flatten)]
+        prover: ProverOpts,
+        /// Notes per merge (a pinned shape: 4 on dev key packages, 8 on the mainnet package).
+        #[arg(long, default_value_t = 8)]
+        merge_inputs: usize,
+        /// Merge only while the wallet holds more than this many spendable notes.
+        #[arg(long, default_value_t = z0_wallet::consolidate::DEFAULT_MANY_NOTES)]
+        many: usize,
+        /// Most merges in this run.
+        #[arg(long, default_value_t = 4)]
+        max_merges: usize,
+        /// Show the plan only.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Stake. `--amount`: any amount, split into standard bonds (largest first, at most
+    /// --max-bonds, the remainder stays liquid); each bond gets a note of exactly its size by a
+    /// payment to this wallet, then is created (a resumable queue: run `stake` again without
+    /// arguments to resume). `--denomination`: one bond from one note of exactly denomination +
+    /// fee. On a chain with open-ended bonds (stake statement v3) there is no term.
+    Stake {
+        #[command(flatten)]
+        node: NodeOpts,
+        #[command(flatten)]
+        prover: StakeProverOpts,
+        #[command(flatten)]
+        pay: PayProverOpts,
+        /// Any amount in Z0 (minimum: the smallest denomination, 100 Z0 with open-ended bonds).
+        #[arg(long, conflicts_with = "denomination")]
+        amount: Option<String>,
+        /// Most bonds this stake creates (the smallest are dropped first).
+        #[arg(long, default_value_t = stake::MAX_BONDS_PER_STAKE)]
+        max_bonds: usize,
+        /// Show the split, the lighter alternatives and the dates; create nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// One bond of this denomination in Z0 (100 (v3 only), 1000, 10000 or 100000).
+        #[arg(long)]
+        denomination: Option<String>,
+        /// Fixed-term chains only: term in epochs (1 epoch is about a day): 30, 90, 180 or 360.
+        #[arg(long, default_value_t = 30)]
+        term: u64,
+        /// Fee tier or amount (public; it goes to the miner). The input note must be denomination + fee.
+        #[arg(long, default_value = "zero")]
+        fee: String,
+        /// Fee of each preparing payment to this wallet (`--amount`).
+        #[arg(long, default_value = "zero")]
+        send_fee: String,
+    },
+    /// List this wallet's bonds with their status, claims and missed epochs.
+    Bonds {
+        #[command(flatten)]
+        node: NodeOpts,
+    },
+    /// Unstake. Open-ended bonds (stake statement v3): an unbond request for `--bond N`,
+    /// `--all` or `--amount` (whole bonds, smallest first); the bond earns until the end of this
+    /// epoch, then waits 7 epochs; `withdraw` then returns the funds. A request cannot be
+    /// cancelled. Fixed-term bonds: `--bond N` exits the bond at or after unlock + 7 epochs.
+    Unstake {
+        #[command(flatten)]
+        node: NodeOpts,
+        #[command(flatten)]
+        prover: StakeProverOpts,
+        /// Bond index (from `bonds`).
+        #[arg(long, conflicts_with_all = ["all", "amount"])]
+        bond: Option<u32>,
+        /// Every staked bond.
+        #[arg(long, conflicts_with = "amount")]
+        all: bool,
+        /// At least this many Z0 (whole bonds).
+        #[arg(long)]
+        amount: Option<String>,
+        /// Show the bonds and the date; send nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Fixed-term exit fee.
+        #[arg(long, default_value = "zero")]
+        fee: String,
+    },
+    /// Exit every bond whose unlock wait is over: the principal (minus the fee) returns as an
+    /// ordinary note.
+    Withdraw {
+        #[command(flatten)]
+        node: NodeOpts,
+        #[command(flatten)]
+        prover: StakeProverOpts,
+        #[arg(long, default_value = "zero")]
+        fee: String,
+    },
+    /// After a restore: find this wallet's bonds in the public registry (keys are derived from
+    /// the backup) and rebuild the staking keystore; then rescan for claims.
+    RecoverBonds {
+        #[command(flatten)]
+        node: NodeOpts,
+    },
+    /// Run the staking daemon in the foreground: attest and claim for every active bond in each
+    /// epoch's window (Ctrl-C stops). The node must stay online; offline only means no reward
+    /// for that epoch. Never run the same staking keys on two machines (that can get the bond
+    /// slashed).
+    StakingDaemon {
+        #[command(flatten)]
+        node: NodeOpts,
+        #[command(flatten)]
+        prover: StakeProverOpts,
+        /// Seconds between polls.
+        #[arg(long, default_value_t = 10)]
+        poll: u64,
+        /// Fraction of the attestation window over which the random submission target is drawn.
+        #[arg(long, default_value_t = 0.5)]
+        window_fraction: f64,
+        /// Do one step and exit.
+        #[arg(long)]
+        once: bool,
+    },
+    /// Payments submitted by this wallet that are not final yet.
+    Pending,
+    /// Balance at the last synced tip.
+    Balance,
+    /// List this wallet's notes.
+    Notes,
+    #[command(flatten)]
+    Extra(extra::Extra),
+}
+
+pub(crate) fn passphrase(cli: &Cli) -> Result<Zeroizing<String>, WalletError> {
+    let raw = match &cli.passphrase_file {
+        Some(p) => Zeroizing::new(std::fs::read_to_string(p)?),
+        None => Zeroizing::new(std::env::var(&cli.passphrase_env).map_err(|_| {
+            WalletError::Keys(format!("no passphrase: set {} or pass --passphrase-file", cli.passphrase_env))
+        })?),
+    };
+    Ok(Zeroizing::new(raw.lines().next().unwrap_or("").to_string()))
+}
+
+pub(crate) fn report_migration(notice: Option<&str>) {
+    if let Some(n) = notice {
+        eprintln!("z0-wallet: {n}");
+    }
+}
+
+/// Open (decrypt) the wallet file with the passphrase.
+pub(crate) fn open(cli: &Cli) -> Result<Wallet, WalletError> {
+    let pass = passphrase(cli)?;
+    let w = Wallet::open(&cli.wallet, pass.as_bytes())?;
+    report_migration(w.migration_notice());
+    Ok(w)
+}
+
+fn write_backup(w: &Wallet, pass: &[u8], backup_out: &Path, key_out: &Path) -> Result<(), WalletError> {
+    refuse_existing(backup_out)?;
+    refuse_existing(key_out)?;
+    let (backup, recovery) = w.export_backup(pass)?;
+    write_private(backup_out, &backup.to_json())?;
+    let key_hex = Zeroizing::new(format!("{}\n", hex::encode(*recovery)));
+    write_private(key_out, key_hex.as_bytes())?;
+    println!("backup written to {} and recovery key to {}; store them apart", backup_out.display(), key_out.display());
+    Ok(())
+}
+
+fn role(r: NoteRole) -> &'static str {
+    match r {
+        NoteRole::Miner => "miner",
+        NoteRole::Development => "development",
+        NoteRole::Staking => "staking",
+        NoteRole::Payment => "payment",
+        NoteRole::Founder => "founder",
+        NoteRole::LaunchReserve => "launch-reserve",
+    }
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+pub(crate) fn print_sync(r: &z0_wallet::SyncReport) {
+    println!(
+        "synced to height {}: {} blocks scanned, {} new notes, {} blocks rewound",
+        r.tip_height, r.scanned_blocks, r.new_notes, r.rewound_blocks
+    );
+    if r.spent_notes > 0 {
+        println!("{} of this wallet's notes were spent", r.spent_notes);
+    }
+    if r.expired_pending > 0 {
+        println!("{} pending payment(s) expired unmined; their notes are spendable again", r.expired_pending);
+    }
+    if r.completed_pending > 0 {
+        println!("{} payment(s) are now final", r.completed_pending);
+    }
+    if r.forged_ignored > 0 {
+        println!("warning: ignored {} reward openings for this wallet that did not match their commitments", r.forged_ignored);
+    }
+}
+
+fn prover_config(p: &ProverOpts) -> Result<ProverConfig, WalletError> {
+    if let Some(exe) = &p.pa2_prover {
+        let keys = p.pa2_keys.clone().ok_or_else(|| WalletError::Format("--pa2-prover needs --pa2-keys (or Z0_PA2_KEYS)".into()))?;
+        let manifest = p.pa2_manifest.clone().ok_or_else(|| WalletError::Format("--pa2-prover needs --pa2-manifest (or Z0_PA2_MANIFEST)".into()))?;
+        let cache = p.pa2_cache.clone().unwrap_or_else(|| keys.parent().unwrap_or(&keys).join("pa2-cache"));
+        let mut c = ProverConfig::pa2(Pa2Config { exe: exe.clone(), suite: p.pa2_suite, kind: p.pa2_kind.clone(), keys, manifest_sha3_512: manifest, cache });
+        if p.no_nice {
+            c.nice = None;
+        }
+        c.check()?;
+        return Ok(c);
+    }
+    let need = |o: &Option<PathBuf>, what: &str, env: &str| {
+        o.clone().ok_or_else(|| WalletError::Format(format!("the prover is not configured: pass --{what} or set {env}")))
+    };
+    let mut c = ProverConfig::new(need(&p.prover, "prover", "Z0_PROVER")?, need(&p.openvm_toml, "openvm-toml", "Z0_OPENVM_TOML")?, need(&p.vmexe, "vmexe", "Z0_VMEXE")?);
+    if p.no_nice {
+        c.nice = None;
+    }
+    c.check()?;
+    Ok(c)
+}
+
+#[derive(Subcommand)]
+enum GovernanceCmd {
+    /// Make a governance key: writes its secret seed (keep it offline) and prints the public key.
+    Keygen {
+        #[arg(long)]
+        seed_out: PathBuf,
+    },
+    /// Build an unsigned update and write it (hex) to `--out`.
+    New {
+        #[arg(long)]
+        sequence: u64,
+        /// Activation height (a cancel: the height of the block that will include it).
+        #[arg(long)]
+        activation: u64,
+        /// set_treasury, add_chain, disable_entry, enable_entry, rotate_keys or cancel.
+        #[arg(long)]
+        action: String,
+        /// set_treasury: sha256d, quantus or anchor.
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        chain: Option<u8>,
+        /// set_treasury: the script (Quantus: the rewards preimage) as hex.
+        #[arg(long)]
+        script: Option<String>,
+        /// add_chain: a chain spec file (JSON, the `anchoring.chains` format).
+        #[arg(long)]
+        spec: Option<PathBuf>,
+        /// rotate_keys: a new public key (hex); repeat for each.
+        #[arg(long = "key")]
+        keys: Vec<String>,
+        #[arg(long)]
+        threshold: Option<u8>,
+        /// cancel: the sequence of the update to cancel.
+        #[arg(long)]
+        cancel: Option<u64>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Add one signature to an update file (in place).
+    Sign {
+        #[arg(long)]
+        update: PathBuf,
+        /// The seed file of this key (`governance keygen`).
+        #[arg(long, required_unless_present = "dev_key")]
+        seed_file: Option<PathBuf>,
+        /// Dev networks: deterministic dev key 0, 1 or 2 (NOT secret).
+        #[arg(long, conflicts_with = "seed_file")]
+        dev_key: Option<u8>,
+        /// This key's index in the key set (the order of the genesis `governance.keys`).
+        #[arg(long)]
+        index: u8,
+        /// `getinfo` chain_id.
+        #[arg(long)]
+        chain_id: String,
+        /// `getinfo` validation_tag.
+        #[arg(long)]
+        validation_tag: String,
+        #[arg(long, default_value_t = 1)]
+        protocol_version: u32,
+    },
+    /// Print an update file as JSON.
+    Show {
+        #[arg(long)]
+        update: PathBuf,
+    },
+}
+
+fn governance_cmd(cmd: &GovernanceCmd) -> Result<(), WalletError> {
+    use z0_wallet::governance as g;
+    let bad = WalletError::Format;
+    match cmd {
+        GovernanceCmd::Keygen { seed_out } => {
+            refuse_existing(seed_out)?;
+            let (seed, public) = g::new_key().map_err(WalletError::Keys)?;
+            write_private(seed_out, seed.as_bytes())?;
+            println!("public_key {public}");
+            println!("fingerprint {}", g::fingerprint(&public).map_err(bad)?);
+        }
+        GovernanceCmd::New { sequence, activation, action, target, chain, script, spec, keys, threshold, cancel, out } => {
+            refuse_existing(out)?;
+            let spec = spec.as_ref().map(std::fs::read).transpose()?;
+            let u = g::build(&g::UpdateSpec {
+                sequence: *sequence,
+                activation_height: *activation,
+                action: action.clone(),
+                target: target.clone(),
+                chain: *chain,
+                script: script.clone(),
+                spec,
+                keys: keys.clone(),
+                threshold: *threshold,
+                cancel: *cancel,
+            })
+            .map_err(bad)?;
+            std::fs::write(out, g::to_text(&u))?;
+            println!("{}", g::show(&u));
+        }
+        GovernanceCmd::Sign { update, seed_file, dev_key, index, chain_id, validation_tag, protocol_version } => {
+            let mut u = g::parse(&std::fs::read_to_string(update)?).map_err(bad)?;
+            let key = match (seed_file, dev_key) {
+                (Some(f), _) => g::key_from_seed_hex(&Zeroizing::new(std::fs::read_to_string(f)?)).map_err(WalletError::Keys)?,
+                (None, Some(i)) => z0_ledger::governance::dev_key(*i),
+                (None, None) => return Err(bad("--seed-file or --dev-key".into())),
+            };
+            let ctx = g::context(chain_id, *protocol_version, validation_tag).map_err(bad)?;
+            g::sign(&mut u, &key, *index, &ctx).map_err(WalletError::Keys)?;
+            std::fs::write(update, g::to_text(&u))?;
+            println!("{}", g::show(&u));
+        }
+        GovernanceCmd::Show { update } => {
+            let u = g::parse(&std::fs::read_to_string(update)?).map_err(bad)?;
+            println!("{}", g::show(&u));
+        }
+    }
+    Ok(())
+}
+
+fn run(cli: &Cli) -> Result<(), WalletError> {
+    match &cli.command {
+        Command::Governance { cmd } => governance_cmd(cmd)?,
+        Command::Create { network, no_phrase, birthday, backup_out, recovery_key_out, form } => {
+            refuse_existing(&cli.wallet)?;
+            let pass = passphrase(cli)?;
+            let w = if *no_phrase {
+                let keys = z0_relation::WalletKeys::generate().map_err(|e| WalletError::Keys(format!("{e:?}")))?;
+                let mut w = form.with(|f| Wallet::from_keys_as(&keys, network, pass.as_bytes(), KdfParams::default(), f))?;
+                w.scan_mut().birthday = *birthday;
+                w.save_new(&cli.wallet)?;
+                println!("created {} on {} (no recovery phrase)", cli.wallet.display(), w.network());
+                println!("fingerprint: {}", w.fingerprint());
+                w
+            } else {
+                extra::create_with_phrase(cli, network, *birthday, form)?
+            };
+            if let (Some(b), Some(k)) = (backup_out, recovery_key_out) {
+                write_backup(&w, pass.as_bytes(), b, k)?;
+            } else {
+                println!("no backup written yet: run `z0-wallet backup` and store the result offline");
+            }
+        }
+        Command::Restore { backup, recovery_key_file, phrase_file, phrase_env, birthday, network, form } => {
+            let (Some(backup), Some(recovery_key_file)) = (backup, recovery_key_file) else {
+                return extra::restore_from_phrase(cli, network, phrase_file, phrase_env, *birthday, form);
+            };
+            refuse_existing(&cli.wallet)?;
+            let pass = passphrase(cli)?;
+            let b = BackupFile::from_json(&std::fs::read(backup)?)?;
+            let text = Zeroizing::new(std::fs::read_to_string(recovery_key_file)?);
+            let mut key = Zeroizing::new([0u8; 32]);
+            hex::decode_to_slice(text.trim(), key.as_mut_slice()).map_err(|_| WalletError::Format("recovery key: expected 64 hex characters".into()))?;
+            let w = Wallet::restore(&b, key, pass.as_bytes(), KdfParams::default())?;
+            w.save_new(&cli.wallet)?;
+            println!("restored {} on {}; fingerprint {}", cli.wallet.display(), w.network(), w.fingerprint());
+            println!("run `z0-wallet sync` to find its notes");
+        }
+        Command::Backup { backup_out, recovery_key_out } => {
+            let pass = passphrase(cli)?;
+            let w = Wallet::open(&cli.wallet, pass.as_bytes())?;
+            report_migration(w.migration_notice());
+            write_backup(&w, pass.as_bytes(), backup_out, recovery_key_out)?;
+        }
+        Command::Address { hex, request, amount, label, message } => {
+            let w = open(cli)?;
+            if *request {
+                let req = z0_wallet::uri::PaymentRequest {
+                    address: w.address(),
+                    amount: amount.as_deref().map(parse_amount).transpose()?,
+                    label: label.clone(),
+                    message: message.clone(),
+                };
+                let uri = z0_wallet::uri::format(&req);
+                // Parse it back, so a label or message the format refuses fails here, not at the payer.
+                z0_wallet::uri::parse(&uri)?;
+                println!("fingerprint: {}", w.fingerprint());
+                println!("{uri}");
+            } else if *hex {
+                println!("{}", w.capability_hex());
+            } else {
+                let address = w.address();
+                println!("network:     {}", w.network());
+                println!("fingerprint: {}", w.fingerprint());
+                println!("address ({} characters; compare the fingerprint with the recipient):", address.len());
+                println!("{address}");
+            }
+        }
+        Command::Sync { node } => {
+            let mut w = open(cli)?;
+            let mut rpc = node.connect()?;
+            let r = sync(&mut w, &mut rpc)?;
+            w.save(&cli.wallet)?;
+            print_sync(&r);
+            if !w.scan().undecrypted.is_empty() {
+                println!("{} block(s) with payments not checked for incoming payments yet: run `z0-wallet receive`", w.scan().undecrypted.len());
+            }
+        }
+        Command::Receive { node } => {
+            let pass = passphrase(cli)?;
+            let (mut w, keys) = match Wallet::open_with_keys(&cli.wallet, pass.as_bytes()) {
+                Err(WalletError::Keys(m)) if m.contains("watch-only") => return extra::receive_watch_only(cli, node),
+                other => other?,
+            };
+            report_migration(w.migration_notice());
+            let mut rpc = node.connect()?;
+            z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
+            print_sync(&sync(&mut w, &mut rpc)?);
+            let r = receive(&mut w, &keys, &mut rpc)?;
+            w.save(&cli.wallet)?;
+            println!(
+                "checked {} block(s) with payments: {} new payment note(s), {} received; {} note(s) found spent",
+                r.blocks,
+                r.new_notes,
+                format_amount(r.received),
+                r.spent_found
+            );
+        }
+        Command::Send { node, prover, to, amount, fee, max_inputs, no_consolidate, merge_inputs, dry_run, register, no_auto_register } => {
+            let cfg = if *dry_run { None } else { Some(prover_config(prover)?) };
+            let pass = passphrase(cli)?;
+            let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
+            drop(pass);
+            report_migration(w.migration_notice());
+            let book = AddressBook::load_or_new(&cli.wallet, &w)?;
+            report_migration(book.migration_notice());
+            // `--to self`: this wallet's own address (e.g. to make an exact note for a bond).
+            let request = if z0_wallet::uri::is_uri(to) { Some(z0_wallet::uri::parse(to)?) } else { None };
+            let mut tag = [0u8; 4];
+            let (recipient, label) = if to.trim().eq_ignore_ascii_case("self") {
+                (w.capability().to_vec(), "self".to_string())
+            } else if let Some(r) = &request {
+                let (cap, _) = resolve_recipient(&book, w.chain_id(), &r.address)?;
+                (cap, r.label.clone().unwrap_or_else(|| z0_address::short_form(&r.address)))
+            } else {
+                // A short address is looked up in the node's registry (and checked against it).
+                let mut lookup = node.connect()?;
+                let (cap, label, t) = z0_wallet::resolve_address(&mut lookup, &book, w.chain_id(), to)?;
+                tag = t;
+                (cap, label)
+            };
+            let mut options = z0_wallet::SendOptions { tag, register: *register };
+            let amount = match (amount.as_deref().map(parse_amount).transpose()?, request.as_ref().and_then(|r| r.amount)) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(WalletError::Format(format!("--amount {} differs from the link's amount {}", format_amount(a), format_amount(b))).into())
+                }
+                (Some(a), _) | (None, Some(a)) => a,
+                (None, None) => return Err(WalletError::Format("no amount: pass --amount (the link names none)".into()).into()),
+            };
+            if let Some(r) = &request {
+                println!("payment request from {}", r.label.as_deref().unwrap_or("(no label)"));
+                if let Some(m) = &r.message {
+                    println!("message: {m}");
+                }
+                println!("to {} for {}", z0_address::short_form(&r.address), format_amount(amount));
+            }
+            let req = SendRequest { recipient, label, amount, fee: parse_fee(fee)? };
+            if !is_standard_fee(req.fee) {
+                let tiers: Vec<String> = FEE_TIERS.iter().map(|(n, a)| format!("{n} = {}", format_amount(*a))).collect();
+                eprintln!(
+                    "warning: fee {} is not a standard tier ({}); the fee is public and an unusual value fingerprints this wallet",
+                    format_amount(req.fee),
+                    tiers.join(", ")
+                );
+            }
+            let mut rpc = node.connect()?;
+            z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, prover.pa2_prover.as_deref())?;
+            print_sync(&sync(&mut w, &mut rpc)?);
+            receive(&mut w, &keys, &mut rpc)?;
+            w.save(&cli.wallet)?;
+            // Automatic registration: the first payment of an unregistered version 3 address
+            // carries its registration (the registry burn on top of the fee).
+            let mut burn = 0;
+            if !*register && !*no_auto_register {
+                if let Some(b) = z0_wallet::auto_register(&w, &mut rpc, &req)? {
+                    (options.register, burn) = (true, b);
+                    println!("this payment also registers this wallet's short address: registry burn {} on top of the fee (--no-auto-register skips it)", format_amount(b));
+                }
+            }
+            let slot = z0_wallet::prover_slot::ProverSlot { path: prover.prover_slot.clone() };
+            let need = req.amount.saturating_add(req.fee).saturating_add(burn);
+            let merge_first = !*dry_run
+                && !*no_consolidate
+                && *max_inputs > 1
+                && z0_wallet::consolidate::plan_for_payment(w.scan(), need, *max_inputs, *merge_inputs).is_ok_and(|p| !p.groups.is_empty());
+            if let (true, Some(cfg)) = (merge_first, cfg.as_ref()) {
+                if cfg.pa2.is_some() {
+                    check_suite(cfg, &mut rpc)?;
+                }
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let wallet_path = cli.wallet.clone();
+                let made = z0_wallet::consolidate::consolidate_for_payment(
+                    &mut w,
+                    &keys,
+                    &mut rpc,
+                    need,
+                    *max_inputs,
+                    *merge_inputs,
+                    0,
+                    &slot,
+                    &mut |p| {
+                        let out = prove(cfg, &p.prover_input, &mut |_| {}, &cancel)?;
+                        Ok((out.proof, out.proof_suite))
+                    },
+                    &mut |m| eprintln!("{m}"),
+                    &mut |w| w.save(&wallet_path),
+                    15,
+                    3 * 3600,
+                )?;
+                println!("{made} merge(s) final: the payment now fits in {max_inputs} input(s)");
+            }
+            // The prover slot before the witness: waiting for another proof never ages it.
+            let guard = slot.acquire(&mut || eprintln!("another proof holds the prover slot: waiting for it"))?;
+            let prepared = z0_wallet::prepare_send_with(&w, &keys, &mut rpc, &req, *max_inputs, &options)?;
+            drop(keys);
+            println!(
+                "payment to {}: {} + fee {}, change {}; reference height {}, anchor height {}, {} output(s)",
+                prepared.to,
+                format_amount(prepared.amount),
+                format_amount(prepared.fee),
+                format_amount(prepared.change),
+                prepared.reference_height,
+                prepared.anchor_height,
+                prepared.outputs.len()
+            );
+            println!("witness checked locally against the node's context (the pinned relation accepts it)");
+            let Some(cfg) = cfg else {
+                println!("dry run: not proving, nothing submitted");
+                return Ok(());
+            };
+            if cfg.pa2.is_some() {
+                check_suite(&cfg, &mut rpc)?;
+                println!("proving with pa2-prover for payment suite {} (keys match the node's pinned manifest; Ctrl-C cancels; the private input is removed)", cfg.proof_suite());
+            } else {
+                println!("proving: this takes about 20 minutes and 4.3 GB of RAM (Ctrl-C cancels; the private input is removed)");
+            }
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut last = 0u64;
+            let out = prove(&cfg, &prepared.prover_input, &mut |p| {
+                let s = p.elapsed.as_secs();
+                if s >= last + 30 {
+                    last = s;
+                    eprintln!("  proving... {}m{:02}s (~{:.0}%)", s / 60, s % 60, p.estimate * 100.0);
+                }
+            }, &cancel)?;
+            drop(guard);
+            println!("proof: {} bytes in {:.0} s", out.proof.len(), out.elapsed.as_secs_f64());
+            let submitted = submit_suite(&mut rpc, &prepared, &out.proof, out.proof_suite)?;
+            record_pending(&mut w, &prepared, &submitted, now_unix());
+            w.save(&cli.wallet)?;
+            println!(
+                "submitted payment {}; it can be mined until height {} (the input is locked until then)",
+                &submitted.id[..16],
+                submitted.valid_until_height
+            );
+        }
+        Command::Consolidate { node, prover, merge_inputs, many, max_merges, dry_run } => {
+            let cfg = if *dry_run { None } else { Some(prover_config(prover)?) };
+            let pass = passphrase(cli)?;
+            let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
+            drop(pass);
+            let mut rpc = node.connect()?;
+            z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
+            print_sync(&sync(&mut w, &mut rpc)?);
+            receive(&mut w, &keys, &mut rpc)?;
+            w.save(&cli.wallet)?;
+            let groups = z0_wallet::consolidate::plan_tidy(w.scan(), *many, *merge_inputs, *max_merges);
+            if groups.is_empty() {
+                println!("nothing to merge (at most {many} spendable notes, or merges are pending)");
+                return Ok(());
+            }
+            for (i, g) in groups.iter().enumerate() {
+                println!("merge {}: {} notes, {}", i + 1, g.len(), format_amount(g.iter().map(|n| n.amount).sum()));
+            }
+            let Some(cfg) = cfg else {
+                println!("dry run: nothing proven or submitted");
+                return Ok(());
+            };
+            if cfg.pa2.is_some() {
+                check_suite(&cfg, &mut rpc)?;
+            }
+            let slot = z0_wallet::prover_slot::ProverSlot { path: prover.prover_slot.clone() };
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let ids = z0_wallet::consolidate::run_merges(
+                &mut w,
+                &keys,
+                &mut rpc,
+                &groups,
+                0,
+                &slot,
+                &mut |p| {
+                    let out = prove(&cfg, &p.prover_input, &mut |_| {}, &cancel)?;
+                    Ok((out.proof, out.proof_suite))
+                },
+                &mut |m| eprintln!("{m}"),
+            )?;
+            w.save(&cli.wallet)?;
+            println!("submitted {} merge(s): {}", ids.len(), ids.iter().map(|i| &i[..16.min(i.len())]).collect::<Vec<_>>().join(", "));
+        }
+        Command::Stake { node, prover, pay, amount, max_bonds, dry_run, denomination, term, fee, send_fee } => {
+            eprintln!("note: {PROOF_NOTICE}");
+            let pass = passphrase(cli)?;
+            let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
+            drop(pass);
+            let fee = parse_fee(fee)?;
+            let mut rpc = node.connect()?;
+            z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
+            print_sync(&sync(&mut w, &mut rpc)?);
+            receive(&mut w, &keys, &mut rpc)?;
+            stake::refresh_bonds(&mut w, &mut rpc)?;
+            top_up_claim_keys(cli, &mut w, &keys, &mut rpc)?;
+            w.save(&cli.wallet)?;
+            let Some(denomination) = denomination else {
+                return stake_amount(cli, &mut w, &keys, &mut rpc, prover, pay, amount.as_deref(), *max_bonds, *dry_run, *term, fee, parse_fee(send_fee)?);
+            };
+            let d = parse_amount(denomination)?;
+            let sp = prover.config();
+            let created =
+                stake::create_bond_timed(&mut w, &keys, &mut rpc, &cli.wallet, d, *term, fee, sp.as_ref(), &prover.timing(), &mut print_stake_progress, &mut |m| eprintln!("{m}"))?;
+            w.save(&cli.wallet)?;
+            let eb = stake::staking_info(&mut rpc).map(|i| i.epoch_blocks).unwrap_or(1440);
+            if created.unlock_epoch == u64::MAX {
+                println!(
+                    "bond #{} submitted ({}): {}, open-ended; created in epoch {}, attests from epoch {} (height {}) until you unstake it",
+                    created.index,
+                    &created.id[..16.min(created.id.len())],
+                    format_amount(d),
+                    created.creation_epoch,
+                    created.activation_epoch,
+                    created.activation_epoch * eb + z0_ledger::stake::ATTESTATION_START_OFFSET
+                );
+                println!("run `z0-wallet staking-daemon` (or turn on auto-attest in the GUI) to attest and claim automatically");
+                return Ok(());
+            }
+            println!(
+                "bond #{} submitted ({}): {} for {} epochs; created in epoch {}, attests epochs {}..{} (from height {}), exit from epoch {}",
+                created.index,
+                &created.id[..16.min(created.id.len())],
+                format_amount(d),
+                term,
+                created.creation_epoch,
+                created.activation_epoch,
+                created.unlock_epoch - 1,
+                created.activation_epoch * eb + z0_ledger::stake::ATTESTATION_START_OFFSET,
+                created.unlock_epoch + 7
+            );
+            println!("run `z0-wallet staking-daemon` (or turn on auto-attest in the GUI) to attest and claim automatically");
+        }
+        Command::Bonds { node } => {
+            let mut w = open(cli)?;
+            let mut rpc = node.connect()?;
+            sync(&mut w, &mut rpc)?;
+            stake::refresh_bonds(&mut w, &mut rpc)?;
+            w.save(&cli.wallet)?;
+            let info = stake::staking_info(&mut rpc)?;
+            println!("note: {PROOF_NOTICE}");
+            if info.dev_native {
+                println!("note: {DEV_NATIVE_NOTICE}");
+            }
+            println!(
+                "height {} epoch {}; window {}..{} {}; eligible weight {}",
+                info.height,
+                info.epoch,
+                info.window_first,
+                info.window_last,
+                if info.context.is_some() { "(open)" } else { "(not open yet)" },
+                format_amount(info.eligible_weight)
+            );
+            let views = stake::bond_views(&w, &info);
+            if views.is_empty() {
+                println!("no bonds");
+            }
+            for v in views.iter().filter(|v| v.open) {
+                let state = if v.unstake_requested {
+                    "unstake requested".to_string()
+                } else if let Some(h) = v.exit_height {
+                    format!("{} (exit from epoch {}, height {h})", v.status.label(), v.exit_epoch)
+                } else {
+                    v.status.label().to_string()
+                };
+                println!(
+                    "#{:<3} {:>12} open  from epoch {}  {:<44} claims {} ({})  missed {}  ~{}/epoch",
+                    v.index,
+                    format_amount(v.denomination),
+                    v.activation_epoch,
+                    state,
+                    v.claims,
+                    format_amount(v.claimed),
+                    v.missed,
+                    format_amount(v.estimate_per_epoch)
+                );
+            }
+            for v in views.into_iter().filter(|v| !v.open) {
+                println!(
+                    "#{:<3} {:>12} term {:>3}  epochs {}..{}  exit from {}  {:<18} claims {} ({})  missed {}  ~{}/epoch",
+                    v.index,
+                    format_amount(v.denomination),
+                    v.term_epochs,
+                    v.activation_epoch,
+                    v.unlock_epoch - 1,
+                    v.exit_epoch,
+                    v.status.label(),
+                    v.claims,
+                    format_amount(v.claimed),
+                    v.missed,
+                    format_amount(v.estimate_per_epoch)
+                );
+            }
+        }
+        Command::Unstake { node, prover, bond, all, amount, dry_run, fee } => {
+            let pass = passphrase(cli)?;
+            let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
+            drop(pass);
+            let mut rpc = node.connect()?;
+            z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
+            sync(&mut w, &mut rpc)?;
+            stake::refresh_bonds(&mut w, &mut rpc)?;
+            let info = stake::staking_info(&mut rpc)?;
+            let sp = prover.config();
+            if !info.open_bonds {
+                let bond = bond.ok_or_else(|| WalletError::Format("fixed-term bonds exit one at a time: pass --bond N".into()))?;
+                let id = stake::exit_bond_timed(&mut w, &keys, &mut rpc, bond, parse_fee(fee)?, sp.as_ref(), &prover.timing(), &mut print_stake_progress, &mut |m| eprintln!("{m}"))?;
+                w.save(&cli.wallet)?;
+                println!("exit of bond #{bond} submitted ({}); the principal returns as an ordinary note once mined and final", &id[..16.min(id.len())]);
+                return Ok(());
+            }
+            let target = match (bond, all, amount) {
+                (Some(i), _, _) => stake::UnstakeTarget::Bond(*i),
+                (None, true, _) => stake::UnstakeTarget::All,
+                (None, false, Some(a)) => stake::UnstakeTarget::Amount(parse_amount(a)?),
+                _ => return Err(WalletError::Format("pass --bond N, --all or --amount".into())),
+            };
+            let picked = stake::unstake_selection(&w, target)?;
+            let total: u64 = picked.iter().filter_map(|i| w.staking().bond(*i)).map(|b| b.denomination).sum();
+            let exit_epoch = info.epoch + 1 + z0_stake::UNLOCK_LAG_EPOCHS;
+            println!(
+                "unstake {} in {} bond(s) ({}); they earn until the end of epoch {}, funds back from epoch {exit_epoch} (block {}); this cannot be cancelled",
+                format_amount(total),
+                picked.len(),
+                picked.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(", "),
+                info.epoch,
+                exit_epoch * info.epoch_blocks
+            );
+            if *dry_run {
+                println!("dry run: nothing proven or submitted");
+                return Ok(());
+            }
+            let done = stake::request_unstake(&mut w, &keys, &mut rpc, target, sp.as_ref(), &prover.timing(), &mut print_stake_progress, &mut |m| eprintln!("{m}"));
+            w.save(&cli.wallet)?;
+            for r in done? {
+                println!("bond #{}: unstake request submitted ({}) for epoch {}; withdraw from epoch {} (block {})", r.index, &r.id[..16.min(r.id.len())], r.request_epoch, r.exit_epoch, r.exit_height);
+            }
+        }
+        Command::Withdraw { node, prover, fee } => {
+            let pass = passphrase(cli)?;
+            let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
+            drop(pass);
+            let mut rpc = node.connect()?;
+            sync(&mut w, &mut rpc)?;
+            stake::refresh_bonds(&mut w, &mut rpc)?;
+            let info = stake::staking_info(&mut rpc)?;
+            let ready = stake::exitable_bonds(&w, info.epoch);
+            if ready.is_empty() {
+                println!("no bond is ready to withdraw");
+            }
+            let sp = prover.config();
+            for i in ready {
+                let id = stake::exit_bond_timed(&mut w, &keys, &mut rpc, i, parse_fee(fee)?, sp.as_ref(), &prover.timing(), &mut print_stake_progress, &mut |m| eprintln!("{m}"));
+                w.save(&cli.wallet)?;
+                println!("bond #{i}: exit submitted ({}); the principal returns as an ordinary note once mined and final", id.map(|id| id[..16.min(id.len())].to_string())?);
+            }
+        }
+        Command::RecoverBonds { node } => {
+            let pass = passphrase(cli)?;
+            let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
+            drop(pass);
+            let mut rpc = node.connect()?;
+            z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
+            let added = stake::recover_bonds(&mut w, &keys, &mut rpc, &cli.wallet)?;
+            stake::rebuild_keystore(&mut w, &keys, &cli.wallet)?;
+            w.scan_mut().reset();
+            print_sync(&sync(&mut w, &mut rpc)?);
+            stake::refresh_bonds(&mut w, &mut rpc)?;
+            w.save(&cli.wallet)?;
+            println!("{added} bond(s) recovered; {} in this wallet", w.staking().bonds.len());
+        }
+        Command::StakingDaemon { node, prover, poll, window_fraction, once } => {
+            println!("note: {PROOF_NOTICE}");
+            println!("staking daemon: keep this node online; offline only means no reward for that epoch.");
+            println!("NEVER run the same staking keys on two machines: two signers can sign different checkpoints and get the bond slashed.");
+            let pass = passphrase(cli)?;
+            // Unlock once: only the keystore key K_s stays in memory (hot keys: attest, not spend).
+            let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
+            drop(pass);
+            let mut rpc = node.connect()?;
+            // Open-ended bonds: extend their claim keys while the spending keys are unlocked
+            // (the daemon itself holds no key that derives more).
+            z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
+            stake::refresh_bonds(&mut w, &mut rpc)?;
+            top_up_claim_keys(cli, &mut w, &keys, &mut rpc)?;
+            drop(keys);
+            let key = stake::keystore_key(&mut w)?;
+            w.staking_mut().auto_attest = true;
+            w.save(&cli.wallet)?;
+            let chain = w.chain_id();
+            drop(w);
+            let cfg = DaemonConfig { window_fraction: *window_fraction, poll: std::time::Duration::from_secs((*poll).max(1)), ..Default::default() };
+            let (mut daemon, start) = StakingDaemon::start(&cli.wallet, key, chain, &mut rpc, cfg)?;
+            daemon.set_prover(prover.config());
+            println!("{}{}", start.note, start.barrier.map(|b| format!("; restore barrier: epoch {b}")).unwrap_or_default());
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let print = |r: &Result<z0_wallet::stake_daemon::StepReport, WalletError>| match r {
+                Ok(s) => {
+                    for (b, e, c) in &s.submitted {
+                        println!("height {}: attested bond #{b} for epoch {e} (claim {})", s.height, format_amount(*c));
+                    }
+                    for m in &s.messages {
+                        println!("height {}: {m}", s.height);
+                    }
+                }
+                Err(e) => eprintln!("staking daemon: {e}"),
+            };
+            if *once {
+                let r = daemon.step(&mut rpc);
+                print(&r);
+                r?;
+            } else {
+                daemon.run(&mut rpc, &stop, print);
+            }
+        }
+        Command::Pending => {
+            let w = open(cli)?;
+            let tip = w.balance().tip;
+            if w.scan().pending.is_empty() {
+                println!("no pending payments");
+            }
+            for p in &w.scan().pending {
+                let status = match p.mined_height {
+                    Some(h) => format!("mined at {h}, final after {}", h + (tip.saturating_sub(w.scan().finalized))),
+                    None if tip >= p.valid_until_height => "expired (released at next sync)".to_string(),
+                    None => format!("in mempool, valid until {}", p.valid_until_height),
+                };
+                println!(
+                    "{}  to {}  {} + fee {} (change {})  ref {}  {}",
+                    &p.id[..16],
+                    p.to,
+                    format_amount(p.amount),
+                    format_amount(p.fee),
+                    format_amount(p.change),
+                    p.reference_height,
+                    status
+                );
+            }
+        }
+        Command::Balance => {
+            let w = open(cli)?;
+            let b = w.balance();
+            println!("tip height:  {}", b.tip);
+            println!("total:       {}", format_amount(b.total));
+            println!("mature:      {}", format_amount(b.mature));
+            println!("immature:    {}  (rewards mature after {} blocks, payments once final)", format_amount(b.immature), w.scan().maturity());
+            println!("spendable:   {}", format_amount(b.spendable));
+            println!("pending out: {}", format_amount(b.pending_out));
+            println!("  miner:       {}", format_amount(b.miner));
+            println!("  development: {}", format_amount(b.development));
+            println!("  staking:     {}", format_amount(b.staking));
+            if b.founder > 0 || b.launch_reserve > 0 {
+                println!("  founder:     {}", format_amount(b.founder));
+                println!("  launch reserve: {}", format_amount(b.launch_reserve));
+            }
+            println!("  received:    {}", format_amount(b.received));
+        }
+        Command::Notes => {
+            let w = open(cli)?;
+            let s = w.scan();
+            println!("{:>10}  {:>3}  {:<11}  {:>22}  {:<9}  commitment", "height", "idx", "role", "amount", "status");
+            for n in &s.notes {
+                let status = match n.spent_height {
+                    Some(_) => "spent",
+                    None if s.is_pending(n) => "pending",
+                    None if s.is_spendable(n) => "spendable",
+                    None => "immature",
+                };
+                println!("{:>10}  {:>3}  {:<11}  {:>22}  {:<9}  {}", n.height, n.index, role(n.role), format_amount(n.amount), status, &n.commitment[..32]);
+            }
+            println!("{} notes", s.notes.len());
+        }
+        Command::Extra(e) => extra::run(cli, e)?,
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(&cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("z0-wallet: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -1,0 +1,5 @@
+Source: https://github.com/namecoin/electrum-nmc/blob/9a3f28bce6e18980de34c585e60eedff6a72909d/electrum_nmc/electrum/tests/test_auxpow.py
+Fetched 2026-11-24 from raw.githubusercontent.com (master, last change to file: that commit).
+sha256(test_auxpow.py) = db59a0227728b0ef1dcf13c600cf35cc2c8ca610ab423efc87188db69dac4daa
+License: MIT (LICENCE, copied unchanged). Headers are real Namecoin mainnet blocks 37174 and 19414 (parent: Bitcoin, SHA256d)
+plus Electrum-NMC zero-output test header. namecoin-auxpow.txt is extracted from it by regex, values unchanged.

@@ -1,0 +1,42 @@
+[workspace]
+members = [
+    "crates/z0-core",
+    "crates/z0-crypto",
+    "crates/z0-relation",
+    "crates/z0-stake",
+    "crates/z0-ledger",
+    "crates/z0-mining",
+    "crates/z0-qpow",
+    "crates/z0-node",
+    "crates/z0-address",
+    "crates/z0-wallet",
+    "crates/z0-explorer",
+]
+# The proof circuits and the stark-backend fork are their own workspaces.
+exclude = ["circuits", "stark-backend", "vendor"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94.1"
+publish = false
+license = "MIT"
+repository = "https://github.com/z0-Network/z0"
+
+# The fork's vendored Plonky3 field crates: upstream p3-baby-bear / p3-monty-31 0.4.3 plus the
+# BabyBear^6 / BabyBear^10 extensions behind their `z0-pq-ext` feature (off for every upstream
+# user, so the upstream payment-air / stake-air builds are unchanged). Needed by z0-node's `pqzk`
+# feature (the zero-knowledge suites).
+[patch.crates-io]
+p3-baby-bear = { path = "stark-backend/vendor/p3-baby-bear" }
+p3-monty-31 = { path = "stark-backend/vendor/p3-monty-31" }
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+
+[profile.test]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true

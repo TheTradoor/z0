@@ -1,0 +1,41 @@
+# payment-air-zk: payment-air's sources (../src) in the zero-knowledge configuration (cfg feature
+# `pqzk`), built against the z0 fork's stark-backend (../../../stark-backend, mainnet engine
+# format: zk + shared-preprocessed + compact-proof) rather than by patching the upstream git
+# source. This lets one binary (z0d) link payment-air for both backends: `payment-air` (upstream
+# v2.1.0, suites pa2-d2 / pa2-v1) and `payment-air-zk` (suites pa2-d2-pqzk / pa2-v1-pqzk).
+#
+# The dependency keys are payment-air's, so the sources compile unchanged; the consumer's
+# workspace must patch crates-io p3-baby-bear / p3-monty-31 to the fork's vendored copies (they
+# only add the BabyBear^10 extension behind a feature, so upstream users are unaffected).
+# Tests, examples and the prover binaries stay in pqzk/ and gpu/pqzk/.
+[package]
+name = "payment-air-zk"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "payment-air in the zero-knowledge configuration, built against the z0 fork"
+
+[lib]
+name = "payment_air_zk"
+path = "../src/lib.rs"
+
+[dependencies]
+openvm-stark-backend = { path = "../../../stark-backend/crates/stark-backend", features = ["zk", "shared-preprocessed", "compact-proof"] }
+openvm-stark-sdk = { path = "../../../stark-backend/crates/stark-sdk", features = ["zk", "cpu-backend", "shared-preprocessed", "compact-proof"] }
+openvm-cpu-backend = { path = "../../../stark-backend/crates/cpu-backend", features = ["zk", "shared-preprocessed"] }
+p3-keccak-air = { version = "=0.4.3", default-features = false }
+p3-poseidon2-air = { version = "=0.4.3", default-features = false }
+openvm-circuit-primitives = { package = "z0-range-zk", path = "../range/zk" }
+tiny-keccak = { version = "2.0.2", features = ["keccak"] }
+rand = { version = "0.9", default-features = false, features = ["std_rng"] }
+eyre = "0.6.12"
+sha3 = "=0.12.0"
+shake = "=0.1.0"
+postcard = { version = "=1.1.3", default-features = false, features = ["alloc"] }
+z0-relation = { path = "../../../crates/z0-relation" }
+z0-crypto = { path = "../../../crates/z0-crypto" }
+
+[features]
+default = ["pqzk"]
+# selects the zero-knowledge configuration in ../src/lib.rs (always on for this package)
+pqzk = []

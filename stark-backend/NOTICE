@@ -1,0 +1,17 @@
+stark-backend (z0 fork)
+
+This directory is a modified copy of OpenVM STARK Backend v2.1.0
+(https://github.com/openvm-org/stark-backend, commit a6b4761ad9a098f3a166740d22ad60b96400cd65),
+Copyright (c) The OpenVM Authors, dual licensed under the MIT license (LICENSE-MIT) and the
+Apache License, Version 2.0 (LICENSE-APACHE).
+
+z0 changes: zero-knowledge proving (salted Merkle leaves, masking), post-quantum parameter sets
+over BabyBear^6 and BabyBear^10, shared preprocessed commitments, compact proof encoding,
+zeroing of freed CUDA memory, required AIRs at key generation, and the z0-recursion crate.
+Changed code is marked "z0 fork" in the sources. The z0 changes are available under the same
+terms as the upstream code.
+
+vendor/p3-baby-bear and vendor/p3-monty-31 are Plonky3 0.4.3
+(https://github.com/Plonky3/Plonky3), Copyright (c) 2022 The Plonky3 Authors, dual licensed
+under MIT (vendor/LICENSE-MIT) and Apache-2.0 (vendor/LICENSE-APACHE), with the BabyBear^6 and
+BabyBear^10 extensions added behind their `z0-pq-ext` feature.

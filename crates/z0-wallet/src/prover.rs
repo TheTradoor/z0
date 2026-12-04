@@ -949,7 +949,7 @@ mod tests {
         assert!(prove(&bad, b"{\"input\":[\"0x01ab\"]}", &mut |_| {}, &no).unwrap_err().to_string().contains("auto, gpu or cpu"));
         // a CUDA build without zeroize-on-free never gets the witness
         let e = prove(&cfg(&unsafe_gpu), b"{\"input\":[\"0x01ab\"]}", &mut |_| {}, &no).unwrap_err().to_string();
-        assert!(e.contains("zeroize-on-free"), "{e}");
+        assert!(e.contains("does not zero freed device memory"), "{e}");
         std::thread::sleep(Duration::from_millis(200));
         assert!(!unsafe_gpu.with_extension("sh.ran").exists(), "no request reached the unsafe build");
         stop_pa2_server();
@@ -965,7 +965,7 @@ mod tests {
         assert!(check_suite(&cfg(&ok), &mut node(Some("p1"))).is_ok());
         assert!(check_suite(&cfg(&ok), &mut node(Some("pq128-zk"))).unwrap_err().to_string().contains("uses pq128-zk"));
         assert!(check_suite(&cfg(&ok), &mut node(None)).unwrap_err().to_string().contains("params_id"));
-        assert!(check_suite(&cfg(&unsafe_gpu), &mut node(Some("p1"))).unwrap_err().to_string().contains("zeroize-on-free"));
+        assert!(check_suite(&cfg(&unsafe_gpu), &mut node(Some("p1"))).unwrap_err().to_string().contains("does not zero freed device memory"));
         assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0, "work directories removed");
         let _ = std::fs::remove_dir_all(&d);
     }

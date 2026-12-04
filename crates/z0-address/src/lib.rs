@@ -194,7 +194,7 @@ fn describe(hrp: &str) -> String {
         HRP_TESTNET => "test-network",
         _ => "development-network",
     };
-    format!("a {kind} address, {hrp}1...")
+    format!("a {kind} address, {hrp}1\u{2026}")
 }
 
 fn cap_err(chain_id: [u8; 32]) -> impl Fn(RelationError) -> AddressError {

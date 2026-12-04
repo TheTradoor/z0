@@ -147,4 +147,5 @@ deviate. Every value in this documentation is the main profile's unless stated o
 The following are not part of this release: zFlash (staker signed locks for instant
 confirmation of payments), Safe (time locked and multi party protected funds), a light voter
 that holds only a bond's voting key, compressed proofs, private smart contracts and
-confidential assets, and a hash based signature family (SLH-DSA, FIPS 205) beside ML-DSA.
+confidential assets, a hash based signature family (SLH-DSA, FIPS 205) beside ML-DSA, and length bound sponge
+hashing in the proof system (Merkle and transcript) as defence in depth.

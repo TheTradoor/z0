@@ -144,7 +144,7 @@ deviate. Every value in this documentation is the main profile's unless stated o
 
 ## Future work
 
-The following are not part of this release: Aegis (staker signed locks for instant
+The following are not part of this release: zFlash (staker signed locks for instant
 confirmation of payments), Safe (time locked and multi party protected funds), a light voter
 that holds only a bond's voting key, compressed proofs, private smart contracts and
 confidential assets, and a hash based signature family (SLH-DSA, FIPS 205) beside ML-DSA.

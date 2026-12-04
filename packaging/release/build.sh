@@ -22,8 +22,9 @@
 #   --target-dir <dir>   cargo target directory shared by the workspaces
 #                        (default <repo>/target-release)
 #   --network <dir>      a network bundle to ship in network/: genesis.json, payment-suites/,
-#                        stake-suites/ (from the genesis ceremony). Without it network/ only
-#                        explains where the bundle comes from.
+#                        stake-suites/ (from the genesis ceremony). Before the ceremony the
+#                        suite keys alone may be shipped (no genesis.json). Without it network/
+#                        only explains where the bundle comes from.
 #   --no-prover          skip pa2-prover (exchanges need it for withdrawals)
 #   --no-build           package binaries already in the target directory
 #   --unlocked           build without --locked (only when a sibling moved past a lock file)
@@ -78,7 +79,8 @@ need circuits/payment-air/pqzk/Cargo.toml
 need circuits/stake-air/Cargo.toml
 need stark-backend/Cargo.toml
 if [ -n "$NETWORK" ]; then
-    [ -s "$NETWORK/genesis.json" ] || { echo "build.sh: $NETWORK has no genesis.json" >&2; exit 2; }
+    [ -s "$NETWORK/genesis.json" ] || [ -d "$NETWORK/payment-suites" ] || [ -d "$NETWORK/stake-suites" ] ||
+        { echo "build.sh: $NETWORK has no genesis.json and no suite keys" >&2; exit 2; }
 fi
 
 # Version: the workspace version plus the project commit when known.
@@ -156,11 +158,13 @@ for t in $TARGETS; do
     sed -e "s/@VERSION@/$VERSION/g" -e "s/@TARGET@/$(label_of "$t")/g" "$HERE/QUICKSTART.md" > "$d/README.md"
     install -m 0644 "$HERE/network-main.txt" "$d/network/README.txt"
     if [ -n "$NETWORK" ]; then
-        cp -a "$NETWORK/genesis.json" "$d/network/"
         for s in payment-suites stake-suites; do
-            [ -d "$NETWORK/$s" ] && cp -a "$NETWORK/$s" "$d/network/"
+            [ -d "$NETWORK/$s" ] && cp -rL "$NETWORK/$s" "$d/network/"
         done
-        (cd "$d/network" && sha256sum genesis.json > genesis.json.sha256)
+        if [ -s "$NETWORK/genesis.json" ]; then
+            cp -a "$NETWORK/genesis.json" "$d/network/"
+            (cd "$d/network" && sha256sum genesis.json > genesis.json.sha256)
+        fi
     fi
     install -m 0644 "$PROJECT/packaging/systemd/env/main.env" "$d/examples/main.env"
     if [ "$t" = linux ]; then
@@ -175,6 +179,9 @@ for t in $TARGETS; do
         [ -n "$COMMIT" ] && echo "project $COMMIT"
         [ -f "$SOURCES" ] && grep -v '^project ' "$SOURCES" || true
         echo "z0d features pqzk"
+        for m in "$d"/network/*-suites/*/manifest.txt; do
+            [ -f "$m" ] && echo "manifest ${m#$d/} sha3-512 $(openssl dgst -sha3-512 -r "$m" | cut -d" " -f1)"
+        done
         rustc -vV
         cargo -V
     } > "$d/BUILDINFO"

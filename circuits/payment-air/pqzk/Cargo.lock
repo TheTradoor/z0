@@ -113,18 +113,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "46c5e41b57b8bba42a04676d81cb89e9ee8e859a1a66f80a5a72e1cb76b34d43"
 
 [[package]]
-name = "cc"
-version = "1.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02f0e023adb368345ce0ca6cdfc0f24a06554468d0e8503e14a0841de79bfa69"
-dependencies = [
- "find-msvc-tools",
- "jobserver",
- "libc",
- "shlex",
-]
-
-[[package]]
 name = "cfg-if"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -375,12 +363,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "find-msvc-tools"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
-
-[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -435,12 +417,6 @@ dependencies = [
  "polyval",
  "zeroize",
 ]
-
-[[package]]
-name = "glob"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "hashbrown"
@@ -519,16 +495,6 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
-
-[[package]]
-name = "jobserver"
-version = "0.1.35"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
-dependencies = [
- "getrandom 0.4.3",
- "libc",
-]
 
 [[package]]
 name = "js-sys"
@@ -771,23 +737,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42f5e15c9953c5e4ccceeb2e7382a716482c34515315f7b03532b8b4e8393d2d"
 
 [[package]]
-name = "openvm-circuit-primitives"
-version = "2.1.0"
-dependencies = [
- "derive-new 0.6.0",
- "itertools",
- "num-bigint",
- "num-traits",
- "openvm-circuit-primitives-derive",
- "openvm-cpu-backend",
- "openvm-cuda-builder",
- "openvm-stark-backend",
- "rand",
- "struct-reflection",
- "tracing",
-]
-
-[[package]]
 name = "openvm-circuit-primitives-derive"
 version = "2.1.0"
 dependencies = [
@@ -829,14 +778,6 @@ dependencies = [
  "serde",
  "thiserror 1.0.69",
  "tracing",
-]
-
-[[package]]
-name = "openvm-cuda-builder"
-version = "2.1.0"
-dependencies = [
- "cc",
- "glob",
 ]
 
 [[package]]
@@ -1134,7 +1075,6 @@ name = "payment-air"
 version = "0.1.0"
 dependencies = [
  "eyre",
- "openvm-circuit-primitives",
  "openvm-cpu-backend",
  "openvm-stark-backend",
  "openvm-stark-sdk",
@@ -1146,6 +1086,7 @@ dependencies = [
  "shake",
  "tiny-keccak",
  "z0-crypto",
+ "z0-range",
  "z0-relation",
 ]
 
@@ -1155,7 +1096,6 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "ml-kem",
- "openvm-circuit-primitives",
  "openvm-cpu-backend",
  "openvm-stark-backend",
  "openvm-stark-sdk",
@@ -1167,6 +1107,7 @@ dependencies = [
  "tracing-subscriber",
  "z0-core",
  "z0-crypto",
+ "z0-range",
  "z0-relation",
 ]
 
@@ -1504,12 +1445,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "shlex"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
-
-[[package]]
 name = "signature"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1570,26 +1505,6 @@ name = "strength_reduce"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe895eb47f22e2ddd4dabc02bce419d2e643c8e3b585c78158b349195bc24d82"
-
-[[package]]
-name = "struct-reflection"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "701b671d1ad68e250e05718f95dae3014a17f4e69cbe51842531c30495ff3301"
-dependencies = [
- "struct-reflection-derive",
-]
-
-[[package]]
-name = "struct-reflection-derive"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59ab74230a0592602e361bd63c645413fa8cbe4500d10274e849179e5c72548f"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.118",
-]
 
 [[package]]
 name = "syn"
@@ -2016,6 +1931,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "z0-range"
+version = "0.1.0"
+dependencies = [
+ "derive-new 0.6.0",
+ "openvm-circuit-primitives-derive",
+ "openvm-stark-backend",
+]
+
+[[package]]
 name = "z0-relation"
 version = "0.1.0"
 dependencies = [
@@ -2054,6 +1978,10 @@ checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
 
 [[patch.unused]]
 name = "openvm-cuda-backend"
+version = "2.1.0"
+
+[[patch.unused]]
+name = "openvm-cuda-builder"
 version = "2.1.0"
 
 [[patch.unused]]

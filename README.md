@@ -78,6 +78,19 @@ z0-wallet --wallet my.json send --to <z01 address> --amount 1.5 \
 The desktop wallet is in [z0-Wallet](https://github.com/z0-Network/z0-Wallet). The QPoW miner is
 in [z0-Miner](https://github.com/z0-Network/z0-Miner).
 
+## Documentation
+
+| Page | Contents |
+|---|---|
+| [Architecture](docs/architecture.md) | components, state and the life of a payment |
+| [Consensus](docs/consensus.md) | blocks, proof families, difficulty, fork choice, finality |
+| [Privacy](docs/privacy.md) | notes, encryption, what is public, network privacy |
+| [Proofs](docs/proofs.md) | the STARK system, payment and stake circuits, suite pinning |
+| [Staking](docs/staking.md) | private bonds, rewards, duties, penalties |
+| [Issuance](docs/issuance.md) | block rewards, staking budget, fees, burns, treasury |
+| [Running a node](docs/running-a-node.md) | build, node, RPC, systemd, wallet, exchanges |
+| [Addresses](docs/addresses.md) | full and short addresses, registry, subaddresses |
+
 ## Test
 
 ```

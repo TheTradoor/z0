@@ -10,8 +10,8 @@
 //! (`--prover`, `--openvm-toml`, `--vmexe` or `Z0_PROVER`, `Z0_OPENVM_TOML`, `Z0_VMEXE`); see
 //! docs/wallet.md "Send".
 //!
-//! Staking (NOT PRIVATE while the node verifies stake transactions natively; see
-//! docs/wallet.md "Staking"): `stake --amount` splits any amount into bonds and creates them
+//! Staking (private on main and test, which verify zero-knowledge stake proofs):
+//! `stake --amount` splits any amount into bonds and creates them
 //! (or `stake --denomination` one bond from one note of exactly denomination + fee), `bonds`
 //! lists them, `unstake` ends open-ended bonds (stake statement v3: the funds return 7 epochs
 //! after the request's epoch) or exits a fixed-term one at unlock + 7, `withdraw` exits every

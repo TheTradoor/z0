@@ -32,7 +32,7 @@ use crate::{
     AccountingError, Amount, AmountError, BlockBudget, EmissionParams, SupplyState, ISSUANCE_CAP,
 };
 
-/// Epoch length in blocks (24 h at 60 s blocks).
+/// Dev epoch length in blocks. Main and test take theirs from the profile (2880, 24 h at 30 s).
 pub const STAKING_EPOCH_BLOCKS: u64 = 1440;
 
 /// Claim window K: claims for epoch `e` are accepted in blocks of epochs `e+1 ..= e+K`.

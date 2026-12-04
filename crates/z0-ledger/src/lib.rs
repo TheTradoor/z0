@@ -52,9 +52,8 @@
 //!   final checkpoints per branch from the vote batches in blocks, and the node finalizes
 //!   `max(checkpoint_final_height, tip - depth)`.
 //!
-//! Open (not claimed): authoritative finality source, issuance rules, fee destination, production
-//! limits, power-loss durability guarantees beyond fsync, and the zero-knowledge / PQ128 status of
-//! whatever proof verifier is plugged in.
+//! Not claimed here: power-loss durability beyond fsync, and the zero-knowledge and PQ128
+//! properties of the proof verifier plugged in (those belong to the verifier).
 
 pub mod finality;
 pub mod governance;

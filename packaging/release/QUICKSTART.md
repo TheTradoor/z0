@@ -40,11 +40,8 @@ Linux service: install `bin/*` to `/usr/local/bin`, `systemd/z0d@.service` to
 `examples/main.env` as `/etc/z0/main.env`, then `systemctl enable --now z0d@main`. The unit's
 data directory is `/var/lib/z0d/main`: put the network bundle there first.
 
-Windows: run from PowerShell with a data directory such as `$env:LOCALAPPDATA\z0\main`. This
-build reads the token seed from `/dev/urandom`, which Windows lacks, so create the token before
-the first start:
-`-join ((1..24) | % { '{0:x2}' -f (Get-Random -Max 256) }) | Set-Content -NoNewline rpc-token`
-in the data directory.
+Windows: run from PowerShell with a data directory such as `$env:LOCALAPPDATA\z0\main`. z0d
+writes the RPC token on first start.
 
 ## 2. Exchange wallet server
 

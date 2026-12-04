@@ -5,8 +5,8 @@
 #   systemctl daemon-reload && systemctl enable --now z0d@main
 #
 # Data: /var/lib/z0d/<network> (blocks.z0, ledger journal, rpc-token, p2p-identity, network.json).
-# Until z0d has --network/--datadir flags (mainnet plan 3.1) it takes the positional form
-# `z0d <data_dir> <rpc_addr> <p2p_addr> [peer ...]`, which is what ExecStart uses.
+# ExecStart runs `z0d --network <name> <data_dir> <rpc_addr> <p2p_addr> [peer ...]`, with the
+# network flag and any extra flags taken from Z0D_ARGS in the env file.
 # The binary path assumes the tarball install (/usr/local/bin); the .deb uses /usr/bin.
 
 [Unit]

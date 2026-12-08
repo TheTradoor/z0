@@ -5,6 +5,16 @@ are listed with the height or genesis at which they take effect.
 
 ## [Unreleased]
 
+## [0.1.0-premainnet.3] - 2026-12-08
+
+### Changed
+
+- Difficulty: an algorithm mining alone keeps a gap of half its spacing, so its target
+  rises with its hashrate.
+- Difficulty: a silence eases an algorithm to the easiest target and no further.
+- Both rules apply from `WorkParams::rules_v2_height`: block 1,200 on the one-day
+  pre-mainnet chain, the genesis on the public mainnet.
+
 ## [0.1.0-premainnet.2] - 2026-12-08
 
 ### Fixed

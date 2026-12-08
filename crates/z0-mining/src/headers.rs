@@ -75,7 +75,7 @@ pub fn check_header(
         TimeCheck::NotAfterMedian => return Err(ChainError::TimeNotAfterMedian),
         TimeCheck::Deferred => return Err(ChainError::Deferred),
     }
-    if family_min_time(work_params, parent.families, parent.time, fam).is_some_and(|min| header.time < min) {
+    if family_min_time(work_params, parent.families, parent.time, fam, header.height).is_some_and(|min| header.time < min) {
         return Err(ChainError::FamilySpacing);
     }
     let target = expected_target(work_params, fam, parent.families, reference_time(work_params, parent.time, header.time));
@@ -104,7 +104,7 @@ pub fn advance(work_params: &WorkParams, parent: &Ancestry<'_>, header: &ChildHe
     if family_work.iter().try_fold(U320::ZERO, |a, w| a.checked_add(*w)).is_none() {
         return Err(ChainError::WorkOverflow);
     }
-    let families = states_after_block(work_params, parent.families, parent.time, fam, header.time);
+    let families = states_after_block(work_params, parent.families, parent.time, fam, header.time, header.height);
     let mut references = parent.references.to_vec();
     references[fam] = next_reference(references[fam], work(target));
     let crowded = parent.recent.iter().filter(|f| usize::from(**f) == fam).count() + 1 > SHARE_LIMIT;

@@ -6,7 +6,7 @@ use z0_mining::auxpow::PowHash;
 use z0_mining::miner::{mine, mine_with_pow};
 use z0_mining::parents::{build_coinbase, ProofFamily, LITECOIN};
 use z0_mining::treasury::TreasuryParams;
-use z0_mining::work::{family_min_time, median_time, MAINNET_FAMILY_MIN_SPACING, MAINNET_FUTURE_LIMIT, MAINNET_HALF_LIFE, MEDIAN_WINDOW};
+use z0_mining::work::{family_min_time, states_after_block, median_time, MAINNET_FAMILY_MIN_SPACING, MAINNET_FUTURE_LIMIT, MAINNET_HALF_LIFE, MEDIAN_WINDOW};
 use z0_mining::{expected_target, family_spacing_at, Chain, ChainError, FamilyParams, FamilyState, Seal, Submitted, WorkParams, U320};
 use z0_relation::{Digest64, TransportContext};
 
@@ -40,6 +40,7 @@ fn params(bits: u32, family_min_spacing: u64) -> WorkParams {
         half_life: MAINNET_HALF_LIFE,
         future_limit: MAINNET_FUTURE_LIMIT,
         family_min_spacing,
+        rules_v2_height: 0,
         treasury: TreasuryParams::dev(),
     }
 }
@@ -108,23 +109,47 @@ fn the_distance_follows_the_active_families() {
     let now = G + 10 * window;
     let state = |time| FamilyState { blocks: 5, time, mark: time, lag: 0, anchor: 0, offset: 0 };
     let none = FamilyState::genesis(G);
-    // Three, two and one active family: 45 s, 30 s and 30 s after the family's latest block.
-    // A family mining alone keeps the pace of two, so it cannot run ahead of the chain.
-    assert_eq!(family_min_time(&p, &[state(now - 60), state(now - 30), state(now)], now, 0), Some(now - 15));
-    assert_eq!(family_min_time(&p, &[state(now - 60), state(now - 30), none], now, 0), Some(now - 30));
-    assert_eq!(family_min_time(&p, &[state(now - 60), none, none], now, 0), Some(now - 30));
+    // Three, two and one active family: 45 s, 30 s and 15 s after the family's latest block,
+    // half of the 90 s, 60 s and 30 s the family aims at.
+    assert_eq!(family_min_time(&p, &[state(now - 60), state(now - 30), state(now)], now, 0, 1), Some(now - 15));
+    assert_eq!(family_min_time(&p, &[state(now - 60), state(now - 30), none], now, 0, 1), Some(now - 30));
+    assert_eq!(family_min_time(&p, &[state(now - 60), none, none], now, 0, 1), Some(now - 45));
     // A family silent for the whole window no longer counts; the returning one itself does.
-    assert_eq!(family_min_time(&p, &[state(now - window), state(now - window), state(now)], now, 0), Some(now - window + 30));
-    assert_eq!(family_min_time(&p, &[state(now - window), state(now - window), state(now)], now, 2), Some(now + 30));
+    assert_eq!(family_min_time(&p, &[state(now - window), state(now - window), state(now)], now, 0, 1), Some(now - window + 30));
+    assert_eq!(family_min_time(&p, &[state(now - window), state(now - window), state(now)], now, 2, 1), Some(now + 15));
     // Before its first block a family is bound from the genesis, with every family counted,
     // so the rule holds from the first block of a network.
-    assert_eq!(family_min_time(&p, &[none, none, none], G, 2), Some(G + 45));
+    assert_eq!(family_min_time(&p, &[none, none, none], G, 2, 1), Some(G + 45));
     // The rule off (dev): no bound.
-    assert_eq!(family_min_time(&params(250, 0), &[state(now - 60), state(now - 30), state(now)], now, 0), None);
+    assert_eq!(family_min_time(&params(250, 0), &[state(now - 60), state(now - 30), state(now)], now, 0, 1), None);
     // The distance may not exceed half the family spacing: a family can always run at twice
     // its schedule, so its difficulty can rise.
     assert!(params(250, 46).validate().is_err());
     assert!(params(250, 45).validate().is_ok());
+}
+
+/// Below the height of the second rules a family alone keeps the gap of two and a silence
+/// eases without bound; from it, half its spacing and the easiest target at most.
+#[test]
+fn the_second_rules_start_at_their_height() {
+    let mut p = params(250, MAINNET_FAMILY_MIN_SPACING);
+    p.rules_v2_height = 1_000;
+    let now = G + 10 * p.active_window();
+    let state = FamilyState { blocks: 5, time: now, mark: now, lag: 0, anchor: 0, offset: 0 };
+    let none = FamilyState::genesis(G);
+    let alone = [state, none, none];
+    assert_eq!(family_min_time(&p, &alone, now, 0, 999), Some(now + 30));
+    assert_eq!(family_min_time(&p, &alone, now, 0, 1_000), Some(now + 15));
+    // A day of silence, then a block: the first rules keep it all, the second only the cap.
+    let late = now + 86_400;
+    let old = states_after_block(&p, &alone, now, 0, late, 999)[0];
+    let new = states_after_block(&p, &alone, now, 0, late, 1_000)[0];
+    let target = |s: FamilyState| expected_target(&p, 0, &[s, none, none], s.mark);
+    assert_eq!((target(old), target(new)), (U320::pow2(255), U320::pow2(255)));
+    let after = |s: FamilyState, h| states_after_block(&p, &[s, none, none], s.time, 0, s.time + 15, h)[0];
+    // Two early blocks: the first is still judged within the silence, the second is not.
+    assert_eq!(target(after(after(old, 999), 999)), U320::pow2(255), "first rules: still far beyond the easiest");
+    assert!(target(after(after(new, 1_001), 1_002)) < U320::pow2(255), "second rules: the difficulty rises");
 }
 
 #[test]
@@ -221,7 +246,7 @@ fn flood(family_min_spacing: u64, factor: f64, seed: u64) -> (usize, usize, usiz
         for f in 0..3 {
             let per_second = rate[f] * tf(expected_target(&p, f, &states, parent)) / 2f64.powi(256);
             let found = now - rng.unit().ln() / per_second;
-            let floor = family_min_time(&p, &states, parent, f).unwrap_or(0).max(median + 1);
+            let floor = family_min_time(&p, &states, parent, f, 1).unwrap_or(0).max(median + 1);
             let ready = found.max(floor as f64 - p.future_limit as f64);
             if best.map_or(true, |b| ready < b.0) {
                 best = Some((ready, f, floor));
@@ -257,6 +282,47 @@ fn a_flooding_family_adds_at_most_87_blocks_per_hour() {
     }
     let (ten_minutes, hour, _) = flood(0, 2000.0, 3);
     assert!(ten_minutes <= 30 && hour <= 87, "without the rule: {ten_minutes} in ten minutes, {hour} in the first hour");
+}
+
+/// QPoW mining alone with `factor` times the hashrate its initial target assumes at 30 s,
+/// stamping max(now, median + 1, family bound). Returns the QPoW blocks in hours 2 to 6 and
+/// the work of the last target over the initial one.
+fn alone(family_min_spacing: u64, factor: f64, seed: u64) -> (usize, f64) {
+    let p = params(236, family_min_spacing);
+    let rate = 2f64.powi(256) / tf(p.families[QPOW].initial_target) / 30.0 * factor;
+    let mut rng = Rng(seed | 1);
+    let mut now = G as f64;
+    let mut states = vec![FamilyState::genesis(G); 3];
+    let mut stamps = vec![G];
+    let mut times = vec![];
+    while now < G as f64 + 6.0 * 3600.0 {
+        let parent = *stamps.last().unwrap();
+        let median = median_time(&stamps[stamps.len().saturating_sub(MEDIAN_WINDOW)..]);
+        let per_second = rate * tf(expected_target(&p, QPOW, &states, parent)) / 2f64.powi(256);
+        let found = now - rng.unit().ln() / per_second;
+        let floor = family_min_time(&p, &states, parent, QPOW, 1).unwrap_or(0).max(median + 1);
+        now = found.max(floor as f64 - p.future_limit as f64);
+        let stamp = (now as u64).max(floor);
+        states[QPOW] = states[QPOW].after_block(&p, parent, stamp, family_spacing_at(&p, &states, parent, QPOW));
+        stamps.push(stamp);
+        times.push(now - G as f64);
+    }
+    let last = expected_target(&p, QPOW, &states, *stamps.last().unwrap());
+    let blocks = times.iter().filter(|t| **t >= 3600.0 && **t < 6.0 * 3600.0).count();
+    (blocks, tf(p.families[QPOW].initial_target) / tf(last))
+}
+
+/// A family mining alone with more hashrate than its target asks for raises its difficulty
+/// to meet that hashrate and settles at one block per 30 s: about 600 blocks in hours 2 to 6.
+#[test]
+fn a_family_mining_alone_raises_its_difficulty() {
+    for factor in [1000.0, 30.0, 4.0] {
+        for seed in [3, 5, 7] {
+            let (blocks, raised) = alone(MAINNET_FAMILY_MIN_SPACING, factor, seed);
+            assert!((540..=660).contains(&blocks), "{factor}x seed {seed}: {blocks} blocks in hours 2 to 6");
+            assert!(raised > factor / 2.0 && raised < factor * 2.0, "{factor}x seed {seed}: difficulty raised {raised}x");
+        }
+    }
 }
 
 fn target_at(c: &Chain, parent: Id, family: usize, time: u64) -> U320 {

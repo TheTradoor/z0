@@ -68,6 +68,7 @@ fn params() -> WorkParams {
         half_life: crate::work::HALF_LIFE,
         future_limit: crate::work::FUTURE_LIMIT,
         family_min_spacing: 0,
+        rules_v2_height: 0,
         treasury: crate::treasury::TreasuryParams::dev(),
     }
 }

@@ -72,6 +72,7 @@ fn work_params(half_life: u64, future_limit: u64, family_min_spacing: u64) -> Wo
         half_life,
         future_limit,
         family_min_spacing,
+        rules_v2_height: 0,
         treasury: TreasuryParams::dev(),
     }
 }
@@ -125,6 +126,8 @@ struct Knobs {
     launch: (u64, u64),
     /// A block that ends a stall keeps the stalled time in every family's schedule.
     stall: bool,
+    /// A silence eases a family to the easiest target and no further ().
+    cap: bool,
     /// Stall grace, 0 for the rules' own.
     grace: u64,
 }
@@ -199,7 +202,7 @@ impl Rules for Main {
     }
     fn min_time(&self, lane: usize) -> Option<u64> {
         if self.knobs.is_none() {
-            return family_min_time(&self.p, &self.states, self.parent_time, lane);
+            return family_min_time(&self.p, &self.states, self.parent_time, lane, 1);
         }
         Some(self.states[lane].time + self.lane_gap(lane))
     }
@@ -214,13 +217,13 @@ impl Rules for Main {
     fn lane_gap(&self, lane: usize) -> u64 {
         match self.knobs {
             Some(k) => self.p.family_min_spacing * self.active(lane).max(k.floor) / LANES as u64,
-            None => family_min_time(&self.p, &self.states, self.parent_time, lane).map_or(0, |t| t - self.states[lane].time),
+            None => family_min_time(&self.p, &self.states, self.parent_time, lane, 1).map_or(0, |t| t - self.states[lane].time),
         }
     }
     fn accept(&mut self, lane: usize, time: u64) {
         self.weights.add(lane, self.target(lane, time), false);
         let Some(k) = self.knobs else {
-            self.states = work::states_after_block(&self.p, &self.states, self.parent_time, lane, time);
+            self.states = work::states_after_block(&self.p, &self.states, self.parent_time, lane, time, 1);
             self.parent_time = time;
             return;
         };
@@ -243,6 +246,13 @@ impl Rules for Main {
             let moved = a + ((lag - a) as i128 * elapsed.min(k.tau as i64) as i128 / k.tau as i128) as i64;
             let c = (k.exponent(lag as i128, (a, c)) - moved as i128 - k.stretched(lag as i128 - moved as i128)) as i64;
             self.anchors[lane] = (moved, c);
+        }
+        if k.cap {
+            let (a, c) = self.anchors[lane];
+            let excess = k.exponent(lag as i128, (a, c)) - work::exponent_cap(&self.p, lane);
+            if excess > 0 {
+                self.anchors[lane] = (a, (c as i128 - excess) as i64);
+            }
         }
         self.parent_time = time;
     }
@@ -276,7 +286,7 @@ impl Rules for Lwma {
         &self.p
     }
     fn min_time(&self, lane: usize) -> Option<u64> {
-        family_min_time(&self.p, &self.states, self.parent_time, lane)
+        family_min_time(&self.p, &self.states, self.parent_time, lane, 1)
     }
     fn target(&self, lane: usize, _: u64) -> U320 {
         let f = &self.p.families[lane];
@@ -297,7 +307,7 @@ impl Rules for Lwma {
         from_f(sum / n * weighted / (n * (n + 1.0) / 2.0) / spacing).min(f.easiest_target)
     }
     fn lane_gap(&self, lane: usize) -> u64 {
-        family_min_time(&self.p, &self.states, self.parent_time, lane).map_or(0, |t| t - self.states[lane].time)
+        family_min_time(&self.p, &self.states, self.parent_time, lane, 1).map_or(0, |t| t - self.states[lane].time)
     }
     fn accept(&mut self, lane: usize, time: u64) {
         let target = self.target(lane, time);
@@ -975,11 +985,11 @@ enum Variant {
 }
 
 const fn knobs(down: u64, up: u64) -> Knobs {
-    Knobs { down, up, knee: (0, 0), tau: 0, window: 600, keep: 2 * down, floor: 2, launch: (0, 0), stall: false, grace: 0 }
+    Knobs { down, up, knee: (0, 0), tau: 0, window: 600, keep: 2 * down, floor: 1, launch: (0, 0), stall: false, cap: false, grace: 0 }
 }
 
 const fn knee(at: u64, fast: u64, tau: u64, grace: u64) -> Knobs {
-    Knobs { knee: (at, fast), tau, stall: true, grace, keep: 1_200, ..knobs(600, 600) }
+    Knobs { knee: (at, fast), tau, stall: true, cap: true, grace, keep: 1_200, ..knobs(600, 600) }
 }
 
 impl Variant {
@@ -994,7 +1004,7 @@ impl Variant {
                         s += &format!(" A{}", m(k.tau));
                     }
                 }
-                if k.window != 600 || k.keep != 2 * k.down || k.floor != 2 {
+                if k.window != 600 || k.keep != 2 * k.down || k.floor != 1 {
                     s += &format!(" W{} K{} G{}", m(k.window), m(k.keep), k.floor);
                 }
                 if k.grace > 0 {

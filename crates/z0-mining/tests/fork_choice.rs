@@ -41,6 +41,7 @@ fn params(bits: [u32; 3]) -> WorkParams {
         half_life: 7_200,
         future_limit: 300,
         family_min_spacing: 30,
+        rules_v2_height: 0,
         treasury: TreasuryParams::dev(),
     }
 }
@@ -198,8 +199,9 @@ fn one_family_at_a_multiple_of_its_hashrate_cannot_rewrite_twenty_blocks() {
 }
 
 /// One family with any hashrate, stamping its blocks as densely as the minimum spacing allows
-/// and as far ahead as the nodes take them: about 37 blocks against twenty, a quarter
-/// weight each from the seventh on.
+/// and as far ahead as the nodes take them: about 52 blocks against twenty, a quarter
+/// weight each from the seventh on. Once the other families fall silent on the branch it
+/// stamps every 15 s, half its spacing alone.
 #[test]
 fn one_family_mining_as_fast_as_timestamps_allow_cannot_rewrite_twenty_blocks() {
     for family in [SHA, QPOW, SCRYPT] {
@@ -222,7 +224,7 @@ fn one_family_mining_as_fast_as_timestamps_allow_cannot_rewrite_twenty_blocks() 
                 }
             }
         }
-        assert!((35..=39).contains(&taken), "{taken} blocks");
+        assert!((48..=56).contains(&taken), "{taken} blocks");
         assert_eq!(c.ledger().tip_id(), ids[90]);
     }
 }

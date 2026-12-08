@@ -28,6 +28,7 @@ fn params(half_life: u64) -> WorkParams {
         half_life,
         future_limit: z0_mining::work::FUTURE_LIMIT,
         family_min_spacing: 0,
+        rules_v2_height: 0,
         treasury: TreasuryParams::dev(),
     }
 }

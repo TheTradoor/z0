@@ -1018,7 +1018,7 @@ impl Chain {
             return Err(ChainError::BadFamily);
         }
         let after_median = median_time(&self.predecessor_times(parent)) + 1;
-        let spaced = family_min_time(&self.work, &node.families, node.time, family);
+        let spaced = family_min_time(&self.work, &node.families, node.time, family, node.height + 1);
         Ok(after_median.max(spaced.unwrap_or(0)))
     }
 

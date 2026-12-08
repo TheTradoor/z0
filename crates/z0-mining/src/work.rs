@@ -64,8 +64,6 @@ pub const KNEE_HALF_LIVES: u64 = 1;
 pub const FAST_FACTOR: u64 = 10;
 /// Half-lives of chain time over which a family's anchor follows its lag.
 pub const ANCHOR_HALF_LIVES: u64 = 6;
-/// Least active families the family gap counts ([`family_min_time`]).
-pub const GAP_MIN_FAMILIES: u64 = 2;
 /// Block spacings, beyond the future limit, a block may be stamped after its parent before
 /// the chain counts as stalled ([`reference_time`]).
 pub const STALL_SPACINGS: u64 = 10;
@@ -120,6 +118,11 @@ pub struct WorkParams {
     /// family is active ([`family_min_time`]); 0 turns the rule off (dev).
     /// [`MAINNET_FAMILY_MIN_SPACING`] on main and test.
     pub family_min_spacing: u64,
+    /// First height of the second difficulty rules: from it the family gap is half the
+    /// family's spacing also for a family mining alone ([`family_min_time`]) and a silence
+    /// eases a family no further than its easiest target ([`exponent_cap`]). Below it a family
+    /// alone keeps the gap of two and a silence eases without bound. 0 on new networks.
+    pub rules_v2_height: u64,
     /// External-revenue treasury rule (SOAP: 100% of the parent miner revenue, see `treasury`).
     pub treasury: TreasuryParams,
 }
@@ -302,15 +305,51 @@ impl FamilyState {
         let s = at.saturating_sub(parent_time);
         Self { mark: self.mark.saturating_add(s), lag: clamp64(self.lag as i128 + s as i128), ..self }
     }
+
+    /// The state with the lag ASERT sees at its mark held at `cap` at most: the offset gives
+    /// up the excess. A target at the easiest already, the excess only delays the return of
+    /// the difficulty, so the target itself does not change.
+    pub fn capped(self, p: &WorkParams, cap: i128) -> Self {
+        let excess = self.exponent(p, self.lag as i128) - cap;
+        if excess <= 0 {
+            return self;
+        }
+        Self { offset: clamp64(self.offset as i128 - excess), ..self }
+    }
+}
+
+/// The lag ASERT may see for `family`: the least lag that brings its initial target to the
+/// easiest. A silence of any length then eases a family to the easiest target and no
+/// further, and its difficulty rises from the first block that comes early.
+pub fn exponent_cap(p: &WorkParams, family: usize) -> i128 {
+    let f = &p.families[family];
+    let at_limit = |e: i128| asert(f.initial_target, e, 0, 0, p.half_life, f.easiest_target) == f.easiest_target;
+    let (mut lo, mut hi) = (0i128, 257 * p.half_life as i128);
+    if at_limit(lo) {
+        return 0;
+    }
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if at_limit(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
 }
 
 /// Every family's schedule after a block of `family` stamped `time` on a parent stamped
 /// `parent_time` with schedules `states`.
-pub fn states_after_block(p: &WorkParams, states: &[FamilyState], parent_time: u64, family: usize, time: u64) -> Vec<FamilyState> {
+/// `height` is the block's height.
+pub fn states_after_block(p: &WorkParams, states: &[FamilyState], parent_time: u64, family: usize, time: u64, height: u64) -> Vec<FamilyState> {
     let at = reference_time(p, parent_time, time);
     let spacing = family_spacing_at(p, states, parent_time, family);
     let mut next: Vec<FamilyState> = states.iter().map(|s| s.after_stall(parent_time, at)).collect();
     next[family] = next[family].after_block(p, at, time, spacing);
+    if height >= p.rules_v2_height {
+        next[family] = next[family].capped(p, exponent_cap(p, family));
+    }
     next
 }
 
@@ -388,23 +427,25 @@ pub fn check_time(candidate: u64, predecessor_times: &[u64], local_utc: u64, fut
     TimeCheck::Ok
 }
 
-/// Earliest header time of the next block of `family` under the minimum spacing rule, or
-/// `None` when the rule is off. `states` is the parent's family schedule and `parent_time`
-/// the parent's header time.
+/// Earliest header time of the next block of `family` at `height` under the minimum spacing
+/// rule, or `None` when the rule is off. `states` is the parent's family schedule and
+/// `parent_time` the parent's header time.
 ///
-/// The distance is `family_min_spacing x active families / families`, counting at least
-/// [`GAP_MIN_FAMILIES`] active: a fixed share of the spacing the family aims at
-/// ([`family_spacing_at`]), counted from the family's latest block and from the genesis before
-/// its first. One family can add at most one block per that distance of chain time, however
-/// large its hashrate and whatever its target. A family mining alone keeps the 30 s pace
-/// but cannot run ahead of it, so a branch of one family grows no faster than the chain.
-pub fn family_min_time(p: &WorkParams, states: &[FamilyState], parent_time: u64, family: usize) -> Option<u64> {
+/// The distance is `family_min_spacing x active families / families`: a fixed share of the
+/// spacing the family aims at ([`family_spacing_at`]), counted from the family's latest block
+/// and from the genesis before its first. One family can add at most one block per that
+/// distance of chain time, however large its hashrate and whatever its target. On main and
+/// test the distance is half the family's spacing for any number of active families, so a
+/// family with more hashrate than its target asks for runs ahead of its schedule and ASERT
+/// hardens it, also when it mines alone. Below [`WorkParams::rules_v2_height`] a family alone
+/// counts as two.
+pub fn family_min_time(p: &WorkParams, states: &[FamilyState], parent_time: u64, family: usize, height: u64) -> Option<u64> {
     if p.family_min_spacing == 0 {
         return None;
     }
     let families = p.families.len() as u64;
-    let counted = active_families(p, states, parent_time, family).max(GAP_MIN_FAMILIES.min(families));
-    let gap = p.family_min_spacing * counted / families;
+    let floor = if height >= p.rules_v2_height { 1 } else { 2.min(families) };
+    let gap = p.family_min_spacing * active_families(p, states, parent_time, family).max(floor) / families;
     Some(states[family].time.saturating_add(gap))
 }
 

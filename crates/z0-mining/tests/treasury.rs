@@ -102,6 +102,7 @@ fn chain_rejects_blocks_that_do_not_pay_the_treasury() {
         half_life: z0_mining::work::HALF_LIFE,
         future_limit: z0_mining::work::FUTURE_LIMIT,
         family_min_spacing: 0,
+        rules_v2_height: 0,
         treasury: tp(),
     };
     let lp = ChainParams { chain_id: [1; 32], protocol_version: 1, validation_tag: [2; 32], anchor_window: 100, payment_window: 100 };

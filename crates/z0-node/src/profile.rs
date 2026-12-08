@@ -228,6 +228,14 @@ pub mod rules {
     /// PQZK sizes, below the block limit. Lower these once compression (M5) is the shipped form.
     pub const PAYMENT_PROOF_BYTES: usize = 28 << 20;
     pub const STAKE_PROOF_BYTES: usize = 28 << 20;
+    /// First height of the second difficulty rules on main and test
+    /// (`z0_mining::work::WorkParams::rules_v2_height`): from the genesis on the public
+    /// mainnet; on the one-day pre-mainnet chain, which started under the first rules, at the
+    /// height announced with release 0.1.0-premainnet.3.
+    #[cfg(not(feature = "one-day"))]
+    pub const DIFFICULTY_RULES_V2_HEIGHT: u64 = 0;
+    #[cfg(feature = "one-day")]
+    pub const DIFFICULTY_RULES_V2_HEIGHT: u64 = 1_200;
     /// Protocol activation table of main and test: version 1 from genesis. A release that
     /// implements a new version appends `(version, height)` here.
     pub const PROTOCOL_ACTIVATIONS: [crate::params::ProtocolActivation; 1] = [crate::params::ProtocolActivation { version: 1, height: 0 }];

@@ -658,6 +658,10 @@ impl NetworkParams {
             half_life: self.asert_half_life.unwrap_or(z0_mining::work::HALF_LIFE),
             future_limit: self.future_limit.unwrap_or(z0_mining::work::FUTURE_LIMIT),
             family_min_spacing: self.family_min_spacing.unwrap_or(0),
+            rules_v2_height: match self.profile.as_ref().map(|p| p.name.as_str()) {
+                Some("main" | "test") => crate::profile::rules::DIFFICULTY_RULES_V2_HEIGHT,
+                _ => 0,
+            },
             aux_chain_id: self.aux_chain_id,
             // 60 s on dev rules; 30 s (90 s per family) on mainnet rules.
             block_spacing: self.emission().block_target_seconds,

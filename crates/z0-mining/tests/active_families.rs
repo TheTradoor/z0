@@ -24,6 +24,7 @@ fn params() -> WorkParams {
         half_life: z0_mining::work::HALF_LIFE,
         future_limit: z0_mining::work::FUTURE_LIMIT,
         family_min_spacing: 0,
+        rules_v2_height: 0,
         treasury: TreasuryParams::dev(),
     }
 }
@@ -76,7 +77,7 @@ impl Sim {
             self.progress[fam] = 0.0;
             let parent = self.time as u64;
             self.time += dt;
-            self.states = states_after_block(&self.p, &self.states, parent, fam, self.time as u64);
+            self.states = states_after_block(&self.p, &self.states, parent, fam, self.time as u64, 1);
             self.height += 1;
             self.blocks.push((self.height, self.time, fam));
         }
@@ -153,7 +154,7 @@ fn a_stall_is_kept_whole_by_every_family() {
     let time = parent + p.stall_grace() + 5_000;
     let at = z0_mining::reference_time(&p, parent, time);
     assert_eq!(at, parent + 5_000);
-    let next = states_after_block(&p, &states, parent, 0, time);
+    let next = states_after_block(&p, &states, parent, 0, time, 1);
     for f in 1..3 {
         assert_eq!((next[f].mark, next[f].lag), (GENESIS + 5_000, 5_000));
         assert_eq!(expected_target(&p, f, &next, at), expected_target(&p, f, &states, at));

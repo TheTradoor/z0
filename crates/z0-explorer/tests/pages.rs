@@ -185,7 +185,7 @@ fn mainnet_rules_profile_pages() {
         assert!(home.contains(text), "home: {text}");
     }
 
-    // Blocks: final, justified, pending; founders' outputs.
+    // Blocks: final, justified, settled, pending; founders' outputs.
     for (h, state) in [(8900, "final"), (8935, "justified"), (9000, "pending")] {
         assert_eq!(json(&ex, &format!("/api/page/block/{h}"), "")["finality_state"], state, "block {h}");
     }
@@ -193,7 +193,7 @@ fn mainnet_rules_profile_pages() {
     assert!(page.contains("Justified") && page.contains(">Th0rigin<") && page.contains(">Trunov<") && !page.contains(">Founder<") && page.contains("0.39954338"));
     assert!(!page.contains("proof suites accepted"), "the block page lists no suites");
     let list = html(&ex, "/blocks", "from=8950&count=30");
-    assert!(list.contains(">justified<") && list.contains(">final<") && list.contains(">pending<") && list.contains("/blocks?from=8920") && list.contains("/blocks?from=8980"));
+    assert!(list.contains(">justified<") && list.contains(">final<") && list.contains(">settled<") && list.contains("/blocks?from=8920") && list.contains("/blocks?from=8980"));
     assert_eq!(json(&ex, "/api/page/blocks", "from=8950&count=30")["blocks"].as_array().unwrap().len(), 30);
 
     // Mining: anchor chains and their health.

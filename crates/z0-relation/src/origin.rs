@@ -82,6 +82,7 @@ impl OriginRecord {
     pub(crate) const fn claimed_kind(&self) -> OriginKindClaim { self.kind }
     pub(crate) const fn claimed_height(&self) -> u64 { self.height }
     /// Full note commitment for paired local DATA storage, not the origin leaf hash.
+    #[cfg(test)]
     pub(crate) const fn note_commitment(&self) -> Digest64 { self.note }
     pub fn commitment(&self) -> Digest64 {
         let bytes = self.private_record();
@@ -360,6 +361,7 @@ impl OriginFrontier {
         for level in 0..ORIGIN_DEPTH { empty[level + 1] = parent(&chain, level, &empty[level], &empty[level]); }
         Self { chain, count: 0, root: empty[ORIGIN_DEPTH], branches: [None; ORIGIN_DEPTH], empty }
     }
+    #[cfg(test)]
     pub(crate) fn staging_copy(&self) -> Self {
         Self { chain: self.chain, count: self.count, root: self.root,
             branches: self.branches, empty: self.empty }

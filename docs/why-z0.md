@@ -97,36 +97,12 @@ Measured on 2026-12-06 with the CPU prover on an Intel Core i9-13900H under WSL2
 What an exchange gets (`exchanges.md`):
 
 1. Its own node and its own wallet server, with no third-party server.
-2. A wallet RPC modelled on Monero's `monero-wallet-rpc`.
+2. A JSON-RPC wallet server for deposits, withdrawals and balances.
 3. One subaddress per customer, so no memo is needed.
 4. Payment proofs (`z0pay1...`) for withdrawal disputes.
 5. Watch-only servers with view keys, so spending keys can stay offline.
 6. `getsupply`, which lets anyone recompute the supply from their own node.
 7. Each withdrawal needs one proof with the cost shown in section 6.
-
-## How z0 compares
-
-Short summary. Other projects' figures are their own claims.
-
-| | Privacy | Post-quantum | Finality | Mining security | Proof speed |
-|---|---|---|---|---|---|
-| **z0 (not launched)** | Default; whole-chain anonymity set | ML-DSA-87, ML-KEM-1024, SHA3; Poseidon2 inside the proof system | ~20 min (depth 20); staking checkpoints planned | Merged mining with DigiByte, Dogecoin and Quantus | 44 to 201 s on a CPU, 1.9 to 2.8 MB per proof |
-| **Monero** | Default; ring of 16 (whole-chain with FCMP++, not yet on mainnet) | No | Probabilistic; 10-block spend lock | Its own PoW | Small proofs, practical today |
-| **Zcash** | Optional shielded pools; a transparent pool also exists | No ("recoverable" pool; PQ planned end 2027) | Probabilistic; 25 s blocks | Its own PoW | Seconds; ~5 KB per action |
-| **Dusk** | Private model plus a public model | No | Seconds (stake-based) | No mining (proof of stake) | Not published |
-| **Aleo** | Private records, chosen per app | No | Instant (stake-based BFT) | Stake-based, plus a prover puzzle | Not published |
-| **Abelian** | Three levels; ring of 7 | Yes, own pre-standard lattice schemes | Probabilistic; 256 s blocks | Its own hybrid GPU + ASIC PoW | Practical today; ~32-37 KB per tx |
-| **Genoryn** | Default (fees, sizes and payouts visible) | Hybrid encryption; hash-based proofs | None ("10 confirmations") | New, small, single algorithm | ~0.5 s claimed |
-| **Soqucoin** | None live | Signatures only (ML-DSA-44) | 288-block max reorg (~4.8 h) | Merged with Litecoin/Dogecoin | No privacy proofs |
-| **Quantus** | Public accounts; optional "wormhole" pool hides deposit-to-exit links | Yes: ML-DSA-87/65, Poseidon2 hashing | ~20 min (depth 100 at 12 s) | Its own single GPU PoW | Milliseconds to verify; 151-384 KB batch proofs |
-
-Where z0 is behind:
-
-1. Proof size and proving time.
-2. Mobile wallets. The light mode of the desktop wallet trusts the node it connects to (`privacy.md`).
-3. Address length. A full address carries post-quantum public keys and is about 2,900 characters. A registered short address is 62 characters and costs a 0.01 Z0 burn (`short-addresses.md`).
-4. Finality time compared with stake-based chains.
-5. Listings, SDKs and operating history. Monero, Zcash, Abelian, Soqucoin and Quantus run live networks and z0 does not.
 
 ## What is done and what is not
 

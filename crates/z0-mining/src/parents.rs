@@ -14,13 +14,13 @@ use crate::auxpow::MERGED_MINING_MARKER;
 /// Consensus-level proof families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProofFamily {
-    /// Namecoin-style AuxPoW over an 80-byte Bitcoin-format parent header, SHA256d work.
+    /// Merged-mining proof (AuxPoW) over an 80-byte Bitcoin-format parent header, SHA256d work.
     /// Implemented: `crate::auxpow`.
     Sha256dAuxPow,
-    /// Quantus QPoW work (Poseidon2/Goldilocks over pre-hash || 64-byte nonce) with the z0
+    /// QPoW work (Poseidon2/Goldilocks over pre-hash || 64-byte nonce) with the z0
     /// commitment as the nonce's high 256 bits. Implemented: crate `z0-qpow` and `crate::chain`.
     QuantusQpow,
-    /// Namecoin-style AuxPoW over an 80-byte Bitcoin-format parent header, scrypt work
+    /// Merged-mining proof (AuxPoW) over an 80-byte Bitcoin-format parent header, scrypt work
     /// (Litecoin). Implemented: `crate::auxpow` with `PowHash::Scrypt`.
     ScryptAuxPow,
 }

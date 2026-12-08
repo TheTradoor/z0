@@ -13,7 +13,7 @@ section 7.
 
 * A z0 address today is about **2,880 characters** because it carries the receiver's
   ML-KEM-1024 public key (1,568 bytes). A sender must encrypt the payment to that key, so an
-  address cannot simply be a hash the way a transparent chain's (Quantus: 49 characters) can.
+  address cannot simply be a hash the way a transparent chain's (about 49 characters) can.
 * Squeezing the long address itself gains little: the KEM key alone is 1,568 bytes and the
   smallest possible full address is about **2,630 to 2,730 characters** (section 1). The rule
   "no weaker fallback" rules out a smaller KEM.
@@ -148,7 +148,7 @@ replaced, so the attacker would have to win before the victim registers, against
 (2^256 classically, about 2^128 with Grover's algorithm). A collision (two capabilities of the
 attacker's own with one handle, about 2^128 classically, about 2^85 with the BHT quantum
 algorithm) only lets attackers confuse themselves: the chain stores whichever was registered
-first. A 24-byte handle (49 characters, the length of a Quantus address) would give 2^96 against
+first. A 24-byte handle (49 characters) would give 2^96 against
 a quantum second preimage, which is far beyond practice but below the 128-bit post-quantum target
 the rest of z0 is built to. the design rule "no weaker fallback" points to 32 bytes; see
 question Q1.
@@ -502,7 +502,7 @@ dev network before them.
 
 ## 6. Alternatives considered
 
-### 6.1 Hash-only address without a registry (like Quantus)
+### 6.1 Hash-only address without a registry
 
 **Impossible for a private chain.** A transparent chain sends coins to an account id and the
 receiver later proves it owns the matching key. In z0 the sender must create an encrypted
@@ -537,7 +537,7 @@ receivers, not as the main design.
 ### 6.5 Registry index instead of a hash
 
 The address could be the entry's position in the registry plus a short check (for example 5
-bytes of index and 8 bytes of hash: 13 bytes, about 32 characters). Pro: shorter than Quantus.
+bytes of index and 8 bytes of hash: 13 bytes, about 32 characters). Pro: shorter than a 24-byte handle.
 Con: an index exists only after the registration is final, so a wallet cannot know its address
 in advance; a reorg could assign the same index to another entry before finality; and it reveals
 the registration order. The 32-byte hash is self-certifying and stable; 62 characters is short
@@ -552,7 +552,7 @@ addresses.
 
 | # | Question | Recommended answer |
 |---|---|---|
-| Q1 | Handle length | **32 bytes** (62 characters). 24 bytes (49, like Quantus) is safe in practice but below the 128-bit post-quantum target, against the "no weaker fallback" rule. |
+| Q1 | Handle length | **32 bytes** (62 characters). 24 bytes (49 characters) is safe in practice but below the 128-bit post-quantum target, against the "no weaker fallback" rule. |
 | Q2 | Checkphrase | **No** (2026-12-02): the Bech32m checksum covers typos. |
 | Q3 | Registration fee | **0.01 Z0 burned** per entry, a profile parameter. Burned, not paid to the miner. |
 | Q4 | Registrations per block | **32**, also counted against the block byte limit. |

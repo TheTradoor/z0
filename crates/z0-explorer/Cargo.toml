@@ -8,6 +8,9 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 # Node client (HttpNode) and payment-proof verification.
 z0-wallet = { path = "../z0-wallet" }

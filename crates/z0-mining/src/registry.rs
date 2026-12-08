@@ -11,7 +11,7 @@
 //!
 //! Implementation status per header format (see the doc's "Implementation status"):
 //! - `Bitcoin80` (SHA256d or scrypt; eCash, Litecoin, BC2-style chains): relay and anchors.
-//! - `DogeAuxPow` (Dogecoin: 80-byte header, Namecoin AuxPoW when merge-mined): relay, parent
+//! - `DogeAuxPow` (Dogecoin: 80-byte header, AuxPoW when merge-mined): relay, parent
 //!   and co-child anchors.
 //! - `DgbMultiAlgo` (DigiByte): the five active algorithms (SHA256d, scrypt, Skein, Qubit,
 //!   Odo; `crate::dgb`), MultiShield V4 per-algo difficulty and DigiByte's geometric-mean
@@ -64,7 +64,7 @@ impl Positions {
 pub enum HeaderFormat {
     /// 80-byte Bitcoin-format header; link hash SHA256d, work hash per `PowHash`.
     Bitcoin80(PowHash),
-    /// Dogecoin: 80-byte header followed, when `version & 0x100`, by its Namecoin AuxPoW in
+    /// Dogecoin: 80-byte header followed, when `version & 0x100`, by its AuxPoW in
     /// Dogecoin's own serialization. Work: scrypt of the header (plain) or of the AuxPoW parent.
     DogeAuxPow,
     /// DigiByte multi-algo 80-byte header (algo in version bits 8..11); `odo_interval` is the

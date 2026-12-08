@@ -4,9 +4,11 @@
 use core::fmt;
 use crate::{
     hash_fields, ChainId, Digest64, LocalPublicStorage, NullifierInsertion, OriginError,
-    OriginFrontier, OriginRecord, PublicStorageError, MAX_FRONTIER_BATCH, MAX_NULLIFIER_BATCH,
-    MAX_ORIGIN_BATCH, ORIGIN_CAPACITY,
+    OriginFrontier, PublicStorageError, MAX_FRONTIER_BATCH, MAX_NULLIFIER_BATCH,
+    ORIGIN_CAPACITY,
 };
+#[cfg(test)]
+use crate::{OriginRecord, MAX_ORIGIN_BATCH};
 
 pub const ROOT_PAIR_DATA_VERSION: u16 = 1;
 const DOMAIN: &[u8] = b"z0.relation.root-pair-data.v1";
@@ -74,10 +76,12 @@ pub struct LocalRootPairData {
     public: LocalPublicStorage, origins: OriginFrontier,
 }
 /// Staged data for [`LocalRootPairData::publish_data`].
+#[cfg(test)]
 pub(crate) struct StagedRootPairData {
     before: RootPairSnapshot, next: LocalRootPairData,
     appended: u8, inserted: u8,
 }
+#[cfg(test)]
 impl StagedRootPairData {
     pub(crate) const fn before(&self) -> RootPairSnapshot { self.before }
     pub(crate) fn after(&self) -> Result<RootPairSnapshot, RootPairDataError> { self.next.snapshot() }
@@ -149,6 +153,7 @@ impl LocalRootPairData {
             .map_err(IndexedEffectError::State)
     }
 
+    #[cfg(test)]
     fn staging_copy(&self) -> Self {
         Self { chain: self.chain, revision: self.revision,
             public: self.public.staging_copy(), origins: self.origins.staging_copy() }
@@ -156,6 +161,7 @@ impl LocalRootPairData {
 
     /// Stage an update on `expected`. Each public leaf takes the full note commitment of the
     /// origin record at the same index; the origin leaf hash is never substituted.
+    #[cfg(test)]
     pub(crate) fn prepare_data(&self, expected: &RootPairSnapshot, records: &[OriginRecord],
         insertions: &[NullifierInsertion<'_>]) -> Result<StagedRootPairData, RootPairDataError>
     {
@@ -192,6 +198,7 @@ impl LocalRootPairData {
     }
 
     /// Publish both staged stores at once, or change nothing.
+    #[cfg(test)]
     pub(crate) fn publish_data(&mut self, staged: StagedRootPairData)
         -> Result<RootPairDataReceipt, RootPairDataError>
     {

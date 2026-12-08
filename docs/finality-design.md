@@ -83,7 +83,8 @@ Session keys also make double voting and "surround" voting detectable inside a p
 pure per-vote proofs cannot (section 2.6). The price is that one bond's votes are linkable to each other
 **within one key period**. Faster proofs shrink that period from a day to an hour or less.
 
-**Safety rule.** This is Casper FFG adapted to private stake. A session key that signs two
+**Safety rule.** Checkpoint links need 2/3 of the stake, and double votes and surround votes are
+slashable offences, applied here to private stake. A session key that signs two
 conflicting votes loses its bond, which is detectable from public data. Two conflicting final
 checkpoints therefore need at least 1/3 of the stake to commit an offence. A surround across a
 key-period boundary is signed by two keys of one bond: it needs the same 1/3, honest wallets
@@ -529,18 +530,17 @@ supermajority on a chain when the vote batches included on that chain add up to 
 `t*N + d ... t*N + V` with V = 120 blocks in S2a. This is generous against censorship and bounds
 the state. In S2c, V shrinks to about 30.
 
-### 2.4 Fork choice: a hybrid in the style of Crosslink
+### 2.4 Fork choice: PoW blocks under stake finality
 
-Zcash's Crosslink proposal pairs PoW block production with a BFT finality layer, and requires
-the PoW chain to respect the finalized point. z0 does the same, with the finality layer living
-inside the PoW blocks. **[proposal]** A node's best chain is chosen as follows:
+PoW produces the blocks, a stake vote finalizes checkpoints, and the PoW chain must respect the
+finalized point. The finality layer lives inside the PoW blocks. **[proposal]** A node's best chain is chosen as follows:
 
 1. **Never below final.** Candidates must contain the node's latest final checkpoint F. The
    current dev rule already refuses blocks and reorgs at or below `finalized_height`
    (`Ledger::finalize`, `lib.rs:703`; `p2p.rs` `BelowFinality`). Only the source of F changes.
 2. **Prefer the highest justified checkpoint.** Among the candidates, take those whose highest
-   justified checkpoint has the largest slot. (This is like Gasper's rule of choosing among
-   descendants of the latest justified checkpoint.) It stops a justified checkpoint from being
+   justified checkpoint has the largest slot, so the chain grows from the latest justified
+   checkpoint. It stops a justified checkpoint from being
    reorged away by slightly more work, which would waste a round and invite honest vote splits.
    It is a new place where stake overrides work, so it is open question O2.
 3. **Then most work:** the existing geometric-mean rule over the three families
@@ -617,13 +617,12 @@ in the dedicated Keccak AIR at about 12.7 ms per permutation).
 
 ### 2.6 Safety argument, and the one gap
 
-**Claim** (Casper FFG's accountable safety, translated): suppose two conflicting checkpoints
+**Claim** (accountable safety): suppose two conflicting checkpoints
 are both final. Then keys holding >= 1/3 of some period's denominator have committed a double
 vote or a surround.
 
 **Sketch:** finalizing X needs a supermajority link `X -> X+1`, and Y needs a chain of
-supermajority links from a justified root. Any two quorums of >= 2/3 overlap in >= 1/3. FFG shows
-that the overlapping voters must have voted both a conflicting pair at one target slot and a
+supermajority links from a justified root. Any two quorums of >= 2/3 overlap in >= 1/3. The overlapping voters must have voted both a conflicting pair at one target slot and a
 surrounding pair. **Inside one key period every vote of a bond uses the same session key**, so
 the offence is visible as two messages signed by one key, and it is slashable.
 
@@ -634,7 +633,7 @@ period p+1 or later signed with the same bond's later key. A double vote has one
 hence one period and one key, so only surrounds cross. Nothing in the rules prevents such a
 pair: the vote window and the period bind the target only.
 
-**It cannot split the chain with less stake.** The FFG argument above does not change: two
+**It cannot split the chain with less stake.** The argument above does not change: two
 conflicting final checkpoints still need bonds holding >= 1/3 of the denominators to sign both
 links of an offending pair. A cross-period pair is one bond signing twice, so it is part of that
 1/3, not a way around it. What it changes is accountability: two unnamed registrations cannot be
@@ -911,7 +910,7 @@ digests, so the new kinds are bound automatically.
     session keys at a period boundary.
   - Because session keys live one period, a signature rotation needs **no migration**: the next
     period's registrations simply use the new suite. This is the main agility win of session keys.
-- **`finality_version`** in network.json `finality` (section 5.7) selects the rule set: FFG v1, later the
+- **`finality_version`** in network.json `finality` (section 5.7) selects the rule set: checkpoint finality v1, later the
   handover lock.
 
 ### 5.4 RPC
@@ -1132,7 +1131,7 @@ conflicting spends refused by every node; equivocating lockers slashed.
 
 | # | Question | Recommendation |
 |---|---|---|
-| C1 | What is the smallest public link that restores FFG accountable safety across key-period boundaries while keys stay unlinkable? | The handover lock alone does not (section 2.6: registrations are made up to R periods ahead). With named bonds (`bond_forfeit`) it is built. Unlinkable: prove inside the registration that the bond's previous key's last link (from a public per-key summary tree at period end) is not surrounded, with the S2b slash handle. |
+| C1 | What is the smallest public link that restores accountable safety across key-period boundaries while keys stay unlinkable? | The handover lock alone does not (section 2.6: registrations are made up to R periods ahead). With named bonds (`bond_forfeit`) it is built. Unlinkable: prove inside the registration that the bond's previous key's last link (from a public per-key summary tree at period end) is not surrounded, with the S2b slash handle. |
 | C2 | Slash handles `h_p = H(k, p)` and non-membership: are honest handles unlinkable, and is the sorted-Merkle non-membership sound against a prover who controls k? | SHA3-512 domain-separated PRF, sorted leaves with explicit predecessor/successor. |
 | C3 | Session keys are derived deterministically from `(k, voting_seed, epoch, checkpoint_id)` (the daemon today). Is the public key independent of k for an observer, and safe if one period's secret key leaks? | Yes with a domain-separated KDF into ML-DSA KeyGen's seed. Keep the derivation, and add the period index explicitly. |
 | C4 | Put the session public key into the tag challenge c, so that two registrations in one period reveal k? | **Yes** (statement v3). |

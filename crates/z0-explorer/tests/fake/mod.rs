@@ -302,7 +302,7 @@ impl Chain {
         json!({
             "enabled": true, "active": true, "params": {"checkpoint_interval": interval, "key_period_blocks": 2880}, "tip_height": tip, "mode": "checkpoint",
             "justified_slot": final_slot + 1, "justified_height": (final_slot + 1) * interval, "final_slot": final_slot,
-            "checkpoint_final_height": final_slot * interval, "depth_final_height": tip.saturating_sub(120), "finalized_height": self.finalized(),
+            "checkpoint_final_height": final_slot * interval, "depth_final_height": tip.saturating_sub(120), "depth_hint_height": tip.saturating_sub(20), "finalized_height": self.finalized(),
             "period": tip / 2880, "period_keys": 5, "denominator": self.eligible(), "vote_target": null,
             "registration": [{"period": tip / 2880 + 1, "duty_id": "ab".repeat(32), "first_height": (tip / 2880) * 2880, "last_height": (tip / 2880 + 1) * 2880 - 1, "deadline_height": (tip / 2880 + 1) * 2880 - 1, "registered": 4}],
             "vote_pool": 2,

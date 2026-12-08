@@ -16,6 +16,46 @@ members = [
 exclude = ["circuits", "stark-backend"]
 resolver = "2"
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(z0_root_pair_tests)'] }
+
+# Style lints the code does not follow; consensus loops stay as written.
+[workspace.lints.clippy]
+assertions_on_constants = "allow"
+clone_on_copy = "allow"
+cloned_ref_to_slice_refs = "allow"
+duplicated_attributes = "allow"
+err_expect = "allow"
+explicit_counter_loop = "allow"
+field_reassign_with_default = "allow"
+int_plus_one = "allow"
+items_after_test_module = "allow"
+large_enum_variant = "allow"
+len_zero = "allow"
+manual_contains = "allow"
+manual_div_ceil = "allow"
+manual_is_multiple_of = "allow"
+manual_map = "allow"
+manual_range_contains = "allow"
+manual_saturating_arithmetic = "allow"
+match_like_matches_macro = "allow"
+match_ref_pats = "allow"
+needless_borrow = "allow"
+needless_range_loop = "allow"
+nonminimal_bool = "allow"
+precedence = "allow"
+ptr_arg = "allow"
+redundant_closure_call = "allow"
+single_element_loop = "allow"
+single_match = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+unnecessary_map_or = "allow"
+unnecessary_sort_by = "allow"
+unnecessary_to_owned = "allow"
+useless_conversion = "allow"
+wrong_self_convention = "allow"
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"

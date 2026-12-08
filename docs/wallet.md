@@ -724,13 +724,13 @@ data    = 5-bit groups of F4Jumble(0x01 || capability bytes), zero padded (BIP-1
 * **Length.** A dev address is 2,876 characters (`z0dev1` + 2,864 data + 6 checksum), mainnet
   2,873. It is long because it carries the recipient's ML-KEM-1024 public key; putting keys on
   chain to shorten it would link payments to recipients, so it is not done. Bech32m's 90
-  character limit is lifted (as for Zcash unified addresses); decoding accepts up to 4,296.
+  character limit is lifted; decoding accepts up to 4,296.
 * **Version.** The payload's first byte is the address version, `1`.
 * **Jumbling (F4Jumble, ZIP-316).** Needed: most of a capability is constant on a network
   (domain string, version, chain id), and its tail is the ML-KEM key's public seed, which an
   attacker can copy into a key of their own. Without jumbling a forged address could match the
   first and last few dozen characters of the victim's, which is what people compare. F4Jumble
-  (Zcash's unkeyed 4-round Feistel over BLAKE2b, with ZIP-316's personalisations) makes every
+  (an unkeyed 4-round Feistel network over BLAKE2b, with ZIP-316's personalisations) makes every
   character depend on the whole capability, so matching `k` chosen characters costs about
   `2^(5k)` work. Implemented from the spec in `address::f4jumble`, checked against the ZIP-316
   test vectors and, at every length 48..400 and at the address length, against librustzcash's
@@ -1173,5 +1173,5 @@ z0:z0dev1...?amount=2.5&label=Test%20shop&message=Order%2042
 - `label` and `message` are display text only. They are never sent on chain and are not part of the payment.
 - Rules: single recipient; the amount has up to 8 decimals and is greater than zero; each parameter at most once; unknown parameters are ignored, except `req-...` ones, which are refused (the request says they must be understood); label and message are percent-encoded UTF-8, at most 512 bytes, with no control characters.
 - QR: a link without parameters can be upper-cased for the denser alphanumeric mode (`uri::qr_text`).
-- Code: `crates/z0-wallet/src/uri.rs` (in the style of Zcash ZIP 321).
+- Code: `crates/z0-wallet/src/uri.rs`.
 

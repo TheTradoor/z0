@@ -99,7 +99,7 @@ Background research for P-1, P-2 and A2 (literature, proven vs conjectured, size
 | S-3 | The vote nullifier and exit tag deliberately exclude the bond commitment (bonds sharing k share fate). | same | intended | review |
 | S-4 | Slashing mechanics (D8). | staking-proposal 6.2 | proposal | gate |
 | P17-P20 | The staking items of the original brief (all open). | brief; staking-proposal section 7 | open | gate (public staking) |
-| FIN | Staking-checkpoint finality (S2/P7): session-key votes, public-denomination quorum, Crosslink-style fork choice, slash handles; questions C1-C7 (C1: the handover lock before S2c removes the depth rule). | docs/finality-design.md | design adopted for the dev | gate |
+| FIN | Staking-checkpoint finality (S2/P7): session-key votes, public-denomination quorum, fork choice that respects final checkpoints, slash handles; questions C1-C7 (C1: the handover lock before S2c removes the depth rule). | docs/finality-design.md | design adopted for the dev | gate |
 
 ### F. Implementation
 

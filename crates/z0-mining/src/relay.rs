@@ -268,7 +268,7 @@ pub fn parse_header(format: HeaderFormat, bytes: &[u8]) -> Result<ParsedHeader, 
     }
 }
 
-/// Dogecoin/Namecoin AuxPoW in its native serialization (`CAuxPow`): the coinbase as a
+/// Dogecoin AuxPoW in its native serialization (`CAuxPow`): the coinbase as a
 /// `CMerkleTx` (legacy transaction, block hash, merkle branch, index 0), the chain merkle
 /// branch and index, and the 80-byte parent header. Every CompactSize is in its shortest
 /// form; counts are bounded by the bytes present. Returns the z0 `AuxPow` and bytes used.

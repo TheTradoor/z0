@@ -11,6 +11,9 @@ repository.workspace = true
 # This crate is deliberately separate from z0-relation. z0-relation is
 # compiled into the pinned OpenVM payment guest; nothing here may change it.
 
+[lints]
+workspace = true
+
 [dependencies]
 z0-core = { path = "../z0-core" }
 z0-crypto = { path = "../z0-crypto" }

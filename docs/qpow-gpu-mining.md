@@ -251,7 +251,7 @@ native AMD engine later.
   solver on an M-series laptop; one mid-range GPU is in the tens to hundreds of MH/s. Expect
   two to three orders of magnitude per device against a CPU core **[estimate]**.
 - **ASIC/FPGA note:** an algorithm with no memory and pure field arithmetic is a natural FPGA and
-  ASIC target. That is a Quantus design property we inherit; it is outside this document.
+  ASIC target. That is a property of QPoW itself; it is outside this document.
 
 ### Effort **[estimate]**
 

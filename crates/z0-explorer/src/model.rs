@@ -379,6 +379,7 @@ impl Explorer {
                 "enabled": finality["enabled"],
                 "active": finality["active"],
                 "justified_height": finality["justified_height"],
+                "depth_hint_height": finality["depth_hint_height"],
             },
             "block_time": self.block_time(em),
             "algorithms": self.algorithm_stats(&info, &anchors, em),
@@ -418,6 +419,7 @@ impl Explorer {
             "tip_height": tip,
             "finalized_height": page["finalized_height"],
             "justified_height": finality["justified_height"],
+            "depth_hint_height": finality["depth_hint_height"],
             "count": count,
             "blocks": page["blocks"],
             "newer_from": (first < tip).then(|| tip.min(first + count)),
@@ -435,6 +437,8 @@ impl Explorer {
             "final"
         } else if justified.is_some_and(|j| height <= j) {
             "justified"
+        } else if finality["depth_hint_height"].as_u64().is_some_and(|d| height <= d) {
+            "settled"
         } else {
             "pending"
         };

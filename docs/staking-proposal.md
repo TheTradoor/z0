@@ -109,7 +109,7 @@ two unpublished architecture appendices (v114: **APX-A**, the cash program const
   principal is "not classifiable from OriginKindClaim" (cryptographer brief, relation map).
 - **Later roadmap that must not be blocked:** "governance/fastlocks/migration-history-capacity/
   Aegis" are "reviewed version/hardfork milestones" (APX-F:2312).
-- **Staking references:** the reference catalog names "staking Cardano/Ethereum" (APX-F:2280), but
+- **Staking references:** the reference catalog lists external staking designs (APX-F:2280), but
   says not to import archived economics as requirements (same line).
 - **Earlier statements:**
   - 30% of issuance goes to stakers, "issued only when earned" (`issuance.md`);
@@ -406,7 +406,7 @@ Recommendation: **A.** Notes on option A:
 - **Nothing-at-stake.** Attesting on two forks for the same epoch produces two attestations with
   the **same vote nullifier** and different `decision_digest`s, which is accountable evidence.
   Under S2, two conflicting final checkpoints need >= 1/3 of `W_elig` to equivocate, and that
-  weight is forfeited (accountable safety in the style of FFG). This only works if evidence is
+  weight is forfeited (accountable safety). This only works if evidence is
   **durable**, which the architecture requires ("durable anti-equivocation", APX-A:63). Concretely:
   - evidence can be included for U epochs;
   - nodes keep the nullifier/decision pairs for the window;

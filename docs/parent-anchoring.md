@@ -444,7 +444,7 @@ Rules added to `Chain::submit_full` after the existing seal and work checks:
     `number = anchor + 1`.
   - **CoChild position:** the child header's `bits` are the required bits, and its version
     carries the child's chain id and AuxPoW flag **[verify Dogecoin's version rules]**. Its
-    hash sits at the slot Namecoin's `expected_chain_index(nonce, 0x62, depth)` gives, under the
+    hash sits at the slot `expected_chain_index(nonce, 0x62, depth)` gives, under the
     **same tree root** the parent coinbase commits to (the same root, nonce and size as z0's own
     slot, already checked by `AuxPow::check_with`). The z0 slot and the child slot must differ.
 - **R5 Treasury per anchor.**
@@ -569,7 +569,7 @@ noted):
 | Dingocoin (DINGO) | $0.000086 | AuxPoW **[verify chain id]** |
 | Luckycoin (LKY) | $0.000036 | AuxPoW **[verify chain id]** |
 | Catcoin (CAT) | $0.051 | comparable to DGB, but **not known to support AuxPoW [verify]**; if not, it cannot be a child |
-| Quai (Scrypt) | n/a | not a standard Namecoin-style AuxPoW child; excluded |
+| Quai (Scrypt) | n/a | not a standard AuxPoW child; excluded |
 
 Pepecoin, Dingocoin and Luckycoin together add about **0.14%** to LTC + DOGE. They are worth
 adding only because adding a child is a free config change (they need their own nodes).

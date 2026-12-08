@@ -19,9 +19,9 @@ One `z0d` serves three proof families. Each family has its own target (section 1
 
 | Family | RPC name | Work function | Seal | Parent chains |
 |---|---|---|---|---|
-| SHA256d | `sha256d` | SHA256d of an 80-byte parent header | AuxPoW (Namecoin layout) | DigiByte (SHA256d algo) |
-| Scrypt | `scrypt` | scrypt(N=1024, r=1, p=1) of an 80-byte parent header | AuxPoW (Namecoin layout) | DigiByte (Scrypt algo), Litecoin, Dogecoin; Dogecoin also as co-child |
-| QPoW | `qpow` | Quantus QPoW (Poseidon2 over pre-hash and 64-byte nonce) | Quantus header and nonce | Quantus |
+| SHA256d | `sha256d` | SHA256d of an 80-byte parent header | AuxPoW | DigiByte (SHA256d algo) |
+| Scrypt | `scrypt` | scrypt(N=1024, r=1, p=1) of an 80-byte parent header | AuxPoW | DigiByte (Scrypt algo), Litecoin, Dogecoin; Dogecoin also as co-child |
+| QPoW | `qpow` | QPoW (Poseidon2 over pre-hash and 64-byte nonce) | Quantus header and nonce | Quantus |
 
 ### 1.2 Anchor registry
 
@@ -489,11 +489,11 @@ Take the treasury scripts and the Quantus inner hash from `getregistry` (or `tre
 
 ### 8.3 AuxPoW (SHA256d and Scrypt)
 
-The parent coinbase commits to z0 in the Namecoin merged-mining layout:
+The parent coinbase commits to z0 in the standard merged-mining layout:
 
 1. The coinbase is a legacy-serialized transaction whose first input has the null prevout and a scriptSig of 2 to 100 bytes.
 2. The scriptSig contains the marker `fa be 6d 6d` exactly once, immediately followed by the merged-mining tree root (32 bytes, byte-reversed), the tree size `2^depth` (u32 LE) and a nonce (u32 LE). With BIP34 the height push comes first.
-3. z0's leaf in the tree is `commitment_hex`. Its slot is `expected_chain_index(nonce, 0x7A30, depth)` (Namecoin `getExpectedIndex`: `r = nonce * 1103515245 + 12345; r += chain_id; r = r * 1103515245 + 12345; r mod 2^depth`, all u32 wrapping). With a tree of one leaf (depth 0) the root is the commitment itself.
+3. z0's leaf in the tree is `commitment_hex`. Its slot is `expected_chain_index(nonce, 0x7A30, depth)` (`r = nonce * 1103515245 + 12345; r += chain_id; r = r * 1103515245 + 12345; r mod 2^depth`, all u32 wrapping). With a tree of one leaf (depth 0) the root is the commitment itself.
 4. SHA256d(coinbase) with the coinbase branch at index 0 gives the parent header's merkle root.
 5. The parent header's version must not carry z0's chain id in its high 16 bits.
 6. Dogecoin as parent: the parent header has no AuxPoW flag and carries Dogecoin's chain id 0x62 in the high 16 bits of its version. It is a plain Dogecoin block whose coinbase carries the z0 commitment.

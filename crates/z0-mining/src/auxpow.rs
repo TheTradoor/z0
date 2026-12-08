@@ -1,6 +1,6 @@
 //! SHA256d merged-mining proof (AuxPoW) verification, parent-chain agnostic.
 //!
-//! Follows the widely deployed merged-mining format (Namecoin `CAuxPow::check`) so standard
+//! Uses the standard merged-mining commitment (`fabe6d6d` marker and chain merkle tree) so standard
 //! SHA256d pool software can merge-mine z0 with any Bitcoin-format parent (80-byte header,
 //! SHA256d, legacy txid, SHA256d transaction merkle tree). The check never needs the parent
 //! chain's own history or difficulty.
@@ -13,7 +13,7 @@
 //! 4. The chain merkle root (our aux hash at `chain_index` under the chain branch) appears in the
 //!    scriptSig, byte-reversed, immediately after the ONLY `fabe6d6d` marker, followed by the tree
 //!    size 2^depth and a nonce whose derived slot equals `chain_index` for our chain id.
-//!    Stricter than Namecoin: the marker is mandatory (no legacy markerless form) and unique.
+//!    The marker is mandatory (no legacy markerless form) and unique.
 //! 5. The parent header does not carry our chain id in its version.
 //! 6. SHA256d(parent header) <= the child target derived by the validator.
 //!
@@ -238,7 +238,7 @@ pub fn scrypt_1024_1_1(header: &[u8; PARENT_HEADER_BYTES]) -> [u8; 32] {
     out
 }
 
-/// Slot of a chain in the merged-mining tree (Namecoin getExpectedIndex).
+/// Slot of a chain in the merged-mining tree, derived from the tree nonce and the chain id.
 pub fn expected_chain_index(nonce: u32, chain_id: u32, depth: u32) -> u32 {
     let mut rand = nonce;
     rand = rand.wrapping_mul(1_103_515_245).wrapping_add(12_345);

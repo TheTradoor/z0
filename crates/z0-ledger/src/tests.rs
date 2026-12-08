@@ -1152,7 +1152,7 @@ fn spent_between_reference_and_inclusion_is_refused() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Duplicate-commitment rule (Monero burning-bug class)
+// Duplicate-commitment rule (burning attack)
 // ---------------------------------------------------------------------------------------------
 
 fn duplicate_error(r: Result<(BlockId, Accepted), LedgerError>) -> Digest64 {

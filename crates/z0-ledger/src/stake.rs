@@ -1384,6 +1384,7 @@ impl crate::Ledger {
     /// Verify an attestation proof against the context its own public fields describe (evidence:
     /// the statement may come from another branch, whose state this ledger does not have).
     /// Suite 1 (see [`Self::verify_carried_attestation_suite`]).
+    #[allow(dead_code)]
     pub(crate) fn verify_carried_attestation(&self, bytes: &[u8], proof: &[u8], s: &AttestationStatement) -> Result<(), StakeReject> {
         self.verify_carried_attestation_suite(bytes, proof, s, DEFAULT_STAKE_PROOF_SUITE, 0)
     }

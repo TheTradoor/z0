@@ -1,4 +1,4 @@
-//! `z0:` payment-request URIs (in the style of Zcash ZIP 321, single recipient).
+//! `z0:` payment-request URIs (single recipient).
 //!
 //! ```text
 //! z0:<address>?amount=1.5&label=Coffee%20shop&message=Order%2042

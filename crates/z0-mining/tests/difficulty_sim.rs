@@ -584,6 +584,7 @@ struct Stats {
     /// Standard deviation of the block gaps over their mean.
     gap_cv: f64,
     /// Standard deviation of the blocks per hour against the schedule, in percent.
+    #[allow(dead_code)]
     hour_spread: f64,
 }
 
@@ -981,6 +982,7 @@ const DELAY: f64 = 3.0;
 enum Variant {
     Asert(Knobs),
     /// LWMA over this many blocks of the family, the active window of the rules.
+    #[allow(dead_code)]
     Lwma(usize),
 }
 

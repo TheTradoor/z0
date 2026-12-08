@@ -36,7 +36,7 @@
 //! * Duplicate commitments: a block is refused if any leaf it creates (reward output, payment
 //!   output, bond leaf, exit output, claim note) is already in the note tree on the active branch
 //!   or appears twice in the block (`LedgerError::DuplicateCommitment`). Two equal leaves would
-//!   open to one note that can be spent only once (Monero's burning bug). Disconnecting a block
+//!   open to one note that can be spent only once (a burning attack). Disconnecting a block
 //!   releases its leaves, so a competing branch may create the same commitment.
 //! * Reward outputs are refused unless a `RewardPolicy` accepts them. `NoIssuance` refuses all
 //!   of them; `issuance::SplitIssuance` is the 60/30/10 rule. The policy is given the cumulative
@@ -432,8 +432,8 @@ pub enum LedgerError {
     Capacity,
     /// The block creates a note-tree leaf (reward output, payment output, bond leaf, exit output
     /// or claim note) whose commitment is already in the tree on this branch, or creates it twice.
-    /// Two equal leaves open to one note, of which only one can ever be spent (the Monero
-    /// "burning bug"); honest commitments include a fresh serial and blinding, so they never
+    /// Two equal leaves open to one note, of which only one can ever be spent (a
+    /// burning attack); honest commitments include a fresh serial and blinding, so they never
     /// collide.
     DuplicateCommitment(Digest64),
     FinalizeOutOfRange,

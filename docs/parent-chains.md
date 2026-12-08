@@ -29,7 +29,7 @@ The registry code is generic. The `Bitcoin80` header format and the Bitcoin and 
 
 ## Seal and anchor rules in short
 
-1. A z0 block carries a seal of one family. For SHA256d and Scrypt the seal is an AuxPoW proof: a parent-format header whose coinbase commits to the z0 header through a Namecoin-style merged-mining tree. For QPoW it is the unsealed Quantus header (164 bytes) plus a nonce whose high 256 bits are the z0 commitment.
+1. A z0 block carries a seal of one family. For SHA256d and Scrypt the seal is an AuxPoW proof: a parent-format header whose coinbase commits to the z0 header through a merged-mining tree. For QPoW it is the unsealed Quantus header (164 bytes) plus a nonce whose high 256 bits are the z0 commitment.
 2. The seal hash must meet the z0 target of its family. It does not have to meet the parent chain's target, so a seal is not necessarily a valid parent block, and no z0 reward depends on a parent block being found or confirmed.
 3. From the anchoring start height, every seal must carry anchors, and every anchor it declares must pass the rules: the anchor is a header on the relayed best branch of a registered chain, fresh within the limits in the table, with exactly the chain's required difficulty bits, and its coinbase pays that chain's treasury.
 4. A SHA256d or Scrypt seal declares exactly one parent anchor: the AuxPoW parent header is a block of a registered chain. Its coinbase always pays that chain's treasury. A Scrypt pool picks DigiByte, Litecoin or Dogecoin as its parent.

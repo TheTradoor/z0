@@ -632,6 +632,7 @@ fn plan_consolidation(state: &Shared, rpc: &mut dyn NodeRpc, job: Option<u64>, m
 /// notes than one payment spends, then pay. Everything it needs is in the job's record, so a
 /// restarted server runs the same function. Several of these jobs run at the same time: each
 /// plans with the notes no other job has reserved and reserves its own at once.
+#[allow(clippy::while_immutable_condition)]
 fn transfer_job(state: &Shared, pv: &Proving, id: u64) -> Result<(), WalletError> {
     let mut node = (pv.node)();
     let rpc = node.as_mut();

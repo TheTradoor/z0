@@ -531,7 +531,7 @@ fn history_note(h: &Value) -> String {
 
 // Tables shared by pages
 
-fn blocks_table(now: u64, blocks: &Value, finalized: &Value, justified: &Value) -> String {
+fn blocks_table(now: u64, blocks: &Value, finalized: &Value, justified: &Value, settled: &Value) -> String {
     let mut o = String::from("<div class=\"card\"><table><tr><th>Height</th><th>Block id</th><th>Time</th><th>Algorithm</th><th class=\"n\">Miner reward</th><th class=\"n\">Payments</th><th class=\"n\">Stake txs</th><th class=\"n\">Fees</th><th class=\"n\">Size</th><th>Finality</th></tr>");
     for b in arr(blocks) {
         let h = b["height"].as_u64().unwrap_or(0);
@@ -539,6 +539,8 @@ fn blocks_table(now: u64, blocks: &Value, finalized: &Value, justified: &Value) 
             "<span class=\"ok\">final</span>"
         } else if justified.as_u64().is_some_and(|j| h <= j) {
             "<span class=\"warn\">justified</span>"
+        } else if settled.as_u64().is_some_and(|d| h <= d) {
+            "<span class=\"ok\">settled</span>"
         } else {
             "<span class=\"mute\">pending</span>"
         };
@@ -619,7 +621,7 @@ pub fn render_home(m: &Value) -> String {
     b.push_str("</div>");
 
     b.push_str("<h2>Latest blocks</h2>");
-    b.push_str(&blocks_table(now, &m["latest_blocks"], &f["finalized_height"], &f["justified_height"]));
+    b.push_str(&blocks_table(now, &m["latest_blocks"], &f["finalized_height"], &f["justified_height"], &f["depth_hint_height"]));
     b.push_str("<p class=\"note\"><a href=\"/blocks\">All blocks</a></p>");
 
     b.push_str("<h2>Latest private payments</h2>");
@@ -640,8 +642,8 @@ pub fn render_home(m: &Value) -> String {
 pub fn render_blocks(m: &Value) -> String {
     let c = &m["chrome"];
     let now = c["now"].as_u64().unwrap_or(0);
-    let mut b = format!("<h1>Blocks</h1><p class=\"note\">Tip {} &middot; finalized {}</p>", block_link(&m["tip_height"]), block_link(&m["finalized_height"]));
-    b.push_str(&blocks_table(now, &m["blocks"], &m["finalized_height"], &m["justified_height"]));
+    let mut b = format!("<h1>Blocks</h1><p class=\"note\">Tip {} &middot; settled {} &middot; finalized {}</p>", block_link(&m["tip_height"]), block_link(&m["depth_hint_height"]), block_link(&m["finalized_height"]));
+    b.push_str(&blocks_table(now, &m["blocks"], &m["finalized_height"], &m["justified_height"], &m["depth_hint_height"]));
     b.push_str("<p class=\"note\">");
     if let Some(f) = m["newer_from"].as_u64() {
         b.push_str(&format!("<a href=\"/blocks?from={f}\">Newer</a> &middot; "));
@@ -681,7 +683,8 @@ pub fn render_block(m: &Value) -> String {
     let state = match m["finality_state"].as_str() {
         Some("final") => "<span class=\"ok\">Final</span>: it cannot be reorganized".to_string(),
         Some("justified") => "<span class=\"warn\">Justified</span>: at or below the justified checkpoint, not final yet".to_string(),
-        _ => "<span class=\"mute\">Pending</span>: above the finalized height".to_string(),
+        Some("settled") => "<span class=\"ok\">Settled</span>: more than 20 blocks deep, final once a stake checkpoint covers it".to_string(),
+        _ => "<span class=\"mute\">Pending</span>: one of the newest 20 blocks".to_string(),
     };
     let anchors = match k.get("anchors") {
         Some(Value::Array(a)) if !a.is_empty() => a

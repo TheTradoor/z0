@@ -1,0 +1,13 @@
+[package]
+name = "zkb-profile-gen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+members = []
+
+[dependencies]
+z0-crypto = { path = "../../../../crates/z0-crypto" }
+zeroize = { version = "=1.9.1", features = ["alloc"] }
+hex = "0.4"

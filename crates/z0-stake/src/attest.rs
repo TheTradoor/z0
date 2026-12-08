@@ -11,7 +11,7 @@ use z0_relation::{
 
 use crate::{
     codec::Reader, ended::EndedWitness, field::Fe, hash_fields, params::is_denomination_for, short_tag, statement_frame,
-    BondNote, StakeError, StakeSecret, UNLOCK_LAG_EPOCHS,
+    BondNote, StakeError, StakeParams, StakeSecret,
 };
 
 /// Role byte of a staking reward opening (`z0_ledger::RewardRole::Staking`).
@@ -37,7 +37,7 @@ const CLAIM_FIXED_BYTES: usize = 1 + 1 + 2 + 8 + 32 + 32;
 /// Byte format (identical to `z0_ledger::RewardOpening`):
 /// `version u8 | role u8 | capability length u16 BE | capability | amount u64 BE | serial |
 /// blinding`. The note is an ordinary RecipientV2 payment note created at the attestation's
-/// protocol version. Its origin is reward class, so it matures after 10080 blocks (D7).
+/// protocol version. Its origin is reward class, so it matures after the chain's reward maturity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClaimOpening {
     /// `RecipientCapability::to_bytes()`. Must be fresh per claim (wallet obligation).
@@ -171,10 +171,10 @@ pub struct AttestationStatement {
 }
 
 impl AttestationStatement {
-    /// The bond stays unexitable through this epoch (`epoch + UNLOCK_LAG_EPOCHS`).
-    pub fn required_lock_through_epoch(&self) -> Result<u64, StakeError> {
+    /// The bond stays unexitable through this epoch (`epoch` + the unlock lag).
+    pub fn required_lock_through_epoch(&self, params: &StakeParams) -> Result<u64, StakeError> {
         self.epoch
-            .checked_add(UNLOCK_LAG_EPOCHS)
+            .checked_add(params.unlock_lag_epochs())
             .ok_or(StakeError::WrongEpoch)
     }
 

@@ -156,6 +156,18 @@ fn unbond_transport_matches_the_native_encoder() {
 }
 
 #[test]
+fn setup_airs_have_the_preprocessed_traces_of_an_unbond() {
+    if !open_bonds() {
+        return;
+    }
+    let u = standard();
+    let built = build_unbond_with(&u.f, &u.ctx, &stake_params()).expect("build");
+    let setup = stake_air::unbond::setup_airs();
+    assert_eq!(setup.len(), built.airs.len());
+    assert!(preprocessed(&setup) == preprocessed(&built.airs));
+}
+
+#[test]
 fn unbond_differential() {
     if !open_bonds() {
         eprintln!("unbond_differential: STAKE_NOTE=3 only (stake statement v3)");

@@ -1,11 +1,12 @@
 //! The wallet send flow end to end against an embedded z0d, with the context-bound TEST DOUBLE
-//! verifier instead of OpenVM (it accepts a "proof" only if it equals SHA3-512(statement ||
+//! verifier as suite 1 (it accepts a "proof" only if it equals SHA3-512(statement ||
 //! ledger-derived context), so it still checks the wallet proved against exactly the context the
 //! ledger uses). Everything else is real: the reward note matures for 10080 real blocks, the
 //! wallet builds the full private witness from the node's witness RPCs and the pinned relation
 //! accepts it natively (`evaluate_transport_payment` inside `prepare_send`), the payment is admitted,
 //! mined, seen spent, and both outputs are found by trial decryption. Then B spends the payment
 //! note it received (an ORDINARY origin, no maturity), after a pending send of it expired.
+//! The same flow with a real PA2 proof is `wallet_send_pa2.rs`.
 mod wallet_flow;
 
 use std::sync::{Arc, Mutex};
@@ -57,7 +58,7 @@ fn wallet_sends_receives_and_spends_received_notes() {
     eprintln!("mined to 10081 in {:?}", t.elapsed());
     sync(&mut a, &mut rpc).unwrap();
     let input = a.scan().notes[0].amount;
-    assert_eq!(a.balance().spendable, input, "mature at 10081 and final");
+    assert_eq!(a.balance().spendable, input, "mature at 10081 and below the anchor height");
 
     let amount = input / 3;
     let sent = send_and_submit(&node, &mut a, &a_path, &b, amount, 3, &mut |p| proof_for(&p.statement, &p.context));
@@ -70,7 +71,7 @@ fn wallet_sends_receives_and_spends_received_notes() {
     drop(keys);
     assert_eq!(mine(&node, "someone-else"), 1, "the payment is mined 4 blocks after its reference height");
     check_after_mining(&node, &mut a, &mut b, &sent, input);
-    finalize(&node, &mut a, &mut b);
+    settle(&node, &mut a, &mut b);
 
     // Restore B from its backup (sealed keys + public capability only) into a new encrypted
     // file: no scan state is restored. A rescan from genesis finds nothing by itself (B has no

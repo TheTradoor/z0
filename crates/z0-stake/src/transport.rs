@@ -38,7 +38,7 @@ use z0_relation::{
 use zeroize::Zeroizing;
 
 use crate::{
-    check_attestation, check_bond_creation, check_unbond, codec::Reader, hash_fields,
+    check_attestation, check_bond_creation_bound, check_unbond, codec::Reader, hash_fields, v1_owner_binding, OwnerBinding,
     EndedWitness, UnbondContext, UnbondStatement, UnbondWitness,
     params::StakeParams,
     input_view::{input_view, parse_opening, RECIPIENT_COMMITMENT_DOMAIN, TAGGED_COMMITMENT_DOMAIN},
@@ -499,6 +499,17 @@ pub fn check_transport_bond_create_with(
     expected: &TransportBondCreateContext,
     params: &StakeParams,
 ) -> Result<TransportStakeChecksPassed, TransportStakeError> {
+    check_transport_bond_create_bound(input, expected, params, &v1_owner_binding)
+}
+
+/// [`check_transport_bond_create_with`] with the inputs' owner key binding `owner_binding`
+/// ([`check_bond_creation_bound`]).
+pub fn check_transport_bond_create_bound(
+    input: &TransportBondCreateInput,
+    expected: &TransportBondCreateContext,
+    params: &StakeParams,
+    owner_binding: OwnerBinding<'_>,
+) -> Result<TransportStakeChecksPassed, TransportStakeError> {
     check_params(params)?;
     if input.context != *expected {
         return Err(TransportStakeError::ContextMismatch);
@@ -514,7 +525,7 @@ pub fn check_transport_bond_create_with(
     let context = expected;
     let accepted_anchors = BTreeSet::from([context.anchor]);
     let spent_nullifiers = BTreeSet::new();
-    check_bond_creation(
+    check_bond_creation_bound(
         &input.statement,
         &input.witness,
         &BondCreateContext {
@@ -522,9 +533,11 @@ pub fn check_transport_bond_create_with(
             protocol_version: context.protocol_version,
             validation_tag: context.validation_tag,
             creation_epoch: consuming_epoch(context.parent_height, params)?,
+            params: *params,
             accepted_anchors: &accepted_anchors,
             spent_nullifiers: &spent_nullifiers,
         },
+        owner_binding,
     )?;
     if input.origins.len() != input.witness.inputs.len() {
         return Err(TransportStakeError::Encoding);
@@ -731,6 +744,7 @@ pub fn check_transport_bond_exit_with(
             protocol_version: expected.protocol_version,
             validation_tag: expected.validation_tag,
             exit_epoch: consuming_epoch(expected.parent_height, params)?,
+            params: *params,
             accepted_anchors: &accepted_anchors,
             spent_nullifiers: &empty,
             slashed_exit_tags: &empty,
@@ -1059,6 +1073,7 @@ pub fn check_transport_unbond(
             protocol_version: expected.protocol_version,
             validation_tag: expected.validation_tag,
             request_epoch: consuming_epoch(expected.parent_height, params)?,
+            params: *params,
             accepted_anchors: &accepted_anchors,
             ended_tags: &empty,
             slashed_exit_tags: &empty,

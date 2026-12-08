@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use sha3::{Digest, Sha3_512};
 use z0_ledger::issuance::SplitIssuance;
+use z0_ledger::paths::{note_path, origin_path};
 use z0_ledger::{BlockBody, PaymentProofVerifier};
 use z0_mining::miner::mine_with;
 use z0_mining::parents::{build_coinbase, ProofFamily, ECASH};
@@ -92,6 +93,7 @@ fn mine_on_id(n: &mut Node, parent: Digest64, parent_height: u64, payout: &str, 
         stake: vec![],
         relay: vec![],
         declared: vec![],
+        skipped: vec![],
     };
     let id = z0_ledger::block_id(&parent, parent_height + 1, &body);
     (id, n.submit(&t.header.to_bytes(), &seal_for(&t).to_bytes(), &Node::encode_body(&body), time).unwrap())
@@ -140,6 +142,32 @@ fn origin_frontier(node: &Mutex<Node>, upto: usize) -> OriginFrontier {
     f
 }
 
+/// Every path the node serves, at every height, equals the one rebuilt from all the leaves.
+fn check_all_paths(node: &Mutex<Node>) {
+    let all = leaves(node);
+    let (c, tip) = {
+        let n = node.lock().unwrap();
+        (n.chain().ledger().params().clone(), n.height())
+    };
+    let notes: Vec<Digest64> = all.iter().map(|l| l.0).collect();
+    let records: Vec<Digest64> = all
+        .iter()
+        .map(|(commitment, h, reward)| {
+            let kind = if *reward { OriginKindClaim::Reward } else { OriginKindClaim::Ordinary };
+            OriginRecord::new(c.chain_id, *commitment, 2, c.protocol_version, c.validation_tag, *h, kind).commitment()
+        })
+        .collect();
+    for h in 0..=tip {
+        let count = all.iter().filter(|l| l.1 <= h).count();
+        for i in 0..count {
+            let p = call(node, "getnotepath", json!({"commitment": hex::encode(notes[i]), "anchor_height": h})).unwrap();
+            assert_eq!((h64(&p["anchor"]), siblings(&p)), note_path(&c.chain_id, &notes[..count], i).unwrap(), "note path {i} at {h}");
+            let o = call(node, "getoriginpath", json!({"commitment": hex::encode(notes[i]), "reference_height": h})).unwrap();
+            assert_eq!((h64(&o["origin_root"]), siblings(&o)), origin_path(&c.chain_id, &records[..count], i).unwrap(), "origin path {i} at {h}");
+        }
+    }
+}
+
 /// Check `getspendwitness` for `commitment` against the ledger and independent rebuilds.
 fn check_witness(node: &Mutex<Node>, commitment: Digest64, expect_reward: bool) -> Value {
     let w = call(node, "getspendwitness", json!({"commitments": [hex::encode(commitment)]})).unwrap();
@@ -147,7 +175,7 @@ fn check_witness(node: &Mutex<Node>, commitment: Digest64, expect_reward: bool) 
     let ledger = n.chain().ledger();
     let (r, ah) = (w["reference_height"].as_u64().unwrap(), w["anchor_height"].as_u64().unwrap());
     assert_eq!(r, ledger.tip_height());
-    assert_eq!(ah, ledger.finalized_height(), "newest eligible anchor = the finalized height");
+    assert_eq!(ah, ledger.branch_final_height(r), "newest eligible anchor = the anchor rule's height");
     let anchor = ledger.note_root_at(ah).unwrap();
     let ctx = ledger.context_at(anchor, r).unwrap();
     let c = &w["context"];
@@ -182,7 +210,7 @@ fn witness_rpcs_match_the_ledger() {
         assert_eq!(mine(&node, "w"), Submitted::Extended);
     }
     let info = call(&node, "getinfo", json!({})).unwrap();
-    assert_eq!(info["finalized_height"], 7);
+    assert_eq!(info["finalized_height"], 0, "depth finalizes nothing");
     assert_eq!(info["validation_tag"], hex::encode(node.lock().unwrap().chain().ledger().params().validation_tag));
 
     // Anchors: final roots, newest first, bounded.
@@ -290,8 +318,14 @@ fn witness_rpcs_match_the_ledger() {
         let mut n = node.lock().unwrap();
         let fork = n.chain().ledger().block_at(12).unwrap();
         let (a, _) = mine_on_id(&mut n, fork, 12, "other", T0 + 120 * 13 + 7);
-        let (b, _) = mine_on_id(&mut n, a, 13, "other", T0 + 120 * 14 + 7);
-        assert_eq!(mine_on_id(&mut n, b, 14, "other", T0 + 120 * 15 + 7).1, Submitted::Reorganized);
+        // At equal work the smaller id wins, so the switch comes at the tie or one block later.
+        let (b, tie) = mine_on_id(&mut n, a, 13, "other", T0 + 120 * 14 + 7);
+        let last = mine_on_id(&mut n, b, 14, "other", T0 + 120 * 15 + 7).1;
+        match tie {
+            Submitted::Reorganized => assert_eq!(last, Submitted::Extended),
+            Submitted::SideBranch => assert_eq!(last, Submitted::Reorganized),
+            o => panic!("unexpected outcome at the tie: {o:?}"),
+        }
         assert_eq!(n.height(), 15);
     }
     let e = call(&node, "getoriginpath", json!({"commitment": hex::encode(old13)})).unwrap_err();
@@ -300,6 +334,7 @@ fn witness_rpcs_match_the_ledger() {
     assert_ne!(new13, old13);
     assert_eq!(mine_on(&node, 15, "w", T0 + 120 * 16 + 9), Submitted::Extended);
     check_witness(&node, out_c, false);
+    check_all_paths(&node);
     // After a restart the index is rebuilt from the block store identically.
     let d = std::env::temp_dir().join(format!("z0node-witness-main-{}", std::process::id()));
     drop(node);
@@ -307,6 +342,7 @@ fn witness_rpcs_match_the_ledger() {
     check_witness(&node, out_c, false);
     let w = check_witness(&node, c2, true);
     assert_eq!(w["tip_height"], 16);
+    check_all_paths(&node);
     drop(node);
     let _ = std::fs::remove_dir_all(&d);
 }

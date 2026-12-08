@@ -21,6 +21,7 @@
 //! judged only against the child target (docs/auxiliary-work-binding.md, "Separate work targets").
 
 use crate::big::U320;
+use crate::btc::{Tx, TxForm, WireError};
 use crate::header::sha256d;
 
 pub const MERGED_MINING_MARKER: [u8; 4] = [0xfa, 0xbe, 0x6d, 0x6d];
@@ -51,6 +52,8 @@ pub enum AuxPowError {
     MissingMarker,
     MultipleMarkers,
     MissingChainRoot,
+    /// Native rule: the first occurrence of the chain root does not follow the marker.
+    RootNotAfterMarker,
     MissingSizeAndNonce,
     WrongTreeSize,
     WrongChainIndex,
@@ -147,6 +150,61 @@ impl AuxPow {
         }
         let pow = U320::from_le_bytes(&pow.hash(&self.parent_header));
         if pow > *target {
+            return Err(AuxPowError::InsufficientWork);
+        }
+        Ok(())
+    }
+
+    /// A merge-mined header of another chain, judged as that chain judges it: Dogecoin's
+    /// `CAuxPow::check` (dogecoin src/auxpow.cpp, master 138f7a85, read 2026-12-05) and the
+    /// parent's work at `target`. Relayed headers use this, since a header their chain accepts
+    /// and z0 refuses would stop the relayed view. z0's own seals use `check_with`.
+    ///
+    /// Against `check_with`: any first input (no outpoint or scriptSig length rule), any
+    /// number of inputs and outputs, no coinbase branch cap, the marker optional when the
+    /// root starts in the first 20 scriptSig bytes, and the root read at its FIRST occurrence.
+    pub fn check_native(&self, aux_hash: &[u8; 32], chain_id: u32, target: &U320, pow: PowHash) -> Result<(), AuxPowError> {
+        let parent_version = u32::from_le_bytes(self.parent_header[0..4].try_into().unwrap());
+        if parent_version >> 16 == chain_id {
+            return Err(AuxPowError::ParentHasOurChainId);
+        }
+        if self.chain_branch.len() > MAX_CHAIN_BRANCH {
+            return Err(AuxPowError::Limits);
+        }
+        let depth = self.chain_branch.len() as u32;
+        // The derived slot is below 2^depth, so a larger index can never match it.
+        if u64::from(self.chain_index) >= 1u64 << depth {
+            return Err(AuxPowError::WrongChainIndex);
+        }
+        let tx = Tx::from_bytes(&self.coinbase_tx, TxForm::Legacy).map_err(|e| match e {
+            WireError::Witness => AuxPowError::WitnessSerializedCoinbase,
+            _ => AuxPowError::Encoding,
+        })?;
+        if merkle_root(sha256d(&self.coinbase_tx), &self.coinbase_branch, 0) != self.parent_header[36..68] {
+            return Err(AuxPowError::CoinbaseMerkleMismatch);
+        }
+        let script = &tx.inputs[0].script_sig[..];
+        let mut chain_root = merkle_root(*aux_hash, &self.chain_branch, self.chain_index);
+        chain_root.reverse();
+        let at = find_all(script, &chain_root).first().copied().ok_or(AuxPowError::MissingChainRoot)?;
+        match find_all(script, &MERGED_MINING_MARKER)[..] {
+            // Pre-marker form: the root must start early, so that it is the only one.
+            [] if at > 20 => return Err(AuxPowError::MissingMarker),
+            [] => {}
+            [marker] if marker + MERGED_MINING_MARKER.len() != at => return Err(AuxPowError::RootNotAfterMarker),
+            [_] => {}
+            _ => return Err(AuxPowError::MultipleMarkers),
+        }
+        let tail = script.get(at + 32..at + 40).ok_or(AuxPowError::MissingSizeAndNonce)?;
+        let size = u32::from_le_bytes(tail[0..4].try_into().unwrap());
+        let nonce = u32::from_le_bytes(tail[4..8].try_into().unwrap());
+        if u64::from(size) != 1u64 << depth {
+            return Err(AuxPowError::WrongTreeSize);
+        }
+        if self.chain_index != expected_chain_index(nonce, chain_id, depth) {
+            return Err(AuxPowError::WrongChainIndex);
+        }
+        if U320::from_le_bytes(&pow.hash(&self.parent_header)) > *target {
             return Err(AuxPowError::InsufficientWork);
         }
         Ok(())

@@ -1,14 +1,14 @@
-//! Owner-signed registry updates (mainnet-plan phase 5, item (d); docs/governance.md).
+//! Registry updates signed by the governance key set (docs/governance.md).
 //!
 //! The genesis block pins a governance key set: ML-DSA-87 public keys (at most
-//! [`MAX_GOVERNANCE_KEYS`]) and a threshold (default 2 of 3). A [`RegistryUpdate`] signed by at
+//! [`MAX_GOVERNANCE_KEYS`]) and a threshold. A [`RegistryUpdate`] signed by at
 //! least `threshold` distinct keys of the set changes one registry entry, at an activation height
 //! at least `delay` blocks after the block that includes it (main and test: 20,160).
 //!
 //! **What an update can do.** Exactly the [`ActionKind`]s:
-//! * set a treasury script, add a child or anchor chain of a supported format, disable or
-//!   enable a registry entry (the ledger carries these payloads; the node's
-//!   [`GovernancePolicy`] decodes and checks them);
+//! * add a child or anchor chain of a supported format, disable or enable a registry entry
+//!   (the ledger carries these payloads; the node's [`GovernancePolicy`] decodes and checks
+//!   them). The kind `set_treasury` exists in the format and the node's policy refuses it;
 //! * rotate the governance key set (the ledger decodes and checks it);
 //! * cancel a pending update before its activation height (takes effect when included).
 //!
@@ -193,7 +193,7 @@ pub fn signing_context(chain_id: &ChainId, protocol_version: u32, validation_tag
     Context { chain_id: *chain_id, protocol_version, output_tag: *validation_tag }
 }
 
-/// One owner-signed registry update.
+/// One signed registry update.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegistryUpdate {
     pub sequence: u64,
@@ -600,3 +600,8 @@ pub mod payload {
         vec![id]
     }
 }
+crate::snap_struct!(GovernanceState { updates });
+crate::snap_struct!(GovernanceUndo { appended, cancelled });
+crate::snap_struct!(UpdateRecord { sequence, inclusion_height, activation_height, kind, payload, id, cancelled_at });
+crate::snap_units!(ActionKind { SetTreasury, AddChain, DisableEntry, EnableEntry, RotateKeys, Cancel });
+

@@ -234,7 +234,8 @@ pub fn treasury_script(address: &str, kind: &str) -> Result<Vec<u8>, String> {
         "dgb" if address.starts_with("dgb1") => addr::segwit_v0_script(address, addr::DGB_HRP).map_err(e),
         "dgb" => addr::base58_script(address, addr::DGB_P2PKH, addr::DGB_P2SH).map_err(e),
         "ltc" if address.starts_with("ltc1") => addr::segwit_v0_script(address, "ltc").map_err(e),
-        "ltc" => addr::base58_script(address, 0x30, 0x32).map_err(e),
+        // Litecoin P2SH: 0x32 (M...) and the legacy 0x05 (3...).
+        "ltc" => addr::base58_script(address, 0x30, 0x32).or_else(|_| addr::base58_script(address, 0x30, 0x05)).map_err(e),
         "xec" => addr::cashaddr_script(address, "ecash").map_err(e),
         "qtc" => addr::ss58_account(address, addr::QUANTUS_SS58).map(|a| a.to_vec()).map_err(e),
         _ => Err(format!("anchoring: unknown address kind `{kind}`")),
@@ -380,11 +381,13 @@ pub const DOGE_TREASURY: &str = "DFGK9dhSzEFQihBB5DrtfrAc3tAFy2nKXj";
 pub const QTC_TREASURY: &str = "qzkdzwj1WpDCebTbTCsNuBw49d11tD8SFSV7FwkfFcXqLC8pD";
 /// The rewards preimage (inner hash) of [`QTC_TREASURY`].
 pub const QTC_TREASURY_INNER_HASH: &str = "f44839bda2b3ff14433c7f656ecfb28b59d28b31a1fb5b0d603b72a143cb6f7b";
+pub const LTC_TREASURY: &str = "ltc1q2pf74ee59ret0g8735dz4m37xh99exyzyu3vgv";
 
 /// Registry ids (stable across profiles).
 pub const ID_DGB: u8 = 1;
 pub const ID_DOGE: u8 = 2;
 pub const ID_QTC: u8 = 3;
+pub const ID_LTC: u8 = 4;
 
 fn treasury_addr(address: &str, kind: &str, subsidy: Option<SubsidyPins>) -> TreasuryPins {
     TreasuryPins { address: Some(address.into()), address_kind: Some(kind.into()), script_hex: None, share_ppm: 1_000_000, reduced: None, subsidy }
@@ -395,8 +398,8 @@ fn unset_checkpoint(bits: &str) -> CheckpointPins {
 }
 
 /// The approved anchor set for the main and test profiles: DigiByte (SHA256d and Scrypt
-/// lanes), Dogecoin (Scrypt, parent or co-child) and Quantus (QPoW), with the treasury
-/// addresses. Checkpoints are unset here: release tooling fills them from each chain's headers
+/// lanes), Dogecoin (Scrypt, parent or co-child), Quantus (QPoW) and Litecoin (Scrypt parent),
+/// with the treasury addresses. Checkpoints are unset here: release tooling fills them from each chain's headers
 /// (`params` refuses unset checkpoints off-dev).
 pub fn approved_registry(activation: u64) -> Vec<AnchorChainPins> {
     vec![
@@ -463,6 +466,29 @@ pub fn approved_registry(activation: u64) -> Vec<AnchorChainPins> {
             treasury: treasury_addr(QTC_TREASURY, "qtc", None),
             bip34: false,
         },
+        AnchorChainPins {
+            id: ID_LTC,
+            name: "Litecoin".into(),
+            ticker: "LTC".into(),
+            families: vec!["scrypt".into()],
+            parent: true,
+            cochild_aux_chain_id: None,
+            activation,
+            deactivation: None,
+            format: "bitcoin80-scrypt".into(),
+            odo_shapechange_interval: None,
+            // litecoin src/chainparams.cpp: 3.5 days at 150 s (2016 blocks), powLimit
+            // 00000fff...ff; pow.cpp: full-period look-back and the 1-bit overflow shift.
+            difficulty: DifficultyPins::Retarget { interval: 2016, timespan: 302_400, pow_limit: "1e0fffff".into(), litecoin: true },
+            checkpoint: unset_checkpoint("1e0fffff"),
+            freshness_n: 3,
+            max_tip_age: 7200,
+            floor_bits: "1e0fffff".into(),
+            max_headers_per_block: 32,
+            // 50 LTC halving every 840,000 blocks, no tail (litoshi).
+            treasury: treasury_addr(LTC_TREASURY, "ltc", Some(SubsidyPins { initial: 5_000_000_000, halving_interval: 840_000, tail: 0 })),
+            bip34: true,
+        },
     ]
 }
 
@@ -481,6 +507,12 @@ mod tests {
         assert_eq!(script(ID_DGB), "0014793a6950cd8b390923dbde45e8d1d01357a764f2");
         assert_eq!(script(ID_DOGE), "76a9146f0eb21fc9ac9463d96da8dc42e08862c5798af488ac");
         assert_eq!(script(ID_QTC), "3471d7e76f686b1a8fa5e36d8f6f7a13597e5b7b08adb8d03cc3098f4e4014cb");
+        assert_eq!(script(ID_LTC), "00145053eae73428f2b7a0fe8d1a2aee3e35ca5c9882");
+        let ltc = p.chain(ID_LTC).unwrap();
+        assert_eq!(ltc.difficulty, z0_mining::registry::DifficultyRule::Retarget { interval: 2016, timespan: 302_400, pow_limit: 0x1e0f_ffff, litecoin: true });
+        assert_eq!((ltc.families.clone(), ltc.positions, ltc.freshness_n, ltc.bip34), (vec![ProofFamily::ScryptAuxPow], Positions { parent: true, cochild: None }, 3, true));
+        let s = ltc.treasury.subsidy.unwrap();
+        assert_eq!((s.at(0), s.at(3_223_584), s.at(3_360_000)), (5_000_000_000, 625_000_000, 312_500_000));
         // A seal carrying the treasury inner hash pays that account (R5).
         let inner: [u8; 32] = hex::decode(QTC_TREASURY_INNER_HASH).unwrap().try_into().unwrap();
         assert_eq!(hex::encode(z0_qpow::rewards_account(&inner).unwrap()), script(ID_QTC));
@@ -503,6 +535,21 @@ mod tests {
         pins.chains[1].treasury.address = Some("DFGK9dhSzEFQihBB5DrtfrAc3tAFy2nKXk".into());
         assert!(pins.params(true).unwrap_err().contains("Checksum"));
         assert!(treasury_script(DOGE_TREASURY, "ltc").is_err(), "a Dogecoin address is not a Litecoin one");
+        assert!(treasury_script(LTC_TREASURY, "dgb").is_err());
+        assert!(treasury_script("ltc1q2pf74ee59ret0g8735dz4m37xh99exyzyu3vgw", "ltc").is_err());
+    }
+
+    #[test]
+    fn litecoin_p2sh_takes_both_version_bytes() {
+        // One script hash (00..13) as a 0x32, a legacy 0x05 and a 0x30 (P2PKH) address.
+        let p2sh = format!("a914{}87", "000102030405060708090a0b0c0d0e0f10111213");
+        assert_eq!(hex::encode(treasury_script("M7uBSTV2qNDHDe2tHfNMqhFkZucgRMpJQk", "ltc").unwrap()), p2sh);
+        assert_eq!(hex::encode(treasury_script("31h38a54tFMrR8kzBnP2241MFD2EUHtGha", "ltc").unwrap()), p2sh);
+        assert_eq!(hex::encode(treasury_script("LKDyUEtTR1HXamkiEphisSiBJu6o3ZPE34", "ltc").unwrap()), "76a914000102030405060708090a0b0c0d0e0f1011121388ac");
+        assert!(treasury_script("31h38a54tFMrR8kzBnP2241MFD2EUHtGhb", "ltc").is_err());
+        assert!(treasury_script("31h38a54tFMrR8kzBnP2241MFD2EUHtGha", "doge").is_err());
+        assert_eq!(crate::profile::aux_treasury_hex("ltc:31h38a54tFMrR8kzBnP2241MFD2EUHtGha").unwrap(), p2sh);
+        assert_eq!(crate::profile::aux_treasury_hex("ltc:M7uBSTV2qNDHDe2tHfNMqhFkZucgRMpJQk").unwrap(), p2sh);
     }
 }
 

@@ -47,25 +47,32 @@
 //!   block. A failure restores the previous branch exactly. Nothing at or below the finalized
 //!   height can be disconnected.
 //! * Finality is only advanced by an explicit `finalize(height)` call. It bounds reorganization
-//!   and pruning on this node and is not a validity rule. With staking-checkpoint
-//!   finality configured (`set_finality`, S2a, see `finality`), the ledger tracks justified and
-//!   final checkpoints per branch from the vote batches in blocks, and the node finalizes
-//!   `max(checkpoint_final_height, tip - depth)`.
+//!   on this node and is not a validity rule. With staking-checkpoint finality configured
+//!   (`set_finality`, see `finality`), the ledger tracks justified and final checkpoints per
+//!   branch from the vote batches in blocks, and the node finalizes `checkpoint_final_height`
+//!   and nothing else. Depth never finalizes: `prune_reorg_data` and `prune_side_blocks` bound
+//!   memory without claiming finality.
 //!
 //! Not claimed here: power-loss durability beyond fsync, and the zero-knowledge and PQ128
 //! properties of the proof verifier plugged in (those belong to the verifier).
 
+pub mod accounts;
+pub mod archive;
+mod archived;
+mod checkpoint;
 pub mod finality;
 pub mod governance;
 mod journal;
 pub mod issuance;
 pub mod paths;
 pub mod registry;
+pub mod snap;
 pub mod stake;
 
 /// The accounting crate the ledger is built on (amounts and epoch supply types in its API).
 pub use z0_core;
 
+pub use archived::ArchiveCounts;
 pub use registry::{BurnKind, BurnRecord, RegistryEntry, RegistryParams, RegistryReject};
 pub use journal::{decode_block_body, decode_body, encode_block_body, encode_body, DurableLedger, JournalError, RecoveryReport};
 pub use stake::{
@@ -75,7 +82,7 @@ pub use stake::{
 #[cfg(feature = "dev-stake-native")]
 pub use stake::{NativeStakeVerifier, NativeStakeVerifierFor};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use sha3::{Digest, Sha3_512};
@@ -91,7 +98,12 @@ pub type BlockId = Digest64;
 pub const NO_PARENT: BlockId = [0; 64];
 /// Provisional limits, not production consensus parameters.
 pub const MAX_BLOCK_PAYMENTS: usize = 256;
-pub const MAX_BLOCK_REWARD_OUTPUTS: usize = 64;
+/// The miner notes (`issuance::MAX_MINER_OUTPUTS`), development, two founders and one spare.
+pub const MAX_BLOCK_REWARD_OUTPUTS: usize = issuance::MAX_MINER_OUTPUTS + 4;
+/// Most reward output commitments in a block: the reward notes and one per claim.
+pub const MAX_BLOCK_REWARD_COMMITMENTS: usize = MAX_BLOCK_REWARD_OUTPUTS + accounts::MAX_BLOCK_CLAIMS;
+/// Most reward openings in a block: the reward notes, the credits and the claims.
+pub const MAX_BLOCK_REWARD_OPENINGS: usize = MAX_BLOCK_REWARD_COMMITMENTS + accounts::MAX_BLOCK_CREDITS;
 /// Absolute ceiling on any proof a network may allow (the record bound of the journal and the
 /// store). It is never a default: a network that wants proofs this large lists them per suite
 /// in its [`BlockLimits`] (the legacy dev network, [`BlockLimits::legacy_dev`]).
@@ -102,7 +114,7 @@ pub const MAX_PROOF_BYTES: usize = 1 << 30;
 /// from the profile.
 pub const DEFAULT_PROOF_LIMIT: usize = 32 << 20;
 
-/// Consensus size limits of a network (mainnet-plan phase 5): a block byte limit and a proof
+/// Consensus size limits of a network: a block byte limit and a proof
 /// byte limit per proof suite, on top of the fixed caps. Default: no block byte limit and
 /// [`DEFAULT_PROOF_LIMIT`] per proof.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -156,6 +168,29 @@ impl BlockLimits {
 }
 /// Upper bound of `RegistryParams::max_per_block`.
 pub const MAX_BLOCK_REGISTRATIONS: usize = 32;
+
+/// The smallest public fee of a payment, by its shape (`Ledger::set_fee_floor`). The floor is
+/// burned: it leaves the supply and does not reach the miner, so block space costs the block
+/// producer as much as anyone. It does not depend on bytes, blocks or time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeeFloor {
+    /// Atoms per payment.
+    pub base: u64,
+    /// Atoms per input and per output.
+    pub per_item: u64,
+}
+
+impl FeeFloor {
+    /// The floor of a payment with `inputs` inputs and `outputs` outputs. `None`: overflow.
+    pub fn of(&self, inputs: usize, outputs: usize) -> Option<u64> {
+        let items = u64::try_from(inputs.checked_add(outputs)?).ok()?;
+        self.per_item.checked_mul(items)?.checked_add(self.base)
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        [&b"z0.ledger.fee-floor.v1"[..], &self.base.to_be_bytes(), &self.per_item.to_be_bytes()].concat()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainParams {
@@ -234,8 +269,22 @@ pub struct BlockBody {
 
 /// Verifies one payment proof against the context derived by the ledger. Implementations must
 /// pin their own program/key material; the ledger never supplies or accepts a verdict.
+/// Where the ledger reads back a block body it dropped from memory ([`Ledger::set_body_source`]).
+pub trait BodySource: Send + Sync {
+    /// The body and stake section of block `id` exactly as accepted; `None` if unavailable.
+    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>)>;
+}
+
 pub trait PaymentProofVerifier: Send + Sync {
     fn verify(&self, statement: &[u8], proof: &[u8], context: &TransportContext) -> Result<(), String>;
+
+    /// As `verify`, with `digests` = (SHA3-512 of `statement`, SHA3-512 of `proof`), which the
+    /// ledger computed from exactly these bytes. A verifier that keys a cache by them uses these
+    /// instead of hashing the proof again.
+    fn verify_hashed(&self, statement: &[u8], proof: &[u8], digests: (&Digest64, &Digest64), context: &TransportContext) -> Result<(), String> {
+        let _ = digests;
+        self.verify(statement, proof, context)
+    }
 }
 
 /// Decides whether a block may create reward notes. `issuance::SplitIssuance` is the 60/30/10 rule.
@@ -271,6 +320,39 @@ pub trait RewardPolicy: Send + Sync {
     /// the ledger takes them from here. `None`: this policy fixes no capability for it.
     fn fixed_capability(&self, _role: issuance::RewardRole, _slot: u8) -> Option<Vec<u8>> {
         None
+    }
+
+    /// Whether a block may pay several miner notes under this policy. The ledger then takes
+    /// them only on a chain with note version 3, each named by its registered handle.
+    fn splits_miner_reward(&self) -> bool {
+        false
+    }
+
+    /// As `check_budget` for a block that also pays `credits` (handle, atoms) to reward
+    /// accounts (`accounts`). The credits are part of the miner amount.
+    #[allow(clippy::too_many_arguments)]
+    fn check_budget_with_credits(
+        &self,
+        height: u64,
+        issued_before: u64,
+        budget: &z0_core::BlockBudget,
+        header_commitment: &[u8; 64],
+        outputs: &[Digest64],
+        openings: &[Vec<u8>],
+        credits: &[(z0_relation::RegistryHandle, u64)],
+    ) -> Result<u64, String> {
+        if !credits.is_empty() {
+            return Err("this reward policy pays no credits".into());
+        }
+        self.check_budget(height, issued_before, budget, header_commitment, outputs, openings)
+    }
+
+    /// As `check_fees` when `credits` atoms of the miner amount are credits.
+    fn check_fees_with_credits(&self, budget: &z0_core::BlockBudget, fees: u64, openings: &[Vec<u8>], credits: u64) -> Result<(), String> {
+        if credits != 0 {
+            return Err("this reward policy pays no credits".into());
+        }
+        self.check_fees(budget, fees, openings)
     }
 
     /// `issued_before` is the cumulative native issuance (atoms) on this branch up to and
@@ -319,6 +401,9 @@ pub enum PaymentReject {
     StatementVersion,
     /// The payment's attachment (registrations, burns) is refused (`registry`).
     Registration(RegistryReject),
+    /// The public fee is below the fee floor of the payment's shape plus the registration
+    /// burns of its attachment.
+    FeeBelowFloor { needed: u64, fee: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -328,6 +413,9 @@ pub enum LedgerError {
     DuplicateBlock,
     KnownInvalid,
     AtOrBelowFinalized,
+    /// The fork point is above the finalized height but below the height this node still holds
+    /// undo data for (`prune_reorg_data`). A limit of this node, not finality.
+    BelowReorgHorizon,
     BlockLimits,
     Rewards(String),
     Payment { index: usize, reason: PaymentReject },
@@ -357,6 +445,8 @@ pub enum LedgerError {
     RulesLocked,
     InvalidRules(String),
     Internal(&'static str),
+    /// The archive below the reorganization horizon cannot be read or written.
+    Archive(String),
 }
 
 impl fmt::Display for LedgerError {
@@ -410,29 +500,100 @@ struct HeightEntry {
     stake_acc: Digest64,
 }
 
+crate::snap_struct!(HeightEntry { id, note_root, note_count, origin_root, origin_count, nullifier_acc, fees, supply, stake_acc });
+
 impl HeightEntry {
     fn issued(&self) -> u64 {
         self.supply.cumulative_issued().atomic()
     }
 }
 
+/// Undo records that keep the tree frontiers from before their block: every
+/// `UNDO_FRONTIER_EVERY`-th height and the oldest record. The others rebuild them from the
+/// nearest older record by appending the leaves in between.
+const UNDO_FRONTIER_EVERY: u64 = 32;
+
+/// A leaf of both trees: note commitment, creation protocol version, origin kind.
+type NewLeaf = (Digest64, u32, OriginKindClaim);
+
 struct Undo {
-    notes: CommitmentFrontier,
-    origins: OriginFrontier,
+    /// Note and origin frontiers before this block (see `UNDO_FRONTIER_EVERY`).
+    frontiers: Option<Box<(CommitmentFrontier, OriginFrontier)>>,
     nullifiers: Vec<Digest64>,
-    /// Note-tree leaves the block created (removed from `commitments` on disconnect).
-    created: Vec<Digest64>,
+    /// Leaves the block created, in order (removed from `commitments` on disconnect).
+    created: Vec<NewLeaf>,
     stake: stake::StakeUndo,
     finality: finality::FinalityUndo,
     registry: registry::RegistryUndo,
     governance: governance::GovernanceUndo,
+    accounts: accounts::AccountUndo,
 }
+
+crate::snap_struct!(Undo { frontiers, nullifiers, created, stake, finality, registry, governance, accounts });
 
 struct StoredBlock {
     parent: BlockId,
     height: u64,
+    /// Whether the stake section carries a vote batch (known while the body is not held).
+    votes: bool,
+    /// `None` once the body is dropped from memory (read back through the body source).
+    held: Option<Box<Held>>,
+}
+
+crate::snap_struct!(StoredBlock { parent, height, votes } default { held });
+
+struct Held {
     body: BlockBody,
     stake: Vec<StakeTx>,
+    /// The body's digest form: statement and proof digests of every transaction.
+    digest: BodyDigest,
+}
+
+impl StoredBlock {
+    fn new(parent: BlockId, height: u64, body: BlockBody, stake: Vec<StakeTx>, digest: BodyDigest) -> Self {
+        let votes = stake.iter().any(|t| t.kind == StakeKind::VoteBatch);
+        Self { parent, height, votes, held: Some(Box::new(Held { body, stake, digest })) }
+    }
+
+    #[cfg(test)]
+    fn body(&self) -> &BlockBody {
+        &self.held.as_deref().expect("body held").body
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let Some(h) = &self.held else { return 0 };
+        let b = &h.body;
+        let txs: usize = b.payments.iter().map(|t| t.statement.capacity() + t.proof.capacity() + size_of::<PaymentTx>()).sum();
+        let stake: usize = h.stake.iter().map(|t| t.statement.capacity() + t.proof.capacity() + size_of::<StakeTx>()).sum();
+        let openings: usize = b.reward_openings.iter().map(|o| o.capacity() + 24).sum();
+        let d = &h.digest;
+        let digests = (d.reward_outputs.capacity() + d.reward_openings.capacity()) * 64 + (d.payments.capacity() + d.stake.capacity()) * size_of::<TxDigest>();
+        size_of::<Held>() + txs + stake + openings + b.reward_outputs.capacity() * 64 + digests
+    }
+}
+
+impl Undo {
+    fn heap_bytes(&self) -> usize {
+        let frontiers = if self.frontiers.is_some() { size_of::<(CommitmentFrontier, OriginFrontier)>() } else { 0 };
+        size_of::<Undo>() + frontiers + self.nullifiers.capacity() * size_of::<Digest64>() + self.created.capacity() * size_of::<NewLeaf>()
+    }
+}
+
+/// [`Ledger::memory`]: approximate bytes, counts where named so.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LedgerMemory {
+    /// Blocks known by id (count), and those holding a body (count).
+    pub blocks: usize,
+    pub bodies_held: usize,
+    pub block_map: usize,
+    pub bodies: usize,
+    pub chain: usize,
+    pub undo_records: usize,
+    pub undo: usize,
+    pub nullifiers: usize,
+    pub commitments: usize,
+    pub facts: usize,
+    pub archive_cache: usize,
 }
 
 /// Facts kept per generation of [`FactCache`]; two generations at most (about 8 MiB).
@@ -487,12 +648,20 @@ pub struct Ledger {
     /// Stake suites >= 2 (`set_stake_suites`); empty by default.
     stake_suites: Vec<StakeSuite>,
     blocks: HashMap<BlockId, StoredBlock>,
+    /// Every held block that is or may be off the active chain, by height: what
+    ///  looks at. Active blocks leave it there and come back when disconnected.
+    side: BTreeSet<(u64, BlockId)>,
     invalid: HashSet<BlockId>,
-    /// Active branch, index = height.
-    chain: Vec<HeightEntry>,
-    /// Undo data for active blocks above `finalized`, oldest first.
-    undo: Vec<Undo>,
+    /// Active branch from height `base` on (index = height - base); older entries are archived.
+    chain: VecDeque<HeightEntry>,
+    base: u64,
+    genesis: BlockId,
+    archive: Option<Box<archived::Archived>>,
+    /// Undo data for active blocks above `reorg_base`, oldest first.
+    undo: VecDeque<Undo>,
     finalized: u64,
+    /// Lowest height the active chain can be disconnected to (`>= finalized`).
+    reorg_base: u64,
     /// Consensus depth rule for anchor finality (`set_finality_depth`); `None`: only
     /// checkpoint finality (or genesis) makes a note root final for anchors.
     finality_depth: Option<u64>,
@@ -519,6 +688,9 @@ pub struct Ledger {
     note_version: u16,
     /// Address registry rules (`set_registry`); `None`: no registry.
     registry_params: Option<RegistryParams>,
+    fee_floor: Option<FeeFloor>,
+    account_params: Option<accounts::RewardAccountParams>,
+    accounts: accounts::AccountState,
     /// Consensus size limits (`set_block_limits`).
     limits: BlockLimits,
     /// Registered capabilities of the active branch.
@@ -527,6 +699,12 @@ pub struct Ledger {
     governance: Option<(governance::GovernanceParams, Box<dyn governance::GovernancePolicy>)>,
     /// Registry updates of the active branch.
     gov: governance::GovernanceState,
+    /// Body source and how many active blocks below the tip keep their body
+    /// (`set_body_source`); `None`: every body stays in memory.
+    bodies: Option<(Box<dyn BodySource>, u64)>,
+    /// Blocks off the active chain that may hold a body (side blocks, branches left by a
+    /// reorganization); dropped with the active ones at the same height.
+    loose: Vec<BlockId>,
 }
 
 impl Ledger {
@@ -555,7 +733,8 @@ impl Ledger {
             stake_acc,
         };
         let mut blocks = HashMap::new();
-        blocks.insert(id, StoredBlock { parent: NO_PARENT, height: 0, body, stake: vec![] });
+        let digest = BodyDigest::of(&body, &[]);
+        blocks.insert(id, StoredBlock::new(NO_PARENT, 0, body, vec![], digest));
         Self {
             suites: vec![PaymentSuite {
                 suite: DEFAULT_PROOF_SUITE,
@@ -569,10 +748,15 @@ impl Ledger {
             stake_verifier: Box::new(NoStakeVerifier),
             stake_suites: Vec::new(),
             blocks,
+            side: BTreeSet::new(),
             invalid: HashSet::new(),
-            chain: vec![entry],
-            undo: Vec::new(),
+            chain: VecDeque::from([entry]),
+            base: 0,
+            genesis: id,
+            archive: None,
+            undo: VecDeque::new(),
             finalized: 0,
+            reorg_base: 0,
             finality_depth: None,
             notes,
             origins,
@@ -585,11 +769,63 @@ impl Ledger {
             fin: finality::FinalityState::default(),
             note_version: RECIPIENT_NOTE_VERSION,
             registry_params: None,
+            fee_floor: None,
+            account_params: None,
+            accounts: accounts::AccountState::default(),
             registry: registry::RegistryState::new(chain_id),
             limits: BlockLimits::default(),
             governance: None,
             gov: governance::GovernanceState::default(),
+            bodies: None,
+            loose: Vec::new(),
         }
+    }
+
+    /// Hold the bodies of the `keep` newest heights only (active and side blocks); read the others
+    /// back from `source` when a reorganization connects them again. Validation is unchanged: a
+    /// body read back must hash to its block id, and one that cannot be read refuses the
+    /// reorganization without marking any block invalid.
+    pub fn set_body_source(&mut self, source: Box<dyn BodySource>, keep: u64) {
+        self.bodies = Some((source, keep));
+        self.drop_bodies_below(self.tip_height().saturating_sub(keep));
+    }
+
+    /// Drop the bodies of active blocks at heights `1..=height` that still hold one.
+    fn drop_bodies_below(&mut self, height: u64) {
+        if self.bodies.is_none() {
+            return;
+        }
+        for h in (self.base.max(1)..=height.min(self.tip_height())).rev() {
+            let id = self.chain[(h - self.base) as usize].id;
+            match self.blocks.get_mut(&id) {
+                Some(b) if b.held.is_some() => b.held = None,
+                _ => break,
+            }
+        }
+        let blocks = &mut self.blocks;
+        self.loose.retain(|id| match blocks.get_mut(id) {
+            Some(b) if b.height <= height => {
+                b.held = None;
+                false
+            }
+            Some(_) => true,
+            None => false,
+        });
+    }
+
+    /// The body of a block that dropped it, checked against its id.
+    fn restore_body(&mut self, id: &BlockId) -> Result<(), LedgerError> {
+        let Some(b) = self.blocks.get(id).filter(|b| b.held.is_none()) else { return Ok(()) };
+        let (parent, height) = (b.parent, b.height);
+        let (body, stake) = self.bodies.as_ref().and_then(|(s, _)| s.load(id)).ok_or(LedgerError::Internal("block body not available"))?;
+        let digest = BodyDigest::of(&body, &stake);
+        if block_id_of_digest(&parent, height, &digest) != *id {
+            return Err(LedgerError::Internal("block body read back does not match its id"));
+        }
+        if let Some(b) = self.blocks.get_mut(id) {
+            *b = StoredBlock::new(parent, height, body, stake, digest);
+        }
+        Ok(())
     }
 
     /// The encoding version of the notes this chain creates: 2 (the default) or 3 (version 3
@@ -617,21 +853,60 @@ impl Ledger {
     /// (`issuance::CompactRewardOpening`): a fixed recipient (development, founder, launch
     /// reserve) is implied, so its opening must have the implied form and its capability comes
     /// from the reward policy; the miner is named by a registered handle or, when its address is
-    /// not registered, by the full opening. The expanded openings are what the reward policy
-    /// checks, so amounts, order and recipients follow the same rules in every form.
+    /// not registered, by the full opening. A block with several miner notes names each by
+    /// handle; a chain with note version 2 has one miner note at most. The expanded openings
+    /// are what the reward policy checks, so amounts, order and recipients follow the same rules
+    /// in every form.
     ///
     /// Also what RPC serves for a stored block: the registry only grows along a chain, so a
     /// handle that resolved when the block was accepted resolves to the same capability later.
     pub fn expand_reward_openings(&self, openings: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, LedgerError> {
+        let (notes, _, claims) = self.split_reward_openings(openings)?;
+        let mut out = self.expand_note_openings(&notes)?;
+        // A claim's note, as the full opening of its reward output under the role `Claim`.
+        // Credits have no note.
+        for (handle, amount, serial, blinding) in claims {
+            let entry = self.registry.get(&handle).ok_or_else(|| LedgerError::Rewards("a reward claim names a handle that is not registered".into()))?;
+            out.push(issuance::RewardOpening { role: issuance::RewardRole::Claim, capability: entry.capability.clone(), amount, serial, blinding }.to_bytes());
+        }
+        Ok(out)
+    }
+
+    /// How many of a block's reward outputs, counted from the end, are claim notes
+    /// (`accounts`): ordinary notes, spendable without the reward maturity.
+    pub fn reward_claim_count(&self, openings: &[Vec<u8>]) -> usize {
+        self.split_reward_openings(openings).map_or(0, |(_, _, claims)| claims.len())
+    }
+
+    /// The credits a block pays, as (handle, atoms).
+    pub fn reward_credit_openings(&self, openings: &[Vec<u8>]) -> Vec<(z0_relation::RegistryHandle, u64)> {
+        self.split_reward_openings(openings).map(|(_, credits, _)| credits).unwrap_or_default()
+    }
+
+    /// `expand_reward_openings` for the note openings of a block.
+    fn expand_note_openings(&self, openings: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, LedgerError> {
         use issuance::{CompactRewardOpening as C, RewardOpening, RewardRole};
+        let refuse = |why: &str| LedgerError::Rewards(why.to_string());
         if self.note_version != z0_relation::TAGGED_NOTE_VERSION {
+            if !self.rewards.splits_miner_reward() {
+                return Ok(openings.to_vec());
+            }
+            let miners = openings.iter().filter(|raw| RewardOpening::from_bytes(raw).is_ok_and(|o| o.role == RewardRole::Miner)).count();
+            if miners > 1 {
+                return Err(refuse("several miner notes in one block need a chain with note version 3"));
+            }
             return Ok(openings.to_vec());
         }
-        let refuse = |why: &str| LedgerError::Rewards(why.to_string());
         let mut out = Vec::with_capacity(openings.len());
+        // Several miner notes are all named by handle: a block never carries more than one
+        // capability.
+        let (mut miners, mut full_miners) = (0, 0);
         for raw in openings {
             let full = match C::from_bytes(raw).map_err(LedgerError::Rewards)? {
-                C::Full(o) if o.role == RewardRole::Miner => o,
+                C::Full(o) if o.role == RewardRole::Miner => {
+                    full_miners += 1;
+                    o
+                }
                 C::Full(_) => return Err(refuse("on this chain only the miner's reward opening carries a capability; the others are implied")),
                 C::Implied { role, slot, amount, serial, blinding } => {
                     let capability = self.rewards.fixed_capability(role, slot).ok_or_else(|| refuse("no capability is fixed for this reward role and slot"))?;
@@ -641,10 +916,29 @@ impl Ledger {
                     let entry = self.registry.get(&handle).ok_or_else(|| refuse("the miner's handle is not registered"))?;
                     RewardOpening { role: RewardRole::Miner, capability: entry.capability.clone(), amount, serial, blinding }
                 }
+                C::Credit { .. } | C::Claim { .. } => return Err(refuse("this chain has no reward accounts")),
             };
+            miners += usize::from(full.role == RewardRole::Miner);
             out.push(full.to_bytes());
         }
+        if miners > 1 && full_miners > 0 && self.rewards.splits_miner_reward() {
+            return Err(refuse("a block with several miner notes names every miner by its registered handle"));
+        }
         Ok(out)
+    }
+
+    /// The capability of the first miner opening a block carries in full, on a chain with note
+    /// version 3: the one the block registers for free (`registry`, miner registration).
+    fn miner_capability_in_full(&self, openings: &[Vec<u8>]) -> Option<z0_relation::RecipientCapability> {
+        use issuance::{CompactRewardOpening as C, RewardRole};
+        if self.note_version != z0_relation::TAGGED_NOTE_VERSION {
+            return None;
+        }
+        let capability = openings.iter().find_map(|raw| match C::from_bytes(raw) {
+            Ok(C::Full(o)) if o.role == RewardRole::Miner => Some(o.capability),
+            _ => None,
+        })?;
+        z0_relation::RecipientCapability::from_bytes(&capability, self.params.chain_id).ok()
     }
 
     /// The form a block of this chain carries for template-built full openings
@@ -718,6 +1012,112 @@ impl Ledger {
         self.registry_params.as_ref()
     }
 
+    /// Set the fee floor of payments. Only before the first block. The floor is burned, and
+    /// burns are counted on a chain with note version 3.
+    pub fn set_fee_floor(&mut self, floor: FeeFloor) -> Result<(), LedgerError> {
+        if self.chain.len() != 1 || self.blocks.len() != 1 {
+            return Err(LedgerError::RulesLocked);
+        }
+        if self.note_version != z0_relation::TAGGED_NOTE_VERSION {
+            return Err(LedgerError::InvalidRules("the fee floor needs note version 3".into()));
+        }
+        // No shape a statement can have may overflow.
+        if floor.of(MAX_STATEMENT_BYTES, MAX_STATEMENT_BYTES).is_none() {
+            return Err(LedgerError::InvalidRules("fee floor too large".into()));
+        }
+        self.fee_floor = Some(floor);
+        Ok(())
+    }
+
+    pub fn fee_floor(&self) -> Option<&FeeFloor> {
+        self.fee_floor.as_ref()
+    }
+
+    /// Turn on reward accounts (`accounts`). Only before the first block, on a chain with a
+    /// registry (credits and claims name handles) whose reward policy splits the miner reward.
+    pub fn set_reward_accounts(&mut self, params: accounts::RewardAccountParams) -> Result<(), LedgerError> {
+        if self.chain.len() != 1 || self.blocks.len() != 1 {
+            return Err(LedgerError::RulesLocked);
+        }
+        if self.registry_params.is_none() || !self.rewards.splits_miner_reward() {
+            return Err(LedgerError::InvalidRules("reward accounts need the address registry and a policy that splits the miner reward".into()));
+        }
+        if params.maturity_blocks == 0 {
+            return Err(LedgerError::InvalidRules("reward account maturity must be positive".into()));
+        }
+        self.account_params = Some(params);
+        Ok(())
+    }
+
+    pub fn reward_account_params(&self) -> Option<&accounts::RewardAccountParams> {
+        self.account_params.as_ref()
+    }
+
+    /// The unclaimed credits of `handle` on the active branch as (height, atoms), oldest first.
+    pub fn reward_credits(&self, handle: &z0_relation::RegistryHandle) -> Vec<(u64, u64)> {
+        self.accounts.credits(handle)
+    }
+
+    /// What a claim of `handle` in the next block pays (0: nothing to claim).
+    pub fn claimable_reward(&self, handle: &z0_relation::RegistryHandle) -> u64 {
+        self.account_params.map_or(0, |p| self.accounts.mature(handle, self.tip_height() + 1, &p))
+    }
+
+    /// A claim of `handle` for the next block as (reward output, opening), or `None` when the
+    /// account has nothing mature. Serial and blinding come from `seed`, which must be unique
+    /// per block (the parent id).
+    pub fn claim_for_template(&self, handle: &z0_relation::RegistryHandle, seed: &[u8]) -> Option<(Digest64, Vec<u8>)> {
+        let amount = self.claimable_reward(handle);
+        let entry = self.registry.get(handle)?;
+        if amount == 0 {
+            return None;
+        }
+        let part = |tag: &[u8]| -> [u8; 32] { hash(b"z0.ledger.reward-claim.v1", &[tag, &handle[..], seed])[..32].try_into().unwrap() };
+        let (serial, blinding) = (part(b"serial"), part(b"blinding"));
+        let note = issuance::RewardOpening { role: issuance::RewardRole::Miner, capability: entry.capability.clone(), amount, serial, blinding };
+        let output = note.commitment(self.params.chain_id, self.params.protocol_version).ok()?;
+        Some((output, issuance::CompactRewardOpening::Claim { handle: *handle, amount, serial, blinding }.to_bytes()))
+    }
+
+    /// Reward account totals on the active branch: (credited, claimed, outstanding) atoms.
+    pub fn reward_account_totals(&self) -> (u64, u64, u64) {
+        (self.accounts.credited(), self.accounts.claimed(), self.accounts.outstanding())
+    }
+
+    /// The reward openings of a block by kind: the note openings as carried, the credits
+    /// (handle, atoms) and the claims (handle, atoms, serial, blinding). On a chain with reward
+    /// accounts the order is notes, credits, claims. Without them everything is a note opening.
+    #[allow(clippy::type_complexity)]
+    fn split_reward_openings(
+        &self,
+        openings: &[Vec<u8>],
+    ) -> Result<(Vec<Vec<u8>>, Vec<(z0_relation::RegistryHandle, u64)>, Vec<(z0_relation::RegistryHandle, u64, [u8; 32], [u8; 32])>), LedgerError> {
+        use issuance::CompactRewardOpening as C;
+        let (mut notes, mut credits, mut claims) = (Vec::new(), Vec::new(), Vec::new());
+        if self.account_params.is_none() {
+            return Ok((openings.to_vec(), credits, claims));
+        }
+        let order = || LedgerError::Rewards("reward openings come as notes, then credits, then claims".into());
+        for raw in openings {
+            match raw.first() {
+                Some(&5) | Some(&6) => match C::from_bytes(raw).map_err(LedgerError::Rewards)? {
+                    C::Credit { handle, amount } if claims.is_empty() => credits.push((handle, amount)),
+                    C::Claim { handle, amount, serial, blinding } => claims.push((handle, amount, serial, blinding)),
+                    _ => return Err(order()),
+                },
+                _ if credits.is_empty() && claims.is_empty() => notes.push(raw.clone()),
+                _ => return Err(order()),
+            }
+        }
+        Ok((notes, credits, claims))
+    }
+
+    /// The atoms a payment with this statement burns as its fee floor (0 on a chain without
+    /// one).
+    pub fn payment_fee_floor(&self, statement: &PaymentStatement) -> u64 {
+        self.fee_floor.and_then(|f| f.of(statement.input_nullifiers.len(), statement.outputs.len())).unwrap_or(0)
+    }
+
     /// Consensus size limits (block bytes, proof bytes per suite). Only before the first block.
     pub fn set_block_limits(&mut self, limits: BlockLimits) -> Result<(), LedgerError> {
         if self.chain.len() != 1 || self.blocks.len() != 1 {
@@ -734,7 +1134,7 @@ impl Ledger {
         &self.limits
     }
 
-    /// Owner-signed registry updates (`governance`): the genesis key set, threshold and delay,
+    /// Signed registry updates (`governance`): the genesis key set, threshold and delay,
     /// and the policy that checks the payloads the ledger does not interpret. Only before the
     /// first block.
     pub fn set_governance(
@@ -820,6 +1220,7 @@ impl Ledger {
         if statement.attachment.is_some() != attachments {
             return Err(PaymentReject::StatementVersion);
         }
+        let burned_before = stage.fee_burned;
         if let Some(attachment) = statement.attachment.as_deref().filter(|a| !a.is_empty()) {
             let commitments: Vec<Digest64> = statement.outputs.iter().map(|o| o.commitment).collect();
             let payment = registry::AttachedPayment {
@@ -831,6 +1232,15 @@ impl Ledger {
             self.registry
                 .stage(self.registry_params.as_ref(), attachments, self.params.chain_id, height, attachment, &payment, stage)
                 .map_err(PaymentReject::Registration)?;
+        }
+        if self.fee_floor.is_some() {
+            // The fee covers the registration burns staged just now and the floor.
+            let (fee, floor) = (statement.native_fee.atomic(), self.payment_fee_floor(statement));
+            let needed = (stage.fee_burned - burned_before).checked_add(floor).unwrap_or(u64::MAX);
+            if fee < needed {
+                return Err(PaymentReject::FeeBelowFloor { needed, fee });
+            }
+            stage.add_fee_floor(floor).ok_or(PaymentReject::FeeBelowFloor { needed: u64::MAX, fee })?;
         }
         Ok(())
     }
@@ -851,16 +1261,20 @@ impl Ledger {
     /// building a template's miner note; the ledger's staging computes the same figure.
     pub fn miner_fees(&self, payments: &[PaymentTx], stake: &[stake::StakeTx]) -> u64 {
         let fees = block_fees(payments, stake);
-        let Some(rules) = &self.registry_params else { return fees };
-        let mut registrations = 0u64;
+        if self.registry_params.is_none() && self.fee_floor.is_none() {
+            return fees;
+        }
+        let burn = self.registry_params.map_or(0, |rules| rules.burn);
+        let (mut registrations, mut floors) = (0u64, 0u64);
         for tx in payments {
             let Ok(s) = PaymentStatement::from_bytes(&tx.statement) else { continue };
+            floors = floors.saturating_add(self.payment_fee_floor(&s));
             let Some(a) = s.attachment.as_deref().filter(|a| !a.is_empty()) else { continue };
             if let Ok(a) = z0_relation::PaymentAttachment::from_bytes(a, self.params.chain_id) {
                 registrations += a.registration_handles().len() as u64;
             }
         }
-        fees.saturating_sub(registrations.saturating_mul(rules.burn))
+        fees.saturating_sub(registrations.saturating_mul(burn)).saturating_sub(floors)
     }
 
     /// Every burn on the active branch, oldest first. The amounts add up to the burned total.
@@ -960,26 +1374,26 @@ impl Ledger {
     }
 
     pub fn tip_height(&self) -> u64 {
-        (self.chain.len() - 1) as u64
+        self.base + self.chain.len() as u64 - 1
     }
 
     pub fn tip_id(&self) -> BlockId {
-        self.chain[self.chain.len() - 1].id
+        self.tip_entry().id
     }
 
     pub fn genesis_id(&self) -> BlockId {
-        self.chain[0].id
+        self.genesis
     }
 
     /// The genesis body: empty on the dev rule, the premine note under emission v2.
     pub fn genesis_body(&self) -> &BlockBody {
-        &self.blocks.get(&self.chain[0].id).expect("genesis is always stored").body
+        &self.blocks.get(&self.genesis).and_then(|b| b.held.as_deref()).expect("genesis is always held").body
     }
 
     /// The emission profile of this chain (`z0_core::EmissionParams::dev()` unless
     /// [`Self::set_genesis_emission`] chose another).
     pub fn emission(&self) -> &'static EmissionParams {
-        self.chain[0].supply.params()
+        self.tip_entry().supply.params()
     }
 
     /// Emission v2 from genesis (`z0_core::EmissionParams::is_v2`): the supply follows
@@ -1055,7 +1469,9 @@ impl Ledger {
         entry.origin_count = origins.snapshot().leaf_count();
         entry.supply = supply;
         self.blocks.remove(&old);
-        self.blocks.insert(id, StoredBlock { parent: NO_PARENT, height: 0, body, stake: vec![] });
+        let digest = BodyDigest::of(&body, &[]);
+        self.blocks.insert(id, StoredBlock::new(NO_PARENT, 0, body, vec![], digest));
+        self.genesis = id;
         self.notes = notes;
         self.origins = origins;
         self.commitments.extend(fresh);
@@ -1066,17 +1482,35 @@ impl Ledger {
         self.finalized
     }
 
-    pub fn block_at(&self, height: u64) -> Option<BlockId> {
-        self.chain.get(height as usize).map(|e| e.id)
+    /// Lowest height a reorganization on this node can fork at: the finalized height, or
+    /// higher after `prune_reorg_data`.
+    pub fn reorg_base(&self) -> u64 {
+        self.reorg_base
     }
 
+    /// Whether the body of block `id` is held (every active block, and side blocks until
+    /// `prune_side_blocks` or `finalize` drops them).
+    pub fn has_block(&self, id: &BlockId) -> bool {
+        self.blocks.contains_key(id)
+    }
+
+    pub fn block_at(&self, height: u64) -> Option<BlockId> {
+        self.entry(height).map(|e| e.id)
+    }
+
+    /// Whether `nullifier` is spent on the active branch (also when the archive cannot be read).
     pub fn is_spent(&self, nullifier: &Digest64) -> bool {
-        self.nullifiers.contains(nullifier)
+        self.spent(nullifier).unwrap_or(true)
     }
 
     /// Note-tree root after the active block at `height` (a candidate anchor).
     pub fn note_root_at(&self, height: u64) -> Option<Digest64> {
-        self.chain.get(height as usize).map(|e| e.note_root)
+        self.entry(height).map(|e| e.note_root)
+    }
+
+    /// Note-tree leaves after the active block at `height`.
+    pub fn note_count_at(&self, height: u64) -> Option<u64> {
+        self.entry(height).map(|e| e.note_count)
     }
 
     pub fn note_count(&self) -> u64 {
@@ -1087,12 +1521,12 @@ impl Ledger {
     /// again is refused (`LedgerError::DuplicateCommitment`); mempools and template builders can
     /// use this to drop such transactions early.
     pub fn has_commitment(&self, commitment: &Digest64) -> bool {
-        self.commitments.contains(commitment)
+        self.committed(commitment).unwrap_or(true)
     }
 
     /// Origin snapshot (count, root) after the active block at `height`.
     pub fn origin_snapshot_at(&self, height: u64) -> Option<(u64, Digest64)> {
-        self.chain.get(height as usize).map(|e| (e.origin_count, e.origin_root))
+        self.entry(height).map(|e| (e.origin_count, e.origin_root))
     }
 
     /// Anchor eligibility for a payment whose parent is `parent_height` on the active branch
@@ -1113,7 +1547,7 @@ impl Ledger {
         }
         let low = parent_height.saturating_sub(self.params.anchor_window);
         let high = self.branch_final_height(parent_height).min(reference_height);
-        low <= high && (low..=high).any(|h| self.chain[h as usize].note_root == *anchor)
+        low <= high && (low..=high).any(|h| self.entry(h).is_some_and(|e| e.note_root == *anchor))
     }
 
     /// Final height of the active branch as seen by a block on top of `parent_height`:
@@ -1151,7 +1585,7 @@ impl Ledger {
     /// The context a payment with reference height `reference_height` is proven against: origin
     /// snapshot recorded at that height on the active branch. `None` above the tip.
     pub fn context_at(&self, anchor: Digest64, reference_height: u64) -> Option<TransportContext> {
-        let entry = self.chain.get(reference_height as usize)?;
+        let entry = self.entry(reference_height)?;
         Some(TransportContext {
             chain_id: self.params.chain_id,
             protocol_version: self.params.protocol_version,
@@ -1169,27 +1603,27 @@ impl Ledger {
     }
 
     pub fn total_fees(&self) -> u128 {
-        self.chain[self.chain.len() - 1].fees
+        self.tip_entry().fees
     }
 
     /// Cumulative native issuance (atoms) on the active branch through the tip.
     pub fn total_issued(&self) -> u64 {
-        self.chain[self.chain.len() - 1].issued()
+        self.tip_entry().issued()
     }
 
     /// Cumulative native issuance (atoms) through the active block at `height`.
     pub fn issued_at(&self, height: u64) -> Option<u64> {
-        self.chain.get(height as usize).map(|e| e.issued())
+        self.entry(height).map(|e| e.issued())
     }
 
     /// Epoch-model supply state after the active block at `height`.
     pub fn epoch_supply_at(&self, height: u64) -> Option<EpochSupplyState> {
-        self.chain.get(height as usize).map(|e| e.supply)
+        self.entry(height).map(|e| e.supply)
     }
 
     /// Epoch-model supply state at the tip.
     pub fn epoch_supply(&self) -> EpochSupplyState {
-        self.chain[self.chain.len() - 1].supply
+        self.tip_entry().supply
     }
 
     /// The budget of the next block (height tip + 1) under the epoch model: what a template
@@ -1256,11 +1690,21 @@ impl Ledger {
         if !ended.is_empty() {
             fields.push(&ended);
         }
+        // only with a fee floor, under its own tag
+        let floor = self.fee_floor.map(|f| f.encode()).unwrap_or_default();
+        if !floor.is_empty() {
+            fields.push(&floor);
+        }
+        // only with reward accounts, under their own tag
+        let accounts = self.account_params.map(|p| [p.encode(), self.accounts.digest().to_vec()].concat()).unwrap_or_default();
+        if !accounts.is_empty() {
+            fields.push(&accounts);
+        }
         hash(b"z0.ledger.state.v6", &fields)
     }
 
     fn state_digest_v4(&self) -> Digest64 {
-        let tip = &self.chain[self.chain.len() - 1];
+        let tip = self.tip_entry();
         let mut open = Vec::new();
         for e in tip.supply.open_epochs() {
             open.extend_from_slice(&e.epoch().to_be_bytes());
@@ -1282,7 +1726,7 @@ impl Ledger {
                 &tip.origin_root,
                 &tip.origin_count.to_be_bytes(),
                 &tip.nullifier_acc,
-                &(self.nullifiers.len() as u64).to_be_bytes(),
+                &self.nullifier_count().to_be_bytes(),
                 &tip.fees.to_be_bytes(),
                 &tip.issued().to_be_bytes(),
                 &self.finalized.to_be_bytes(),
@@ -1304,12 +1748,21 @@ impl Ledger {
 
     /// As `accept_block`, with a stake section (`stake`, block order).
     pub fn accept_block_full(&mut self, parent: BlockId, body: BlockBody, stake: Vec<StakeTx>) -> Result<(BlockId, Accepted), LedgerError> {
+        let digest = BodyDigest::of(&body, &stake);
+        self.accept_block_digested(parent, body, stake, digest)
+    }
+
+    /// As `accept_block_full`, with the body's digest form computed by the caller: the block id
+    /// and the proof checks use its statement and proof digests, so no proof is hashed here.
+    /// `digest` must be `BodyDigest::of(&body, &stake)`.
+    pub fn accept_block_digested(&mut self, parent: BlockId, body: BlockBody, stake: Vec<StakeTx>, digest: BodyDigest) -> Result<(BlockId, Accepted), LedgerError> {
+        debug_assert!(digest == BodyDigest::of(&body, &stake), "a body digest of other bytes");
         if !stake::within_block_limits(&stake) {
             return Err(LedgerError::BlockLimits);
         }
         if body.payments.len() > MAX_BLOCK_PAYMENTS
-            || body.reward_outputs.len() > MAX_BLOCK_REWARD_OUTPUTS
-            || body.reward_openings.len() > MAX_BLOCK_REWARD_OUTPUTS
+            || body.reward_outputs.len() > MAX_BLOCK_REWARD_COMMITMENTS
+            || body.reward_openings.len() > MAX_BLOCK_REWARD_OPENINGS
             || body.reward_openings.iter().any(|o| o.len() > issuance::MAX_REWARD_OPENING_BYTES)
         {
             return Err(LedgerError::BlockLimits);
@@ -1325,15 +1778,19 @@ impl Ledger {
         if height <= self.finalized {
             return Err(LedgerError::AtOrBelowFinalized);
         }
-        let id = block_id_full(&parent, height, &body, &stake);
+        let id = block_id_of_digest(&parent, height, &digest);
         if self.invalid.contains(&id) {
             return Err(LedgerError::KnownInvalid);
         }
         if self.blocks.contains_key(&id) {
             return Err(LedgerError::DuplicateBlock);
         }
-        self.blocks.insert(id, StoredBlock { parent, height, body, stake });
+        self.blocks.insert(id, StoredBlock::new(parent, height, body, stake, digest));
+        self.side.insert((height, id));
         if parent != self.tip_id() {
+            if self.bodies.is_some() {
+                self.loose.push(id);
+            }
             return Ok((id, Accepted::StoredSideBranch));
         }
         if let Err(error) = self.connect(id) {
@@ -1375,7 +1832,7 @@ impl Ledger {
         let mut cursor = target;
         let fork = loop {
             let block = self.blocks.get(&cursor).ok_or(LedgerError::UnknownBlock)?;
-            if self.chain.get(block.height as usize).map(|e| e.id) == Some(cursor) {
+            if self.block_at(block.height) == Some(cursor) {
                 break block.height;
             }
             if self.invalid.contains(&cursor) {
@@ -1387,7 +1844,18 @@ impl Ledger {
         if fork < self.finalized {
             return Err(LedgerError::AtOrBelowFinalized);
         }
-        let old: Vec<BlockId> = self.chain[(fork as usize + 1)..].iter().map(|e| e.id).collect();
+        if fork < self.reorg_base {
+            return Err(LedgerError::BelowReorgHorizon);
+        }
+        let old: Vec<BlockId> = self.chain.range((fork - self.base) as usize + 1..).map(|e| e.id).collect();
+        // The old branch must be connectable again if the new one fails. Whichever branch ends
+        // up off the chain keeps its bodies only until they are old enough to drop.
+        if self.bodies.is_some() {
+            self.loose.extend(old.iter().chain(path.iter()));
+        }
+        for id in &old {
+            self.restore_body(id)?;
+        }
         while self.tip_height() > fork {
             self.disconnect_tip()?;
         }
@@ -1414,41 +1882,141 @@ impl Ledger {
         if height < self.finalized || height > self.tip_height() {
             return Err(LedgerError::FinalizeOutOfRange);
         }
-        let drop = (height - self.finalized) as usize;
-        self.undo.drain(..drop);
         self.finalized = height;
-        let chain = &self.chain;
-        self.blocks.retain(|id, b| b.height > height || chain.get(b.height as usize).map(|e| &e.id) == Some(id));
+        self.drop_undo_below(height);
+        self.prune_side_blocks(height);
         self.prune_finality(height);
         Ok(())
+    }
+
+    fn drop_undo_below(&mut self, height: u64) {
+        if height > self.reorg_base {
+            let n = (height - self.reorg_base) as usize;
+            // The new oldest record must hold its frontiers.
+            if self.undo.get(n).is_some_and(|u| u.frontiers.is_none()) {
+                match self.frontiers_before(n) {
+                    Ok(f) => self.undo[n].frontiers = Some(Box::new(f)),
+                    Err(_) => return,
+                }
+            }
+            let first = self.reorg_base + 1;
+            let gone: Vec<Undo> = self.undo.drain(..n).collect();
+            self.archive_undo(&gone, first);
+            self.reorg_base = height;
+            self.archive_heights();
+        }
+    }
+
+    /// The note and origin frontiers before the block of undo record `index`.
+    fn frontiers_before(&self, index: usize) -> Result<(CommitmentFrontier, OriginFrontier), LedgerError> {
+        let from = (0..=index).rev().find(|&i| self.undo.get(i).is_some_and(|u| u.frontiers.is_some())).ok_or(LedgerError::Internal("no undo frontiers"))?;
+        let (mut notes, mut origins) = self.undo[from].frontiers.as_deref().cloned().ok_or(LedgerError::Internal("no undo frontiers"))?;
+        for i in from..index {
+            let height = self.reorg_base + 1 + i as u64;
+            self.append_leaves(&mut notes, &mut origins, height, &self.undo[i].created)?;
+        }
+        Ok((notes, origins))
+    }
+
+    /// Append the leaves a block at `height` created to both frontiers.
+    fn append_leaves(&self, notes: &mut CommitmentFrontier, origins: &mut OriginFrontier, height: u64, created: &[NewLeaf]) -> Result<(), LedgerError> {
+        for chunk in created.chunks(MAX_FRONTIER_BATCH) {
+            let commitments: Vec<Digest64> = chunk.iter().map(|(c, _, _)| *c).collect();
+            notes.append_batch(&commitments).map_err(|_| LedgerError::Capacity)?;
+            let records: Vec<OriginRecord> = chunk
+                .iter()
+                .map(|(c, version, kind)| OriginRecord::new(self.params.chain_id, *c, self.note_version, *version, self.params.validation_tag, height, *kind))
+                .collect();
+            origins.append_batch(&records).map_err(|_| LedgerError::Capacity)?;
+        }
+        Ok(())
+    }
+
+    /// Drop the undo data of active blocks at or below `height` (clipped to the tip). The
+    /// chain can then no longer be disconnected below it on this node
+    /// (`LedgerError::BelowReorgHorizon`). This bounds memory; it finalizes nothing.
+    pub fn prune_reorg_data(&mut self, height: u64) {
+        self.drop_undo_below(height.min(self.tip_height()));
+    }
+
+    /// Drop the bodies of side-branch blocks at or below `height`. A branch through them can be
+    /// connected again only after its blocks are offered again.
+    pub fn prune_side_blocks(&mut self, height: u64) {
+        let above = self.side.split_off(&(height.saturating_add(1), [0; 64]));
+        for (h, id) in std::mem::replace(&mut self.side, above) {
+            if self.block_at(h) != Some(id) {
+                self.blocks.remove(&id);
+            }
+        }
+    }
+
+    /// Approximate heap use of the larger parts, for operators.
+    pub fn memory(&self) -> LedgerMemory {
+        let set = |n: usize| n * (size_of::<Digest64>() + 1);
+        let mut m = LedgerMemory { blocks: self.blocks.len(), ..LedgerMemory::default() };
+        m.block_map = self.blocks.capacity() * (size_of::<BlockId>() + size_of::<StoredBlock>() + 1);
+        for b in self.blocks.values() {
+            if b.held.is_some() {
+                m.bodies_held += 1;
+            }
+            m.bodies += b.heap_bytes();
+        }
+        m.chain = self.chain.capacity() * size_of::<HeightEntry>();
+        m.undo_records = self.undo.len();
+        m.undo = self.undo.iter().map(Undo::heap_bytes).sum();
+        m.nullifiers = set(self.nullifiers.capacity());
+        m.commitments = set(self.commitments.capacity());
+        m.facts = set(self.proof_facts.len());
+        m.archive_cache = self.archive_cache_bytes();
+        m
     }
 
     fn disconnect_tip(&mut self) -> Result<(), LedgerError> {
         if self.tip_height() <= self.finalized {
             return Err(LedgerError::AtOrBelowFinalized);
         }
-        let undo = self.undo.pop().ok_or(LedgerError::Internal("missing undo record"))?;
-        self.notes = undo.notes;
-        self.origins = undo.origins;
+        if self.tip_height() <= self.reorg_base {
+            return Err(LedgerError::BelowReorgHorizon);
+        }
+        let last = self.undo.len().checked_sub(1).ok_or(LedgerError::Internal("missing undo record"))?;
+        let (notes, origins) = match &self.undo[last].frontiers {
+            Some(f) => (**f).clone(),
+            None => self.frontiers_before(last)?,
+        };
+        let undo = self.undo.pop_back().ok_or(LedgerError::Internal("missing undo record"))?;
+        self.notes = notes;
+        self.origins = origins;
         for n in &undo.nullifiers {
             self.nullifiers.remove(n);
         }
-        for c in &undo.created {
+        for (c, _, _) in &undo.created {
             self.commitments.remove(c);
         }
         self.stake.revert(undo.stake);
         self.fin.revert(undo.finality);
         self.registry.revert(undo.registry);
         self.gov.revert(undo.governance);
-        self.chain.pop();
+        self.accounts.revert(self.tip_height(), undo.accounts);
+        if let Some(e) = self.chain.pop_back() {
+            self.side.insert((self.base + self.chain.len() as u64, e.id));
+        }
         Ok(())
     }
 
     /// Validate block `id` against the current tip (its parent) and apply it atomically.
     fn connect(&mut self, id: BlockId) -> Result<(), LedgerError> {
+        if !self.blocks.contains_key(&id) {
+            return Err(LedgerError::UnknownBlock);
+        }
+        self.restore_body(&id)?;
         let block = self.blocks.remove(&id).ok_or(LedgerError::UnknownBlock)?;
         let result = self.connect_body(id, &block);
         self.blocks.insert(id, block);
+        if result.is_ok() {
+            if let Some((_, keep)) = self.bodies {
+                self.drop_bodies_below(self.tip_height().saturating_sub(keep));
+            }
+        }
         result
     }
 
@@ -1456,7 +2024,8 @@ impl Ledger {
         if block.parent != self.tip_id() || block.height != self.tip_height() + 1 {
             return Err(LedgerError::Internal("connect requires the parent to be the tip"));
         }
-        let body = &block.body;
+        let held = block.held.as_deref().ok_or(LedgerError::Internal("connect without the block body"))?;
+        let body = &held.body;
         let height = block.height;
         let parent_height = self.tip_height();
         let issued_before = self.total_issued();
@@ -1467,12 +2036,45 @@ impl Ledger {
         let epoch_issue = rolled.issue_block(height, Amount::ZERO).map_err(|e| LedgerError::Rewards(format!("epoch supply: {e:?}")))?;
         // The registry here is the parent's: a miner is named by a handle registered before
         // this block.
-        let reward_openings = self.expand_reward_openings(&body.reward_openings)?;
+        let (note_openings, credits, claims) = self.split_reward_openings(&body.reward_openings)?;
+        let reward_notes = body
+            .reward_outputs
+            .len()
+            .checked_sub(claims.len())
+            .ok_or_else(|| LedgerError::Rewards("every claim has a reward output".into()))?;
+        let (note_outputs, claim_outputs) = body.reward_outputs.split_at(reward_notes);
+        if note_openings.len() > MAX_BLOCK_REWARD_OUTPUTS || note_outputs.len() > MAX_BLOCK_REWARD_OUTPUTS {
+            return Err(LedgerError::BlockLimits);
+        }
+        let reward_openings = self.expand_note_openings(&note_openings)?;
         self.check_reward_note_versions(&reward_openings)?;
         let block_issued = self
             .rewards
-            .check_budget(height, issued_before, &epoch_issue.budget(), &body.header_commitment, &body.reward_outputs, &reward_openings)
+            .check_budget_with_credits(height, issued_before, &epoch_issue.budget(), &body.header_commitment, note_outputs, &reward_openings, &credits)
             .map_err(LedgerError::Rewards)?;
+        // Credits and claims name handles registered before this block. A claim's note goes to
+        // the registered capability with exactly the mature amount; it issues nothing.
+        let mut credit_total = 0u64;
+        for (handle, atoms) in &credits {
+            if self.registry.get(handle).is_none() {
+                return Err(LedgerError::Rewards("a reward credit names a handle that is not registered".into()));
+            }
+            credit_total = credit_total.checked_add(*atoms).ok_or(LedgerError::Capacity)?;
+        }
+        for ((handle, amount, serial, blinding), output) in claims.iter().zip(claim_outputs) {
+            let entry = self.registry.get(handle).ok_or_else(|| LedgerError::Rewards("a reward claim names a handle that is not registered".into()))?;
+            let note = issuance::RewardOpening { role: issuance::RewardRole::Miner, capability: entry.capability.clone(), amount: *amount, serial: *serial, blinding: *blinding };
+            if note.commitment(self.params.chain_id, self.params.protocol_version).map_err(LedgerError::Rewards)? != *output {
+                return Err(LedgerError::Rewards("a reward claim's output is not the note of its opening".into()));
+            }
+        }
+        let account_stage = match &self.account_params {
+            Some(params) => {
+                let claimed: Vec<_> = claims.iter().map(|(handle, amount, _, _)| (*handle, *amount)).collect();
+                self.accounts.stage(params, height, &credits, &claimed).map_err(|e| LedgerError::Rewards(format!("reward accounts: {e:?}")))?
+            }
+            None => accounts::AccountStage::default(),
+        };
         // The ledger enforces the cap itself, whatever the policy reports: issued + reserved
         // staking budgets <= ISSUANCE_CAP (EpochSupplyState::new refuses otherwise).
         let open: Vec<_> = rolled.open_epochs().collect();
@@ -1509,7 +2111,7 @@ impl Ledger {
             }
             self.stage_attachment(tx, &statement, height, &mut registrations).map_err(reject)?;
             for n in &statement.input_nullifiers {
-                if self.nullifiers.contains(n) {
+                if self.spent(n)? {
                     return Err(reject(PaymentReject::NullifierSpent));
                 }
                 if !seen.insert(*n) {
@@ -1525,24 +2127,30 @@ impl Ledger {
             let context = self
                 .context_at(statement.anchor, tx.reference_height)
                 .ok_or(LedgerError::Internal("reference height above parent"))?;
-            let fact = proof_fact_suite(&tx.statement, &tx.proof, &context, tx.proof_suite);
+            let digests = &held.digest.payments[index];
+            let fact = proof_fact_suite(&digests.statement, &digests.proof, &context, tx.proof_suite);
             let known = self.proof_facts.contains(&fact);
             let verifier = self
                 .payment_verifier(statement.protocol_version, tx.proof_suite, height)
                 .ok_or_else(|| reject(PaymentReject::UnknownProofSuite))?;
             if !known {
-                verifier.verify(&tx.statement, &tx.proof, &context).map_err(|e| reject(PaymentReject::Proof(e)))?;
+                verifier
+                    .verify_hashed(&tx.statement, &tx.proof, (&digests.statement, &digests.proof), &context)
+                    .map_err(|e| reject(PaymentReject::Proof(e)))?;
                 self.proof_facts.insert(fact);
             }
             fees += u128::from(statement.native_fee.atomic());
             staged_nullifiers.extend_from_slice(&statement.input_nullifiers);
             outputs.extend(statement.outputs.iter().map(|o| (o.commitment, statement.protocol_version)));
         }
+        if let Some(capability) = self.miner_capability_in_full(&note_openings) {
+            self.registry.stage_miner(self.registry_params.as_ref(), self.params.chain_id, height, &capability, &mut registrations);
+        }
 
         // Stake section, in order, against the parent state plus everything staged before it.
         let mut stage = stake::StakeStage::new(supply);
-        for (index, tx) in block.stake.iter().enumerate() {
-            self.stage_stake_tx(height, tx, &mut stage, &mut seen).map_err(|reason| LedgerError::Stake { index, reason })?;
+        for (index, tx) in held.stake.iter().enumerate() {
+            self.stage_stake_tx(height, tx, Some(&held.digest.stake[index]), &mut stage, &mut seen).map_err(|reason| LedgerError::Stake { index, reason })?;
         }
         staged_nullifiers.extend_from_slice(&stage.nullifiers);
         fees = fees.checked_add(stage.fees).ok_or(LedgerError::Capacity)?;
@@ -1557,55 +2165,39 @@ impl Ledger {
         // Fees go to the miner: the miner note carries its share plus exactly these fees.
         let block_fees = u64::try_from(fees).map_err(|_| LedgerError::Capacity)?;
         self.rewards
-            .check_fees(&epoch_issue.budget(), block_fees, &reward_openings)
+            .check_fees_with_credits(&epoch_issue.budget(), block_fees, &reward_openings, credit_total)
             .map_err(LedgerError::Rewards)?;
 
         let mut notes = self.notes.clone();
         let mut origins = self.origins.clone();
+        // A claim's note is an ordinary leaf: its credits waited out the maturity as credits.
         let mut created: Vec<(Digest64, u32, OriginKindClaim)> = body
             .reward_outputs
             .iter()
-            .map(|c| (*c, self.params.protocol_version, OriginKindClaim::Reward))
+            .enumerate()
+            .map(|(i, c)| (*c, self.params.protocol_version, if i < reward_notes { OriginKindClaim::Reward } else { OriginKindClaim::Ordinary }))
             .collect();
         created.extend(outputs.into_iter().map(|(c, v)| (c, v, OriginKindClaim::Ordinary)));
         created.extend(stage.leaves.iter().copied());
         // Duplicate-commitment rule: no leaf may already be in the tree or repeat in the block.
         let mut fresh: HashSet<Digest64> = HashSet::with_capacity(created.len());
         for (c, _, _) in &created {
-            if self.commitments.contains(c) || !fresh.insert(*c) {
+            if self.committed(c)? || !fresh.insert(*c) {
                 return Err(LedgerError::DuplicateCommitment(*c));
             }
         }
-        for chunk in created.chunks(MAX_FRONTIER_BATCH) {
-            let commitments: Vec<Digest64> = chunk.iter().map(|(c, _, _)| *c).collect();
-            notes.append_batch(&commitments).map_err(|_| LedgerError::Capacity)?;
-            let records: Vec<OriginRecord> = chunk
-                .iter()
-                .map(|(c, version, kind)| {
-                    OriginRecord::new(
-                        self.params.chain_id,
-                        *c,
-                        self.note_version,
-                        *version,
-                        self.params.validation_tag,
-                        height,
-                        *kind,
-                    )
-                })
-                .collect();
-            origins.append_batch(&records).map_err(|_| LedgerError::Capacity)?;
-        }
+        self.append_leaves(&mut notes, &mut origins, height, &created)?;
 
         // Publish: one in-memory transition.
-        let previous = &self.chain[self.chain.len() - 1];
+        let previous = self.tip_entry();
         let mut acc_fields: Vec<Vec<u8>> = vec![previous.nullifier_acc.to_vec(), height.to_be_bytes().to_vec()];
         acc_fields.extend(staged_nullifiers.iter().map(|n| n.to_vec()));
         let acc_refs: Vec<&[u8]> = acc_fields.iter().map(Vec::as_slice).collect();
-        let stake_acc = if block.stake.is_empty() {
+        let stake_acc = if held.stake.is_empty() {
             previous.stake_acc
         } else {
             let mut fields: Vec<Vec<u8>> = vec![previous.stake_acc.to_vec(), height.to_be_bytes().to_vec()];
-            for tx in &block.stake {
+            for tx in &held.stake {
                 fields.push(vec![tx.kind as u8]);
                 fields.push(Sha3_512::digest(&tx.statement).to_vec());
                 fields.push(tx.reference_height.to_be_bytes().to_vec());
@@ -1626,40 +2218,50 @@ impl Ledger {
         };
         // The only fallible publish step (a full tree) comes first, so a failure changes nothing.
         let registry_undo = self.registry.apply(height, registrations).map_err(LedgerError::Internal)?;
+        let accounts_undo = match &self.account_params {
+            Some(params) => self.accounts.apply(params, height, account_stage),
+            None => self.accounts.apply(&accounts::RewardAccountParams { maturity_blocks: u64::MAX }, height, account_stage),
+        };
         let finality_stage = std::mem::take(&mut stage.finality);
         let governance_undo = self.gov.apply(height, std::mem::take(&mut stage.governance));
         let stake_undo = self.stake.apply(stake::StakeStage { leaves: vec![], ..stage });
         let finality_undo = self.fin.apply(finality_stage);
         self.fin.set_heights(&finality_undo, height);
+        let before = (std::mem::replace(&mut self.notes, notes), std::mem::replace(&mut self.origins, origins));
         let undo = Undo {
-            notes: std::mem::replace(&mut self.notes, notes),
-            origins: std::mem::replace(&mut self.origins, origins),
+            frontiers: (self.undo.is_empty() || height % UNDO_FRONTIER_EVERY == 0).then(|| Box::new(before)),
             nullifiers: staged_nullifiers.clone(),
-            created: created.iter().map(|(c, _, _)| *c).collect(),
+            created,
             stake: stake_undo,
             finality: finality_undo,
             registry: registry_undo,
             governance: governance_undo,
+            accounts: accounts_undo,
         };
         self.nullifiers.extend(staged_nullifiers);
         self.commitments.extend(fresh);
-        self.undo.push(undo);
-        self.chain.push(entry);
+        self.undo.push_back(undo);
+        self.chain.push_back(entry);
         Ok(())
     }
 }
 
 /// SHA3-512 identity of a payment (statement, proof and reference height).
 pub fn payment_id(tx: &PaymentTx) -> Digest64 {
+    payment_id_from_digests(&Sha3_512::digest(&tx.statement).into(), &Sha3_512::digest(&tx.proof).into(), tx.reference_height, tx.proof_suite)
+}
+
+/// `payment_id` from the SHA3-512 digests of the statement and of the proof.
+pub fn payment_id_from_digests(statement: &Digest64, proof: &Digest64, reference_height: u64, proof_suite: u16) -> Digest64 {
     let mut h = Sha3_512::new();
     h.update(b"z0.node.payment-id.v2");
-    h.update(Sha3_512::digest(&tx.statement));
-    h.update(Sha3_512::digest(&tx.proof));
-    h.update(tx.reference_height.to_be_bytes());
+    h.update(statement);
+    h.update(proof);
+    h.update(reference_height.to_be_bytes());
     // the default suite keeps the pre-suite id
-    if tx.proof_suite != DEFAULT_PROOF_SUITE {
+    if proof_suite != DEFAULT_PROOF_SUITE {
         h.update(b"suite");
-        h.update(tx.proof_suite.to_be_bytes());
+        h.update(proof_suite.to_be_bytes());
     }
     h.finalize().into()
 }
@@ -1672,6 +2274,71 @@ pub fn block_id(parent: &BlockId, height: u64, body: &BlockBody) -> BlockId {
 /// As `block_id`, with a stake section. A block without stake transactions has exactly the
 /// `block_id` it had before staking existed; a stake section appends its own fields.
 pub fn block_id_full(parent: &BlockId, height: u64, body: &BlockBody, stake: &[StakeTx]) -> BlockId {
+    block_id_of_digest(parent, height, &BodyDigest::of(body, stake))
+}
+
+/// What a block id and a body root bind of one payment or stake transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxDigest {
+    /// Stake kind byte; 0 for a payment.
+    pub kind: u8,
+    /// SHA3-512 of the canonical statement.
+    pub statement: Digest64,
+    /// SHA3-512 of the proof bytes.
+    pub proof: Digest64,
+    pub reference_height: u64,
+    pub suite: u16,
+}
+
+/// A block body as its identity binds it: the reward outputs in full, everything else by
+/// SHA3-512. Enough to recompute the block id and the header's body root without the
+/// proofs, so a client that holds a header can check the statements it was given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BodyDigest {
+    pub header_commitment: [u8; 64],
+    pub reward_outputs: Vec<Digest64>,
+    /// Digests of the reward openings in the encoding the block carries.
+    pub reward_openings: Vec<Digest64>,
+    pub payments: Vec<TxDigest>,
+    pub stake: Vec<TxDigest>,
+}
+
+impl BodyDigest {
+    pub fn of(body: &BlockBody, stake: &[StakeTx]) -> Self {
+        let digest = |bytes: &[u8]| -> Digest64 { Sha3_512::digest(bytes).into() };
+        Self {
+            header_commitment: body.header_commitment,
+            reward_outputs: body.reward_outputs.clone(),
+            reward_openings: body.reward_openings.iter().map(|o| digest(o)).collect(),
+            payments: body
+                .payments
+                .iter()
+                .map(|t| TxDigest { kind: 0, statement: digest(&t.statement), proof: digest(&t.proof), reference_height: t.reference_height, suite: t.proof_suite })
+                .collect(),
+            stake: stake
+                .iter()
+                .map(|t| TxDigest { kind: t.kind as u8, statement: digest(&t.statement), proof: digest(&t.proof), reference_height: t.reference_height, suite: t.proof_suite })
+                .collect(),
+        }
+    }
+
+    /// `(index, suite)` of the payments whose suite is not the default.
+    pub fn payment_suites(&self) -> Vec<(u32, u16)> {
+        Self::suites(&self.payments, DEFAULT_PROOF_SUITE)
+    }
+
+    /// `(index, suite)` of the stake transactions whose suite is not the default.
+    pub fn stake_suites(&self) -> Vec<(u32, u16)> {
+        Self::suites(&self.stake, stake::DEFAULT_STAKE_PROOF_SUITE)
+    }
+
+    fn suites(txs: &[TxDigest], default: u16) -> Vec<(u32, u16)> {
+        txs.iter().enumerate().filter(|(_, t)| t.suite != default).map(|(i, t)| (i as u32, t.suite)).collect()
+    }
+}
+
+/// `block_id_full` from the body's digest form.
+pub fn block_id_of_digest(parent: &BlockId, height: u64, body: &BodyDigest) -> BlockId {
     let mut fields: Vec<Vec<u8>> = vec![
         parent.to_vec(),
         height.to_be_bytes().to_vec(),
@@ -1681,25 +2348,25 @@ pub fn block_id_full(parent: &BlockId, height: u64, body: &BlockBody, stake: &[S
     fields.extend(body.reward_outputs.iter().map(|c| c.to_vec()));
     fields.push((body.payments.len() as u32).to_be_bytes().to_vec());
     for tx in &body.payments {
-        fields.push(Sha3_512::digest(&tx.statement).to_vec());
-        fields.push(Sha3_512::digest(&tx.proof).to_vec());
+        fields.push(tx.statement.to_vec());
+        fields.push(tx.proof.to_vec());
         fields.push(tx.reference_height.to_be_bytes().to_vec());
     }
     fields.push((body.reward_openings.len() as u32).to_be_bytes().to_vec());
-    fields.extend(body.reward_openings.iter().map(|o| Sha3_512::digest(o).to_vec()));
-    if !stake.is_empty() {
+    fields.extend(body.reward_openings.iter().map(|o| o.to_vec()));
+    if !body.stake.is_empty() {
         fields.push(b"stake.v1".to_vec());
-        fields.push((stake.len() as u32).to_be_bytes().to_vec());
-        for tx in stake {
-            fields.push(vec![tx.kind as u8]);
-            fields.push(Sha3_512::digest(&tx.statement).to_vec());
-            fields.push(Sha3_512::digest(&tx.proof).to_vec());
+        fields.push((body.stake.len() as u32).to_be_bytes().to_vec());
+        for tx in &body.stake {
+            fields.push(vec![tx.kind]);
+            fields.push(tx.statement.to_vec());
+            fields.push(tx.proof.to_vec());
             fields.push(tx.reference_height.to_be_bytes().to_vec());
         }
     }
     // Payment suites (AG-1): only payments of a non-default suite are listed, so a block whose
     // payments are all suite 1 has exactly the id it had before suites existed.
-    let suites = non_default_suites(&body.payments);
+    let suites = body.payment_suites();
     if !suites.is_empty() {
         fields.push(b"payment-suites.v1".to_vec());
         fields.push((suites.len() as u32).to_be_bytes().to_vec());
@@ -1709,7 +2376,7 @@ pub fn block_id_full(parent: &BlockId, height: u64, body: &BlockBody, stake: &[S
         }
     }
     // Stake proof suites (AG-1): the same rule for the stake section.
-    let stake_suites = stake::non_default_stake_suites(stake);
+    let stake_suites = body.stake_suites();
     if !stake_suites.is_empty() {
         fields.push(b"stake-suites.v1".to_vec());
         fields.push((stake_suites.len() as u32).to_be_bytes().to_vec());
@@ -1724,7 +2391,8 @@ pub fn block_id_full(parent: &BlockId, height: u64, body: &BlockBody, stake: &[S
 
 /// Proof-fact key including the suite (the default suite keeps the pre-suite key, so a proof
 /// verified under one suite is never taken as verified under another).
-fn proof_fact_suite(statement: &[u8], proof: &[u8], context: &TransportContext, suite: u16) -> Digest64 {
+/// Arguments: SHA3-512 of the statement and of the proof.
+fn proof_fact_suite(statement: &Digest64, proof: &Digest64, context: &TransportContext, suite: u16) -> Digest64 {
     let base = proof_fact(statement, proof, context);
     if suite == DEFAULT_PROOF_SUITE {
         base
@@ -1733,15 +2401,8 @@ fn proof_fact_suite(statement: &[u8], proof: &[u8], context: &TransportContext, 
     }
 }
 
-fn proof_fact(statement: &[u8], proof: &[u8], context: &TransportContext) -> Digest64 {
-    hash(
-        b"z0.ledger.proof-fact.v1",
-        &[
-            &Sha3_512::digest(statement),
-            &Sha3_512::digest(proof),
-            &encode_context(context),
-        ],
-    )
+fn proof_fact(statement: &Digest64, proof: &Digest64, context: &TransportContext) -> Digest64 {
+    hash(b"z0.ledger.proof-fact.v1", &[statement, proof, &encode_context(context)])
 }
 
 /// Canonical byte encoding of a `TransportContext` (used for proof-fact keys and test verifiers).

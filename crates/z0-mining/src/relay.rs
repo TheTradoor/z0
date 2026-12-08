@@ -10,21 +10,38 @@
 //! * `BranchRelay` is the per-z0-block view: which relayed headers are in this z0 branch's
 //!   history and the best (most-work, first-relayed on ties) tip of each chain. A header may be
 //!   relayed only on top of the checkpoint or a header already relayed in the same branch.
-//! * Per z0 block: the future-time limit against the z0 header time and `max_headers_per_block`.
+//! * Per z0 block: the future-time limit against the z0 header time and `max_headers_per_block`
+//!   for every block spacing the block is stamped after its parent (`work::relay_budget`).
 //!
-//! Not done: pruning below final checkpoints (d4).
+//! * The window (R2w): a relayed header lies less than `RELAY_WINDOW` below the highest
+//!   relayed header of its chain and less than that above the best tip. A view keeps the
+//!   hashes of one window; the store is cut below what any rule reads (`Chain::finalize`).
+//!
+//! Views of z0 blocks below the final one are released (`Chain::finalize`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::auxpow::{AuxPow, AuxPowError, PowHash, MAX_CHAIN_BRANCH, MAX_COINBASE_BRANCH, MAX_COINBASE_BYTES};
+use crate::auxpow::{AuxPow, AuxPowError, PowHash};
 use crate::big::U320;
+use crate::btc::{put_compact_size, Reader, Tx, TxForm, WireError};
 use crate::header::sha256d;
 use crate::registry::{AncestorInfo, AnchorChain, AnchorParams, DifficultyRule, HeaderFormat, AUXPOW_VERSION_FLAG, DOGE_AUX_CHAIN_ID};
 use crate::work::{median_time, work, FUTURE_LIMIT, MEDIAN_WINDOW};
 
-/// Upper bound on one relayed header (80 bytes plus a Dogecoin AuxPoW).
-pub const MAX_RELAY_HEADER_BYTES: usize = 80 + MAX_COINBASE_BYTES + 32 * (MAX_COINBASE_BRANCH + MAX_CHAIN_BRANCH) + 200;
+/// Upper bound on one relayed header. A Dogecoin block is at most 1,000,000 bytes with its
+/// header and AuxPoW, so every header Dogecoin accepts fits.
+pub const MAX_RELAY_HEADER_BYTES: usize = 1_000_000;
+
+/// R2w: a relayed header is less than this many blocks below the highest relayed header of
+/// its chain in the branch, and less than this many above the best tip.
+pub const RELAY_WINDOW: u64 = 2_880;
+/// A difficulty rule reads less than this many blocks below the parent.
+pub const RELAY_LOOKBACK: u64 = 20_000;
+/// No rule reads a header this far below the highest relayed header of the final block.
+pub const RELAY_STORE_DEPTH: u64 = 2 * RELAY_WINDOW + RELAY_LOOKBACK;
+/// The store is cut when its floor has risen by this much.
+const PRUNE_STEP: u64 = 1_024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RelayError {
@@ -44,6 +61,10 @@ pub enum RelayError {
     TimeNotAfterMedian,
     /// More than 7200 s after the z0 header time.
     TimeTooNew,
+    /// R2w: a window or more below the highest relayed header.
+    TooDeep,
+    /// R2w: a window or more above the best tip.
+    TooFarAhead,
     /// A rule needs an ancestor that is neither relayed nor in the checkpoint history.
     MissingAncestor(u64),
     /// Dogecoin: non-legacy header without Dogecoin's chain id.
@@ -55,6 +76,18 @@ pub enum RelayError {
     BadState,
     /// Quantus: the block number does not follow its parent's.
     BadHeight,
+}
+
+/// R2w for a header at `height`: `top` is the highest relayed height of its chain in the
+/// branch, `tip_height` the height of the best tip.
+pub fn check_window(top: u64, tip_height: u64, height: u64) -> Result<(), RelayError> {
+    if height + RELAY_WINDOW <= top {
+        return Err(RelayError::TooDeep);
+    }
+    if height >= tip_height + RELAY_WINDOW {
+        return Err(RelayError::TooFarAhead);
+    }
+    Ok(())
 }
 
 // ---------- compact targets (Bitcoin `nBits`) ----------
@@ -201,6 +234,9 @@ pub fn approx_nth_root(x: U320, n: u32) -> U320 {
 
 /// Parse a header in the chain's relay encoding.
 pub fn parse_header(format: HeaderFormat, bytes: &[u8]) -> Result<ParsedHeader, RelayError> {
+    if bytes.len() > MAX_RELAY_HEADER_BYTES {
+        return Err(RelayError::Encoding);
+    }
     match format {
         HeaderFormat::Bitcoin80(_) | HeaderFormat::DgbMultiAlgo { .. } => {
             let raw: [u8; 80] = bytes.try_into().map_err(|_| RelayError::Encoding)?;
@@ -214,7 +250,8 @@ pub fn parse_header(format: HeaderFormat, bytes: &[u8]) -> Result<ParsedHeader, 
                 (false, true) => {}
                 (true, false) => {
                     let (aux, used) = parse_namecoin_auxpow(rest).map_err(RelayError::AuxPow)?;
-                    if used != rest.len() {
+                    // hashBlock is neither hashed nor checked by Dogecoin: zero in this encoding.
+                    if used != rest.len() || rest[aux.coinbase_tx.len()..][..32] != [0u8; 32] {
                         return Err(RelayError::Encoding);
                     }
                     h.auxpow = Some(aux);
@@ -233,67 +270,25 @@ pub fn parse_header(format: HeaderFormat, bytes: &[u8]) -> Result<ParsedHeader, 
 
 /// Dogecoin/Namecoin AuxPoW in its native serialization (`CAuxPow`): the coinbase as a
 /// `CMerkleTx` (legacy transaction, block hash, merkle branch, index 0), the chain merkle
-/// branch and index, and the 80-byte parent header. Returns the z0 `AuxPow` and bytes used.
+/// branch and index, and the 80-byte parent header. Every CompactSize is in its shortest
+/// form; counts are bounded by the bytes present. Returns the z0 `AuxPow` and bytes used.
 pub fn parse_namecoin_auxpow(bytes: &[u8]) -> Result<(AuxPow, usize), AuxPowError> {
-    let mut at = 0usize;
-    let take = |at: &mut usize, n: usize| -> Result<&[u8], AuxPowError> {
-        let end = at.checked_add(n).ok_or(AuxPowError::Encoding)?;
-        let s = bytes.get(*at..end).ok_or(AuxPowError::Encoding)?;
-        *at = end;
-        Ok(s)
+    let wire = |e: WireError| match e {
+        WireError::Witness => AuxPowError::WitnessSerializedCoinbase,
+        _ => AuxPowError::Encoding,
     };
-    let compact = |at: &mut usize| -> Result<u64, AuxPowError> {
-        let first = take(at, 1)?[0];
-        Ok(match first {
-            0xfd => u16::from_le_bytes(take(at, 2)?.try_into().unwrap()) as u64,
-            0xfe => u32::from_le_bytes(take(at, 4)?.try_into().unwrap()) as u64,
-            0xff => u64::from_le_bytes(take(at, 8)?.try_into().unwrap()),
-            v => v as u64,
-        })
-    };
-    // Legacy transaction: version, inputs, outputs, locktime.
-    let tx_start = at;
-    take(&mut at, 4)?;
-    let n_in = compact(&mut at)?;
-    if n_in == 0 || n_in > 10_000 {
-        return Err(AuxPowError::WitnessSerializedCoinbase);
+    let mut r = Reader::new(bytes);
+    Tx::read(&mut r, TxForm::Legacy).map_err(wire)?;
+    let coinbase_tx = bytes[..r.position()].to_vec();
+    r.take(32).map_err(wire)?; // hashBlock
+    let coinbase_branch = r.hashes().map_err(wire)?;
+    if r.u32().map_err(wire)? != 0 {
+        return Err(AuxPowError::NotCoinbase);
     }
-    for _ in 0..n_in {
-        take(&mut at, 36)?;
-        let l = compact(&mut at)? as usize;
-        take(&mut at, l)?;
-        take(&mut at, 4)?;
-    }
-    let n_out = compact(&mut at)?;
-    if n_out > 10_000 {
-        return Err(AuxPowError::Limits);
-    }
-    for _ in 0..n_out {
-        take(&mut at, 8)?;
-        let l = compact(&mut at)? as usize;
-        take(&mut at, l)?;
-    }
-    take(&mut at, 4)?;
-    let coinbase_tx = bytes[tx_start..at].to_vec();
-    if coinbase_tx.len() > MAX_COINBASE_BYTES {
-        return Err(AuxPowError::Limits);
-    }
-    take(&mut at, 32)?; // hashBlock (unused)
-    let branch = |at: &mut usize, max: usize| -> Result<Vec<[u8; 32]>, AuxPowError> {
-        let n = compact(at)? as usize;
-        if n > max {
-            return Err(AuxPowError::Limits);
-        }
-        (0..n).map(|_| take(at, 32).map(|s| s.try_into().unwrap())).collect()
-    };
-    let coinbase_branch = branch(&mut at, MAX_COINBASE_BRANCH)?;
-    if take(&mut at, 4)? != [0u8; 4] {
-        return Err(AuxPowError::NotCoinbase); // nIndex must be 0
-    }
-    let chain_branch = branch(&mut at, MAX_CHAIN_BRANCH)?;
-    let chain_index = u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap());
-    let parent_header: [u8; 80] = take(&mut at, 80)?.try_into().unwrap();
-    Ok((AuxPow { coinbase_tx, coinbase_branch, chain_branch, chain_index, parent_header }, at))
+    let chain_branch = r.hashes().map_err(wire)?;
+    let chain_index = r.u32().map_err(wire)?;
+    let parent_header: [u8; 80] = r.array().map_err(wire)?;
+    Ok((AuxPow { coinbase_tx, coinbase_branch, chain_branch, chain_index, parent_header }, r.position()))
 }
 
 /// Inverse of `parse_namecoin_auxpow` (the pool's DOGE block serialization).
@@ -301,7 +296,7 @@ pub fn encode_namecoin_auxpow(a: &AuxPow, parent_block_hash: [u8; 32]) -> Vec<u8
     let mut out = a.coinbase_tx.clone();
     out.extend_from_slice(&parent_block_hash);
     let put_branch = |out: &mut Vec<u8>, b: &[[u8; 32]]| {
-        out.push(b.len() as u8);
+        put_compact_size(out, b.len() as u64);
         b.iter().for_each(|h| out.extend_from_slice(h));
     };
     put_branch(&mut out, &a.coinbase_branch);
@@ -310,6 +305,24 @@ pub fn encode_namecoin_auxpow(a: &AuxPow, parent_block_hash: [u8; 32]) -> Vec<u8
     out.extend_from_slice(&a.chain_index.to_le_bytes());
     out.extend_from_slice(&a.parent_header);
     out
+}
+
+/// A header as its chain's node serialises it, in the relay encoding. A Dogecoin node hands
+/// out an AuxPoW coinbase in segwit serialization when it received it so, and whatever the
+/// miner put in hashBlock; the relay encoding has the legacy form (same txid, merkle root and
+/// header hash) and a zero hashBlock. Header feeds call this first.
+pub fn canonical_header(format: HeaderFormat, bytes: &[u8]) -> Result<Vec<u8>, RelayError> {
+    if format != HeaderFormat::DogeAuxPow || bytes.len() <= 80 {
+        return Ok(bytes.to_vec());
+    }
+    let mut r = Reader::new(&bytes[80..]);
+    let tx = Tx::read(&mut r, TxForm::Dogecoin).map_err(|_| RelayError::Encoding)?;
+    r.take(32).map_err(|_| RelayError::Encoding)?;
+    let mut out = bytes[..80].to_vec();
+    out.extend_from_slice(&tx.legacy_bytes());
+    out.extend_from_slice(&[0u8; 32]);
+    out.extend_from_slice(&bytes[80 + r.position()..]);
+    Ok(out)
 }
 
 // ---------- the store ----------
@@ -337,6 +350,8 @@ impl RelayNode {
 #[derive(Clone, Debug, Default)]
 pub struct RelayStore {
     nodes: HashMap<(u8, [u8; 32]), RelayNode>,
+    /// Height below which a chain's headers were dropped.
+    floors: HashMap<u8, u64>,
 }
 
 impl RelayStore {
@@ -370,6 +385,22 @@ impl RelayStore {
 
     pub fn get(&self, chain: u8, hash: &[u8; 32]) -> Option<&RelayNode> {
         self.nodes.get(&(chain, *hash))
+    }
+
+    /// Headers held, checkpoints included.
+    pub fn count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Drop the headers of `chain` that no rule reads again once `top` is the highest relayed
+    /// height in the final block's view. The checkpoint stays.
+    pub fn prune(&mut self, chain: u8, checkpoint: &[u8; 32], top: u64) {
+        let floor = top.saturating_sub(RELAY_STORE_DEPTH);
+        if floor < self.floors.get(&chain).copied().unwrap_or(0) + PRUNE_STEP {
+            return;
+        }
+        self.floors.insert(chain, floor);
+        self.nodes.retain(|(id, hash), n| *id != chain || n.height >= floor || hash == checkpoint);
     }
 
     /// Visit `from` and its ancestors, newest first: relayed headers down to the checkpoint,
@@ -510,6 +541,10 @@ impl RelayStore {
         let first_h = last.height.checked_sub(NUM_ALGOS * m.averaging_interval).ok_or(RelayError::MissingAncestor(0))?;
         let mut prev_algo = None;
         self.walk(chain, prev, |a| {
+            // The search ends here on every node, whatever it still stores.
+            if a.height + RELAY_LOOKBACK <= last.height {
+                return false;
+            }
             if DgbAlgo::from_version(a.version) == Some(algo) {
                 prev_algo = Some(a);
                 return false;
@@ -688,7 +723,7 @@ pub fn check_header_pow(format: HeaderFormat, h: &ParsedHeader, target: &U320) -
             }
             match &h.auxpow {
                 None => meets(PowHash::Scrypt.hash(&h.raw)),
-                Some(a) => a.check_with(&h.hash, DOGE_AUX_CHAIN_ID, target, PowHash::Scrypt).map_err(|e| match e {
+                Some(a) => a.check_native(&h.hash, DOGE_AUX_CHAIN_ID, target, PowHash::Scrypt).map_err(|e| match e {
                     AuxPowError::InsufficientWork => RelayError::InsufficientWork,
                     e => RelayError::AuxPow(e),
                 }),
@@ -758,27 +793,28 @@ const MAX_LAYERS: u32 = 32;
 #[derive(Debug)]
 struct Layer {
     parent: Option<Arc<Layer>>,
-    added: HashSet<(u8, [u8; 32])>,
+    /// Relayed hashes with their heights.
+    added: HashMap<(u8, [u8; 32]), u64>,
     depth: u32,
 }
 
 impl Layer {
-    fn contains(&self, key: &(u8, [u8; 32])) -> bool {
+    fn get(&self, key: &(u8, [u8; 32])) -> Option<u64> {
         let mut l = self;
         loop {
-            if l.added.contains(key) {
-                return true;
+            if let Some(height) = l.added.get(key) {
+                return Some(*height);
             }
             match &l.parent {
                 Some(p) => l = p,
-                None => return false,
+                None => return None,
             }
         }
     }
 
-    fn all(&self) -> HashSet<(u8, [u8; 32])> {
+    fn all(&self) -> HashMap<(u8, [u8; 32]), u64> {
         let mut out = self.parent.as_ref().map(|p| p.all()).unwrap_or_default();
-        out.extend(self.added.iter().copied());
+        out.extend(self.added.iter().map(|(k, h)| (*k, *h)));
         out
     }
 }
@@ -788,6 +824,8 @@ impl Layer {
 pub struct BranchRelay {
     /// Best tip per registry entry (same order as `AnchorParams::chains`).
     tips: Vec<[u8; 32]>,
+    /// Highest relayed height per chain id.
+    tops: Vec<(u8, u64)>,
     set: Arc<Layer>,
 }
 
@@ -795,13 +833,41 @@ impl BranchRelay {
     pub fn genesis(params: &AnchorParams) -> Self {
         Self {
             tips: params.chains.iter().map(|c| c.checkpoint.hash).collect(),
-            set: Arc::new(Layer { parent: None, added: HashSet::new(), depth: 0 }),
+            tops: params.chains.iter().map(|c| (c.id, c.checkpoint.height)).collect(),
+            set: Arc::new(Layer { parent: None, added: HashMap::new(), depth: 0 }),
         }
     }
 
-    /// Relayed in this branch, or the chain's checkpoint.
+    /// Entries of this view's layers not yet in `seen` (views share layers).
+    pub fn count_entries(&self, seen: &mut HashSet<usize>) -> usize {
+        let mut n = 0;
+        let mut cursor = Some(&self.set);
+        while let Some(layer) = cursor {
+            if !seen.insert(Arc::as_ptr(layer) as usize) {
+                break;
+            }
+            n += layer.added.len();
+            cursor = layer.parent.as_ref();
+        }
+        n
+    }
+
+    /// Relayed in this branch and inside the window, or the chain's checkpoint.
     pub fn contains(&self, chain: &AnchorChain, hash: &[u8; 32]) -> bool {
-        *hash == chain.checkpoint.hash || self.set.contains(&(chain.id, *hash))
+        self.height_of(chain, hash).is_some()
+    }
+
+    /// Height of a header `contains` holds for.
+    pub fn height_of(&self, chain: &AnchorChain, hash: &[u8; 32]) -> Option<u64> {
+        if *hash == chain.checkpoint.hash {
+            return Some(chain.checkpoint.height);
+        }
+        self.set.get(&(chain.id, *hash)).filter(|h| h + RELAY_WINDOW >= self.top(chain))
+    }
+
+    /// Highest relayed height of `chain` in this branch; its checkpoint height before the first.
+    pub fn top(&self, chain: &AnchorChain) -> u64 {
+        self.tops.iter().find(|t| t.0 == chain.id).map_or(chain.checkpoint.height, |t| t.1)
     }
 
     /// Best relayed tip of registry entry `index` (`chain`): its checkpoint until relayed, also
@@ -810,23 +876,31 @@ impl BranchRelay {
         self.tips.get(index).copied().unwrap_or(chain.checkpoint.hash)
     }
 
-    /// Apply the relay section of a z0 block at `z0_height` with header time `z0_time`.
+    /// Apply the relay section of a z0 block at `z0_height` with header time `z0_time`. A
+    /// batch may hold `budget` times the chain's per-block limit (`work::relay_budget`).
     pub fn apply(
         &self,
         params: &AnchorParams,
         store: &mut RelayStore,
         z0_height: u64,
         z0_time: u64,
+        budget: u32,
         batches: &[RelayBatch],
     ) -> Result<Self, RelayError> {
         if batches.is_empty() {
             return Ok(self.clone());
         }
-        let mut added: HashSet<(u8, [u8; 32])> = HashSet::new();
+        let mut added: HashMap<(u8, [u8; 32]), u64> = HashMap::new();
         let mut tips = self.tips.clone();
+        let mut tops = self.tops.clone();
         // Entries added by registry updates start at their checkpoint.
         for c in params.chains.iter().skip(tips.len()) {
             tips.push(c.checkpoint.hash);
+        }
+        for c in &params.chains {
+            if tops.iter().all(|t| t.0 != c.id) {
+                tops.push((c.id, c.checkpoint.height));
+            }
         }
         let mut seen_chains = HashSet::new();
         for batch in batches {
@@ -841,42 +915,54 @@ impl BranchRelay {
             if let Some(why) = chain.unimplemented() {
                 return Err(RelayError::NotImplemented(why));
             }
-            if batch.headers.len() > chain.max_headers_per_block as usize {
+            if batch.headers.len() > chain.max_headers_per_block as usize * budget as usize {
                 return Err(RelayError::TooManyHeaders(batch.chain));
             }
+            let slot = tops.iter().position(|t| t.0 == chain.id).expect("every entry has a top");
+            // The window keeps the tip above the store's floor; a view left behind by
+            // finality may have lost it.
+            let mut best = store.get(chain.id, &tips[index]).map(|n| (n.height, n.work)).ok_or(RelayError::TooDeep)?;
             for raw in &batch.headers {
                 let h = parse_header(chain.format, raw)?;
                 let key = (chain.id, h.hash);
-                if self.contains(chain, &h.hash) || added.contains(&key) {
+                if self.contains(chain, &h.hash) || added.contains_key(&key) {
                     return Err(RelayError::Duplicate);
                 }
-                if !(self.contains(chain, &h.prev) || added.contains(&(chain.id, h.prev))) {
-                    return Err(RelayError::UnknownPrev);
-                }
+                // The height comes from the view alone. A parent below the window may still be
+                // held until the layers are flattened; the window refuses its child either way.
+                let parent = if h.prev == chain.checkpoint.hash {
+                    Some(chain.checkpoint.height)
+                } else {
+                    added.get(&(chain.id, h.prev)).copied().or_else(|| self.set.get(&(chain.id, h.prev)))
+                };
+                let height = parent.ok_or(RelayError::UnknownPrev)? + 1;
+                check_window(tops[slot].1, best.0, height)?;
                 if h.time > z0_time.saturating_add(FUTURE_LIMIT) {
                     return Err(RelayError::TimeTooNew);
                 }
                 store.validate_insert(chain, &h, raw)?;
+                let (time, work) = store.get(chain.id, &h.hash).map(|n| (n.time, n.work)).expect("just inserted");
                 // Quantus headers learn their time from their proof.
-                if store.get(chain.id, &h.hash).expect("just inserted").time > z0_time.saturating_add(FUTURE_LIMIT) {
+                if time > z0_time.saturating_add(FUTURE_LIMIT) {
                     return Err(RelayError::TimeTooNew);
                 }
-                added.insert(key);
-                let new = store.get(chain.id, &h.hash).expect("just inserted").work;
-                let best = store.get(chain.id, &tips[index]).expect("tips are stored").work;
-                if new > best {
+                added.insert(key, height);
+                tops[slot].1 = tops[slot].1.max(height);
+                if work > best.1 {
                     tips[index] = h.hash;
+                    best = (height, work);
                 }
             }
         }
         let set = if self.set.depth + 1 >= MAX_LAYERS {
             let mut all = self.set.all();
             all.extend(added);
+            all.retain(|(id, _), height| tops.iter().all(|t| t.0 != *id || *height + RELAY_WINDOW >= t.1));
             Arc::new(Layer { parent: None, added: all, depth: 0 })
         } else {
             Arc::new(Layer { parent: Some(self.set.clone()), added, depth: self.set.depth + 1 })
         };
-        Ok(Self { tips, set })
+        Ok(Self { tips, tops, set })
     }
 
     /// Blocks `hash` is below the best tip of entry `index` if it is on the best branch within
@@ -896,3 +982,88 @@ impl BranchRelay {
         None
     }
 }
+z0_ledger::snap_struct!(RelayNode { prev, height, time, bits, version, work, next_difficulty });
+z0_ledger::snap_struct!(RelayStore { nodes, floors });
+
+/// Relay views for a checkpoint, each view and each shared layer written once.
+#[derive(Default)]
+pub struct RelayWriter {
+    layers: HashMap<*const Layer, u64>,
+    views: HashMap<*const BranchRelay, u64>,
+    out: Vec<u8>,
+}
+
+impl RelayWriter {
+    fn layer(&mut self, layer: &Arc<Layer>) -> u64 {
+        use z0_ledger::snap::Snap;
+        let mut todo = Vec::new();
+        let mut cursor = Some(layer);
+        while let Some(l) = cursor {
+            if self.layers.contains_key(&Arc::as_ptr(l)) {
+                break;
+            }
+            todo.push(l);
+            cursor = l.parent.as_ref();
+        }
+        for l in todo.into_iter().rev() {
+            let parent = l.parent.as_ref().map(|p| self.layers[&Arc::as_ptr(p)]);
+            0u8.put(&mut self.out);
+            parent.put(&mut self.out);
+            l.added.put(&mut self.out);
+            l.depth.put(&mut self.out);
+            let n = self.layers.len() as u64;
+            self.layers.insert(Arc::as_ptr(l), n);
+        }
+        self.layers[&Arc::as_ptr(layer)]
+    }
+
+    /// Index of `view` in the stream.
+    pub fn view(&mut self, view: &Arc<BranchRelay>) -> u64 {
+        use z0_ledger::snap::Snap;
+        if let Some(i) = self.views.get(&Arc::as_ptr(view)) {
+            return *i;
+        }
+        let set = self.layer(&view.set);
+        1u8.put(&mut self.out);
+        view.tips.put(&mut self.out);
+        view.tops.put(&mut self.out);
+        set.put(&mut self.out);
+        let n = self.views.len() as u64;
+        self.views.insert(Arc::as_ptr(view), n);
+        n
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        self.out
+    }
+}
+
+/// The views of a [`RelayWriter`] stream, in order.
+pub fn read_views(bytes: &[u8]) -> Option<Vec<Arc<BranchRelay>>> {
+    use z0_ledger::snap::{Reader, Snap};
+    let r = &mut Reader::new(bytes);
+    let mut layers: Vec<Arc<Layer>> = Vec::new();
+    let mut views = Vec::new();
+    while !r.is_done() {
+        match u8::take(r)? {
+            0 => {
+                let parent = match <Option<u64> as Snap>::take(r)? {
+                    Some(i) => Some(layers.get(usize::try_from(i).ok()?)?.clone()),
+                    None => None,
+                };
+                let added = Snap::take(r)?;
+                let depth = u32::take(r)?;
+                layers.push(Arc::new(Layer { parent, added, depth }));
+            }
+            1 => {
+                let tips = Snap::take(r)?;
+                let tops = Snap::take(r)?;
+                let set = layers.get(usize::try_from(u64::take(r)?).ok()?)?.clone();
+                views.push(Arc::new(BranchRelay { tips, tops, set }));
+            }
+            _ => return None,
+        }
+    }
+    Some(views)
+}
+

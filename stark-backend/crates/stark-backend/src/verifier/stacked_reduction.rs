@@ -11,7 +11,7 @@ use crate::{
         eval_eq_mle, eval_eq_prism, eval_in_uni, eval_rot_kernel_prism, horner_eval,
         interpolate_quadratic_at_012,
     },
-    proof::{column_openings_by_rot, StackingProof},
+    proof::{column_openings_by_rot_cols, StackingProof},
     prover::stacked_pcs::StackedLayout,
     FiatShamirTranscript, StarkProtocolConfig,
 };
@@ -32,7 +32,7 @@ pub fn verify_stacked_reduction<SC: StarkProtocolConfig, TS: FiatShamirTranscrip
     transcript: &mut TS,
     proof: &StackingProof<SC>,
     layouts: &[StackedLayout],
-    need_rot_per_commit: &[Vec<bool>],
+    rot_per_commit: &[Vec<Vec<bool>>],
     l_skip: usize,
     n_stack: usize,
     column_openings: &Vec<Vec<Vec<SC::EF>>>,
@@ -46,7 +46,7 @@ where
         transcript,
         proof,
         layouts,
-        need_rot_per_commit,
+        rot_per_commit,
         l_skip,
         n_stack,
         column_openings,
@@ -64,7 +64,7 @@ pub(crate) fn verify_stacked_reduction_with<SC: StarkProtocolConfig, TS: FiatSha
     transcript: &mut TS,
     proof: &StackingProof<SC>,
     layouts: &[StackedLayout],
-    need_rot_per_commit: &[Vec<bool>],
+    rot_per_commit: &[Vec<Vec<bool>>],
     l_skip: usize,
     n_stack: usize,
     column_openings: &Vec<Vec<Vec<SC::EF>>>,
@@ -93,22 +93,22 @@ where
     let omega_order = omega_shift_pows.len();
     let omega_order_f = SC::F::from_usize(omega_order);
 
-    // layouts and need_rot_per_commit both have length equal to the number of commitments
-    debug_assert_eq!(layouts.len(), need_rot_per_commit.len());
+    // layouts and rot_per_commit both have length equal to the number of commitments; a column
+    // has a rotated claim exactly when its flag is set
+    debug_assert_eq!(layouts.len(), rot_per_commit.len());
     let mut lambda_idx = 0usize;
     let lambda_indices_per_layout: Vec<Vec<(usize, bool)>> = layouts
         .iter()
         .enumerate()
         .map(|(commit_idx, layout)| {
-            let need_rot_for_commit = &need_rot_per_commit[commit_idx];
-            // This is true by construction of need_rot_for_commit:
-            debug_assert_eq!(need_rot_for_commit.len(), layout.mat_starts.len());
+            let rot_for_commit = &rot_per_commit[commit_idx];
+            debug_assert_eq!(rot_for_commit.len(), layout.mat_starts.len());
             layout
                 .sorted_cols
                 .iter()
-                .map(|&(mat_idx, _col_idx, _slice)| {
+                .map(|&(mat_idx, col_idx, _slice)| {
                     lambda_idx += 1;
-                    (lambda_idx - 1, need_rot_for_commit[mat_idx])
+                    (lambda_idx - 1, rot_for_commit[mat_idx][col_idx])
                 })
                 .collect_vec()
         })
@@ -116,12 +116,12 @@ where
     // t_claims_len = w_{\Scr T, stack} from the paper
     let t_claims_len = lambda_idx;
     let mut t_claims = Vec::with_capacity(t_claims_len);
+    let claims = |cols: &[SC::EF], rot: &[bool]| column_openings_by_rot_cols(cols, rot).expect("proof shape");
 
     // Proof shape asserts that column_openings.len() == num_traces and each parts.len() ==
     // vk.num_parts() common main columns (commit 0)
     for (trace_idx, parts) in column_openings.iter().enumerate() {
-        let need_rot = need_rot_per_commit[0][trace_idx];
-        t_claims.extend(column_openings_by_rot(&parts[0], need_rot));
+        t_claims.extend(claims(&parts[0], &rot_per_commit[0][trace_idx]));
     }
 
     // preprocessed and cached columns (commits 1..)
@@ -131,8 +131,7 @@ where
         let mut commit_idx = 1usize;
         for parts in column_openings {
             for cols in parts.iter().skip(1) {
-                let need_rot = need_rot_per_commit[commit_idx][0];
-                t_claims.extend(column_openings_by_rot(cols, need_rot));
+                t_claims.extend(claims(cols, &rot_per_commit[commit_idx][0]));
                 commit_idx += 1;
             }
         }
@@ -148,8 +147,7 @@ where
             let mut mat = 0usize;
             for (parts, &prep) in column_openings.iter().zip(has_prep) {
                 if prep {
-                    let need_rot = need_rot_per_commit[1][mat];
-                    t_claims.extend(column_openings_by_rot(&parts[1], need_rot));
+                    t_claims.extend(claims(&parts[1], &rot_per_commit[1][mat]));
                     mat += 1;
                 }
             }
@@ -157,8 +155,7 @@ where
         }
         for (parts, &prep) in column_openings.iter().zip(has_prep) {
             for cols in parts.iter().skip(1 + usize::from(prep)) {
-                let need_rot = need_rot_per_commit[commit_idx][0];
-                t_claims.extend(column_openings_by_rot(cols, need_rot));
+                t_claims.extend(claims(cols, &rot_per_commit[commit_idx][0]));
                 commit_idx += 1;
             }
         }

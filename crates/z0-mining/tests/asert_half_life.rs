@@ -27,6 +27,7 @@ fn params(half_life: u64) -> WorkParams {
         block_spacing: 30,
         half_life,
         future_limit: z0_mining::work::FUTURE_LIMIT,
+        family_min_spacing: 0,
         treasury: TreasuryParams::dev(),
     }
 }
@@ -56,7 +57,6 @@ impl Rng {
 
 struct Sim {
     p: WorkParams,
-    height: u64,
     /// Real time of the parent.
     time: f64,
     states: Vec<FamilyState>,
@@ -74,9 +74,8 @@ impl Sim {
     fn new(half_life: u64, seed: u64) -> Self {
         Sim {
             p: params(half_life),
-            height: 0,
             time: GENESIS as f64,
-            states: vec![FamilyState::default(); 3],
+            states: vec![FamilyState::genesis(GENESIS); 3],
             times: vec![GENESIS as f64],
             stamps: vec![GENESIS],
             cheat: None,
@@ -101,17 +100,17 @@ impl Sim {
                 pick -= s;
                 fam = i;
             }
-            let spacing = family_spacing_at(&self.p, &self.states, self.height, fam);
-            self.states[fam] = self.states[fam].after_block(self.height, parent_stamp, spacing);
+            let spacing = family_spacing_at(&self.p, &self.states, parent_stamp, fam);
             self.time += dt;
-            self.height += 1;
             self.count[fam] += 1;
             let ahead = match self.cheat {
                 Some((f, a)) if f == fam => a,
                 _ => 0,
             };
             let past = &self.stamps[self.stamps.len().saturating_sub(MEDIAN_WINDOW)..];
-            self.stamps.push((self.time as u64 + ahead).max(median_time(past) + 1));
+            let stamp = (self.time as u64 + ahead).max(median_time(past) + 1);
+            self.states[fam] = self.states[fam].after_block(&self.p, parent_stamp, stamp, spacing);
+            self.stamps.push(stamp);
             self.times.push(self.time);
         }
     }
@@ -206,21 +205,21 @@ fn forward_stamping(half_life: u64, ahead: u64) -> (f64, f64) {
 #[test]
 #[ignore = "report: cargo test --release --test asert_half_life -- --ignored --nocapture"]
 fn half_life_report() {
-    println!("half-life | 100-block avg std % (1/2/3 fam) | within +-10 % | 10x step: settle h, worst % | leave: worst % | return: settle h, worst % | start 10x slow: settle h | stamping +900 s: share %, spacing s | +7200 s: share %, spacing s");
-    for (name, h) in [("1 h", 3_600), ("6 h", 21_600), ("12 h", 43_200), ("2 d", 172_800)] {
+    println!("half-life | 100-block avg std % (1/2/3 fam) | within +-10 % | 10x step: settle h, worst % | leave: worst % | return: settle h, worst % | start 10x slow: settle h | stamping +300 s: share %, spacing s | +900 s: share %, spacing s | +7200 s: share %, spacing s");
+    for (name, h) in [("1 h", 3_600), ("2 h", 7_200), ("6 h", 21_600), ("12 h", 43_200), ("2 d", 172_800)] {
         let r = measure(h);
-        let (a, b) = (forward_stamping(h, 900), forward_stamping(h, 7_200));
+        let (a, b, c) = (forward_stamping(h, 300), forward_stamping(h, 900), forward_stamping(h, 7_200));
         println!(
-            "{name:>5} | {:.1} / {:.1} / {:.1} | {:.0} / {:.0} / {:.0} | {:.1}, {:.0} | {:.0} | {:.1}, {:.0} | {:.1} | {:.1}, {:.2} | {:.1}, {:.2}",
-            r.steady[0].0, r.steady[1].0, r.steady[2].0, r.steady[0].1, r.steady[1].1, r.steady[2].1, r.step_settle, r.step_worst, r.leave_worst, r.return_settle, r.return_worst, r.start_settle, a.0, a.1, b.0, b.1
+            "{name:>5} | {:.1} / {:.1} / {:.1} | {:.0} / {:.0} / {:.0} | {:.1}, {:.0} | {:.0} | {:.1}, {:.0} | {:.1} | {:.1}, {:.2} | {:.1}, {:.2} | {:.1}, {:.2}",
+            r.steady[0].0, r.steady[1].0, r.steady[2].0, r.steady[0].1, r.steady[1].1, r.steady[2].1, r.step_settle, r.step_worst, r.leave_worst, r.return_settle, r.return_worst, r.start_settle, a.0, a.1, b.0, b.1, c.0, c.1
         );
     }
 }
 
-/// The main and test values (6 h, 900 s) against the 2-day half-life the dev networks keep.
+/// The main and test values (1 h, 300 s) against the 2-day half-life the dev networks keep.
 /// Measured (release, these seeds) in the report: `half_life_report`.
 #[test]
-fn six_hours_keeps_the_average_and_settles_faster_than_two_days() {
+fn the_main_half_life_keeps_the_average_and_settles_faster_than_two_days() {
     let r = measure(z0_mining::work::MAINNET_HALF_LIFE);
     let slow = measure(172_800);
     for (i, (std, within)) in r.steady.iter().enumerate() {
@@ -230,7 +229,7 @@ fn six_hours_keeps_the_average_and_settles_faster_than_two_days() {
     assert!(r.step_settle < 30.0 && r.step_settle * 4.0 < slow.step_settle, "10x step settles in {:.1} h ({:.1} h at 2 d)", r.step_settle, slow.step_settle);
     assert!(r.return_settle < 30.0 && r.return_settle * 4.0 < slow.return_settle, "a returning family settles in {:.1} h ({:.1} h at 2 d)", r.return_settle, slow.return_settle);
     assert!(r.start_settle < 72.0 && r.start_settle * 4.0 < slow.start_settle, "a 10x wrong start settles in {:.1} h ({:.1} h at 2 d)", r.start_settle, slow.start_settle);
-    // Stamping 15 minutes ahead neither speeds the chain up nor wins a forward stamper more
+    // Stamping 5 minutes ahead neither speeds the chain up nor wins a forward stamper more
     // than a point of share.
     let (share, spacing) = forward_stamping(z0_mining::work::MAINNET_HALF_LIFE, z0_mining::work::MAINNET_FUTURE_LIMIT);
     assert!(share < 34.5 && (spacing - 30.0).abs() < 0.6, "forward stamping: share {share:.1}%, spacing {spacing:.2} s");

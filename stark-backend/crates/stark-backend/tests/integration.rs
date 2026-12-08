@@ -77,8 +77,7 @@ fn test_stacked_opening_reduction(log_trace_degree: usize) -> eyre::Result<()> {
         &common_main_pcs_data,
     )?;
 
-    let need_rot = pk.per_air[ctx.per_trace[0].0].vk.params.need_rot;
-    let need_rot_per_commit = vec![vec![need_rot]];
+    let need_rot_per_commit = vec![pk.per_air[ctx.per_trace[0].0].vk.rot_columns()[..1].to_vec()];
     let (stacking_proof, _) = prove_stacked_opening_reduction::<SC, _, _, _, StackedReductionCpu<SC>>(
         device,
         &mut default_duplex_sponge(),

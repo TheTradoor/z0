@@ -65,8 +65,8 @@ fn claim_amount_is_floor_of_pro_rata_share() {
 fn bond_creation_accepts_exact_inputs_into_one_bond() {
     let built = create(&CreateSpec::default());
     assert_eq!(built.check(), Ok(()));
-    assert_eq!(built.statement.activation_epoch(), Ok(ACTIVATION));
-    assert_eq!(built.statement.unlock_epoch(), Ok(UNLOCK));
+    assert_eq!(built.statement.activation_epoch(&StakeParams::DEV), Ok(ACTIVATION));
+    assert_eq!(built.statement.unlock_epoch(&StakeParams::DEV), Ok(UNLOCK));
     for term in TERM_MENU_EPOCHS {
         let spec = CreateSpec {
             term,
@@ -296,6 +296,7 @@ fn bond_exit_refuses_tampering() {
             accepted_anchors: &anchors,
             spent_nullifiers: &spent,
             slashed_exit_tags: &BTreeSet::new(),
+            params: StakeParams::DEV,
         },
     );
     assert_eq!(result, Err(StakeError::AlreadySpent));

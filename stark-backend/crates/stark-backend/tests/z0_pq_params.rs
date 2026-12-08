@@ -1,4 +1,4 @@
-//! z0 fork: parameter exploration for the PQ128 target (docs/zk-engine-plan.md, section 4).
+//! z0 fork: parameter exploration for the PQ128 target.
 //!
 //! Runs the upstream soundness calculator (proven round-by-round bounds, unique decoding, NO
 //! grinding credit: every `*_pow_bits` is 0) for candidate challenge-field sizes and RBR targets.

@@ -26,13 +26,17 @@ pub struct NetworkParams {
     /// 2^bits (older files keep their exact rules).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_targets: Option<InitialTargets>,
-    /// ASERT half-life in seconds. Main and test: 43,200 (12 h). Absent = 172,800 (2 days,
+    /// ASERT half-life in seconds. Main and test: 600 (10 min). Absent = 172,800 (2 days,
     /// older files keep their exact rules).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asert_half_life: Option<u64>,
-    /// Seconds a header time may run ahead of local UTC. Main and test: 900. Absent = 7200.
+    /// Seconds a header time may run ahead of local UTC. Main and test: 300. Absent = 7200.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub future_limit: Option<u64>,
+    /// Minimum header-time distance in seconds between two blocks of one proof family, with
+    /// all families active. Main and test: 30. Absent = no minimum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family_min_spacing: Option<u64>,
     /// The network-wide Quantus rewards preimage (inner hash, hex) of the SOAP rule, which
     /// `getinfo` and `getregistry` show to QPoW miners. Main and test: the owner's treasury inner
     /// hash (`anchoring::QTC_TREASURY_INNER_HASH`). Absent = the dev value 7a..7a.
@@ -62,13 +66,13 @@ pub struct NetworkParams {
     /// Required: files without it predate the 60/30/10 issuance rule and need a network reset.
     #[serde(default)]
     pub development_capability: String,
-    /// Legacy OpenVM payment pins (suite 1). This z0d has no OpenVM verifier: present = it
-    /// refuses to start. Payments use `payment_suites`.
+    /// The old OpenVM pins of payment suite 1. No longer supported: z0d refuses to start when
+    /// they are present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payments: Option<PaymentPins>,
-    /// Payment proof suites. `payments` above is the legacy suite 1; every entry here has its own suite
-    /// id >= 2, activation and sunset heights, and pinned keys. Absent = only suite 1. A node
-    /// refuses to start if an entry needs a verifier it was built without.
+    /// Payment proof suites (AG-1; payment-air DESIGN 15). Every entry has its own suite
+    /// id >= 2, activation and sunset heights, and pinned keys. Absent = payments are refused.
+    /// A node refuses to start if an entry needs a verifier it was built without.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub payment_suites: Vec<PaymentSuitePins>,
     /// DEV ONLY, NOT PRIVATE: accept stake transactions verified by running the P1 native
@@ -76,12 +80,12 @@ pub struct NetworkParams {
     /// main and test). Absent/false = stake transactions are refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dev_stake_native: bool,
-    /// Legacy OpenVM stake pins (bond and stake guests). This z0d has no OpenVM verifier:
-    /// present = it refuses to start. See `crate::stake_verifier`.
+    /// The old OpenVM pins of stake suite 1. No longer supported: z0d refuses to start when
+    /// they are present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staking_proofs: Option<crate::stake_verifier::StakingProofPins>,
-    /// Further stake proof suites (AG-1; stake-air DESIGN 9). `staking_proofs` /
-    /// `dev_stake_native` above are suite 1; every entry here has its own suite id >= 2,
+    /// Further stake proof suites (AG-1; stake-air DESIGN 9). `dev_stake_native` above is
+    /// suite 1; every entry here has its own suite id >= 2,
     /// activation and sunset heights, and pinned keys (`sa2-v1`: stake-air). Absent = only
     /// suite 1. A node refuses to start if an entry needs a verifier it was built without.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -110,6 +114,14 @@ pub struct NetworkParams {
     /// `note_version` 3. Consensus: every node of a network must agree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<RegistryPins>,
+    /// Fee floor of payments (docs/payments.md). Absent = none. Needs `note_version` 3.
+    /// Consensus: every node of a network must agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_floor: Option<FeeFloorPins>,
+    /// Reward accounts (docs/issuance.md). Absent = none. Needs the registry and emission v2.
+    /// Consensus: every node of a network must agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reward_accounts: Option<RewardAccountPins>,
     /// Protocol activation table: each protocol version and the height it activates at.
     /// Absent = version 1 from genesis. Main and test use the profile's compiled table
     /// (`profile::rules::PROTOCOL_ACTIVATIONS`); a later release adds its entry there, announced
@@ -275,11 +287,40 @@ impl RegistryPins {
     }
 }
 
+/// network.json `fee_floor`: the rules of `z0_ledger::FeeFloor`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeeFloorPins {
+    /// Atoms per payment.
+    pub base: u64,
+    /// Atoms per input and per output.
+    pub per_item: u64,
+}
+
+impl FeeFloorPins {
+    pub fn params(&self) -> z0_ledger::FeeFloor {
+        z0_ledger::FeeFloor { base: self.base, per_item: self.per_item }
+    }
+}
+
+/// network.json `reward_accounts`: the rules of `z0_ledger::accounts::RewardAccountParams`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewardAccountPins {
+    /// Blocks before a credit can be claimed.
+    pub maturity_blocks: u64,
+}
+
+impl RewardAccountPins {
+    pub fn params(&self) -> z0_ledger::accounts::RewardAccountParams {
+        z0_ledger::accounts::RewardAccountParams { maturity_blocks: self.maturity_blocks }
+    }
+}
+
 /// network.json `finality`: the consensus parameters of `z0_ledger::finality::FinalityParams`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinalityPins {
     pub version: u32,
-    /// An epoch boundary (multiple of 1440).
+    /// The start of a key period in epoch 1 or later. On main and test it is the first epoch
+    /// boundary: checkpoints then start when the stake floor is met, not at a height.
     pub activation_height: u64,
     /// N: a checkpoint every N blocks (default 10).
     #[serde(default = "default_checkpoint_interval")]
@@ -302,6 +343,17 @@ pub struct FinalityPins {
     pub quorum_denominator: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deactivation_height: Option<u64>,
+    /// Stake floor `[num, den]`: checkpoints are justified only while the eligible stake is at
+    /// least this share of the issued supply. Absent = no floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_stake_share: Option<[u64; 2]>,
+    /// The floor also needs this many eligible bonds. Absent = no count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_stake_bonds: Option<u64>,
+    /// Registrations name their bond, and a proven double or surround vote forfeits it.
+    /// Absent = false (the session key is ejected, the bond is untouched).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bond_forfeit: bool,
 }
 
 fn default_checkpoint_interval() -> u64 {
@@ -343,6 +395,10 @@ impl FinalityPins {
             quorum_numerator: self.quorum_numerator,
             quorum_denominator: self.quorum_denominator,
             deactivation_height: self.deactivation_height,
+            stake_floor_numerator: self.min_stake_share.map_or(0, |s| s[0]),
+            stake_floor_denominator: self.min_stake_share.map_or(1, |s| s[1]),
+            stake_floor_bonds: self.min_stake_bonds.unwrap_or(0),
+            bond_forfeit: self.bond_forfeit,
         }
     }
 }
@@ -360,6 +416,9 @@ impl From<z0_ledger::finality::FinalityParams> for FinalityPins {
             quorum_numerator: p.quorum_numerator,
             quorum_denominator: p.quorum_denominator,
             deactivation_height: p.deactivation_height,
+            min_stake_share: (p.stake_floor_numerator != 0).then_some([p.stake_floor_numerator, p.stake_floor_denominator]),
+            min_stake_bonds: (p.stake_floor_bonds != 0).then_some(p.stake_floor_bonds),
+            bond_forfeit: p.bond_forfeit,
         }
     }
 }
@@ -398,10 +457,11 @@ pub struct PaymentSuitePins {
 pub const UPSTREAM_PARAMS_ID: &str = "upstream-100bit-ls20";
 
 /// The proof parameter set of the zero-knowledge suites: payment-air / stake-air `pqzk` on the z0
-/// fork (5b28f50: `zk` = PQ128 BabyBear^10 + hiding Merkle + masking, `shared-preprocessed`,
-/// `compact-proof`). Becomes `fork-pq128-zk-m5` with the fork's `coset-as-leaf` (new keys). A
-/// `pqzk` z0d checks at start that its linked builds report exactly this id.
-pub const PQZK_PARAMS_ID: &str = "fork-pq128-zk-m5pre";
+/// fork (`zk` = PQ128 BabyBear^10 + hiding Merkle + masking, `shared-preprocessed`,
+/// `compact-proof`, `packed-proof`), WHIR folding factor 2 (`-k2`), queries in the list-decoding
+/// regime at multiplicity 4 (`-list4`). A `pqzk` z0d checks at start that its linked builds
+/// report exactly this id.
+pub const PQZK_PARAMS_ID: &str = "fork-pq128-zk-m5pre-k2-list4";
 
 /// The parameter set a payment suite kind needs (`None`: unknown kind).
 pub fn payment_kind_params_id(kind: &str) -> Option<&'static str> {
@@ -436,9 +496,8 @@ impl PaymentSuitePins {
     }
 }
 
-/// Pins for the OpenVM payment verifier. They come ONLY from the operator's own
-/// reviewed build (pipeline/pinned_vk_sha3_512.hex and pipeline/pinned_exe_commit.json), never
-/// from the network, a peer or a prover.
+/// Pins of an OpenVM program (the old suite 1 verifiers). Parsed only so that a network.json
+/// that still has them is refused.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaymentPins {
     /// Path of the app verifying key (`app.vk`); relative paths are under the data directory.
@@ -473,11 +532,14 @@ impl NetworkParams {
             profile: None,
             note_version: None,
             registry: None,
+            fee_floor: None,
+            reward_accounts: None,
             protocol: None,
             governance: None,
             initial_targets: None,
             asert_half_life: None,
             future_limit: None,
+            family_min_spacing: None,
             quantus_rewards_preimage: None,
             aux_treasury_script: None,
         }
@@ -595,6 +657,7 @@ impl NetworkParams {
             .collect(),
             half_life: self.asert_half_life.unwrap_or(z0_mining::work::HALF_LIFE),
             future_limit: self.future_limit.unwrap_or(z0_mining::work::FUTURE_LIMIT),
+            family_min_spacing: self.family_min_spacing.unwrap_or(0),
             aux_chain_id: self.aux_chain_id,
             // 60 s on dev rules; 30 s (90 s per family) on mainnet rules.
             block_spacing: self.emission().block_target_seconds,

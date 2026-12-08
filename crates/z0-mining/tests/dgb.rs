@@ -13,7 +13,7 @@ use z0_mining::auxpow::{expected_chain_index, AuxPow, PowHash};
 use z0_mining::header::sha256d;
 use z0_mining::parents::{push_script_num, ProofFamily};
 use z0_mining::registry::*;
-use z0_mining::relay::{compact_to_target, DgbAlgo, RelayBatch, RelayError, RelayStore};
+use z0_mining::relay::{compact_to_target, DgbAlgo, RelayBatch, RelayError, RelayStore, RELAY_LOOKBACK};
 use z0_mining::treasury::TreasuryParams;
 use z0_mining::{AnchorError, Chain, ChainError, FamilyParams, Seal, Submitted, WorkParams, U320};
 use z0_relation::{Digest64, TransportContext};
@@ -130,6 +130,29 @@ fn multishield_v4_reproduces_200_real_bits() {
     assert!(matches!(RelayStore::new(&thin_params).prevalidate(&thin, &last), Err(RelayError::MissingAncestor(_))));
 }
 
+#[test]
+fn the_search_for_an_algorithm_ends_at_the_lookback() {
+    let hs = headers();
+    let mut entry = chain_entry(&hs, CP);
+    let cp = entry.checkpoint.clone();
+    let algo = DgbAlgo::ACTIVE.into_iter().find(|a| DgbAlgo::from_version(cp.version) != Some(*a)).unwrap();
+    let version = 0x2000_0000 | algo.version_bits();
+    // The real ancestors, all moved to another algorithm; one block of `algo` far below.
+    for a in &mut entry.checkpoint.history {
+        if DgbAlgo::from_version(a.version) == Some(algo) {
+            a.version = cp.version;
+        }
+    }
+    let bits_with = |height: u64| {
+        let mut e = entry.clone();
+        e.checkpoint.history.push(AncestorInfo { height, time: cp.time - 15 * (cp.height - height), bits: cp.bits, version });
+        let params = AnchorParams { chains: vec![e.clone()], required_from: 0, dev_qpow_unanchored: false };
+        RelayStore::new(&params).required_bits(&e, &cp.hash, version, None)
+    };
+    assert!(bits_with(cp.height - RELAY_LOOKBACK + 1).is_ok());
+    assert_eq!(bits_with(cp.height - RELAY_LOOKBACK), Err(RelayError::MissingAncestor(0)));
+}
+
 // ---------- a z0 seal anchored on the real DigiByte tip ----------
 
 struct AnyProof;
@@ -183,6 +206,7 @@ fn z0_seal_anchored_on_the_real_digibyte_tip() {
         block_spacing: z0_mining::work::SPACING,
         half_life: z0_mining::work::HALF_LIFE,
         future_limit: z0_mining::work::FUTURE_LIMIT,
+        family_min_spacing: 0,
         treasury: TreasuryParams::dev(),
     };
     let lp = ChainParams { chain_id: [0x36; 32], protocol_version: 1, validation_tag: [0x47; 32], anchor_window: 100, payment_window: 100 };

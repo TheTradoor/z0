@@ -156,9 +156,14 @@ fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletK
         // New subaddresses were found in the lookahead window (a restore from the phrase). The
         // earlier sync could not match reward notes paying them: rescan once from the birthday
         // with the completed address list (the second pass finds no new address).
+        // The rescan restores the payment notes found above from their kept openings, so the
+        // second pass finds only the rest: they count once, here.
         wallet.scan_mut().reset();
         crate::node::sync(wallet, rpc)?;
-        return receive_with(wallet, view, spend_keys, rpc);
+        let mut second = receive_with(wallet, view, spend_keys, rpc)?;
+        second.new_notes += report.new_notes;
+        second.received = second.received.saturating_add(report.received);
+        return Ok(second);
     }
 
     // Nullifiers of notes that have none yet: (commitment, nullifier, note height, unspent).

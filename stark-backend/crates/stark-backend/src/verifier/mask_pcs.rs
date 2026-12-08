@@ -148,7 +148,7 @@ pub fn verify_mask_pcs_opening<'a, SC: StarkProtocolConfig, TS: FiatShamirTransc
     let column_openings = vec![vec![
         proof.coefficient_claims[0].to_vec(), proof.coefficient_claims[1].to_vec(),
     ]];
-    let need_rot = vec![vec![false], vec![false]];
+    let need_rot = column_openings[0].iter().map(|c| vec![vec![false; c.len()]]).collect::<Vec<_>>();
     let mut prism_point = Vec::with_capacity(1 + geometry.n_high);
     prism_point.push(z);
     prism_point.extend_from_slice(&source.point()[geometry.l_skip..]);

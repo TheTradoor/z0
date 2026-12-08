@@ -190,6 +190,7 @@ where
                     public_values,
                     preprocessed_trace,
                     needs_next,
+                    rot: pk.vk.rot_columns(),
                     constraint_degree,
                 })
             })
@@ -727,14 +728,16 @@ where
                 let common_main = mat_evals
                     .pop()
                     .ok_or(LogupZerocheckError::MatEvalsPopNone)?;
+                // a rotation nothing reads on the next row is not sent
                 iter::once(&[common_main, common_main_rot] as &[_])
                     .chain(mat_evals.chunks_exact(2))
-                    .map(|pair| {
-                        zip(pair[0].columns(), pair[1].columns())
-                            .flat_map(|(claim, claim_rot)| {
+                    .zip(&helper.rot)
+                    .map(|(pair, rot)| {
+                        zip(zip(pair[0].columns(), pair[1].columns()), rot)
+                            .flat_map(|((claim, claim_rot), &r)| {
                                 debug_assert_eq!(claim.len(), 1);
                                 debug_assert_eq!(claim_rot.len(), 1);
-                                [claim[0], claim_rot[0]]
+                                iter::once(claim[0]).chain(r.then_some(claim_rot[0]))
                             })
                             .collect_vec()
                     })

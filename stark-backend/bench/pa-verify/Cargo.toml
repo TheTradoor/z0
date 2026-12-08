@@ -1,0 +1,45 @@
+# z0 fork, M5: builds payment-air's `verify_bench` (feature `pqzk`) against THIS fork's working
+# tree, to measure verifier changes on real payment proofs. payment-air is used read-only by
+# path; its own pqzk workspace (snapshot ../zk-backend-m4) is unaffected.
+#
+#   CARGO_TARGET_DIR=../../target cargo build --offline --release --manifest-path bench/pa-verify/Cargo.toml --example verify_bench
+[package]
+name = "pa-verify-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+members = []
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+payment-air = { path = "../../../circuits/payment-air", features = ["pqzk"] }
+openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk"] }
+openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "cpu-backend"] }
+openvm-cpu-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk"] }
+
+[dev-dependencies]
+tracing-subscriber = { version = "=0.3.20", default-features = false, features = ["fmt", "std", "env-filter"] }
+
+[[example]]
+name = "verify_bench"
+path = "../../../circuits/payment-air/examples/verify_bench.rs"
+
+[patch."https://github.com/openvm-org/stark-backend.git"]
+openvm-stark-backend = { path = "../../crates/stark-backend" }
+openvm-stark-sdk = { path = "../../crates/stark-sdk" }
+openvm-cpu-backend = { path = "../../crates/cpu-backend" }
+openvm-codec-derive = { path = "../../crates/stark-backend/codec-derive" }
+openvm-cuda-backend = { path = "../../crates/cuda-backend" }
+openvm-cuda-builder = { path = "../../crates/cuda-builder" }
+openvm-cuda-common = { path = "../../crates/cuda-common" }
+
+[patch.crates-io]
+p3-monty-31 = { path = "../../vendor/p3-monty-31" }
+p3-baby-bear = { path = "../../vendor/p3-baby-bear" }
+
+[profile.release]
+debug = 1

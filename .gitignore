@@ -1,4 +1,3 @@
 # Build output (cargo); never commit.
 /target/
 /target-*/
-/release-out/

@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::model::FAMILIES;
 
-pub const NAV: [(&str, &str); 7] = [("/", "Home"), ("/blocks", "Blocks"), ("/mining", "Mining"), ("/staking", "Staking"), ("/supply", "Supply"), ("/treasury", "Treasury"), ("/api", "API")];
+pub const NAV: [(&str, &str); 8] = [("/", "Home"), ("/blocks", "Blocks"), ("/mining", "Mining"), ("/staking", "Staking"), ("/supply", "Supply"), ("/treasury", "Treasury"), ("/pools", "Pools"), ("/api", "API")];
 
 const ATOMS: u64 = 100_000_000;
 
@@ -79,6 +79,9 @@ svg.chart .axis{stroke:var(--silver);stroke-width:1}
 .f0{fill:var(--c0);stroke:var(--c0)}.f1{fill:var(--c1);stroke:var(--c1)}.f2{fill:var(--c2);stroke:var(--c2)}.f3{fill:var(--c3);stroke:var(--c3)}.f4{fill:var(--c4);stroke:var(--c4)}
 .unk{fill:var(--line)}
 svg.chart polyline{fill:none;stroke-width:1.6;stroke-linejoin:round}
+.cw{position:relative}.hz{position:absolute;cursor:crosshair}.hz:hover{background:rgba(23,25,29,.05)}.hz .gd{position:absolute;top:0;bottom:0;width:1px;background:var(--steel);display:none}.hz:has(.gd):hover{background:none}.hz:hover .gd{display:block}
+.tc{display:none;position:absolute;top:0;z-index:5;pointer-events:none;background:var(--card);border:1px solid var(--silver);box-shadow:0 6px 18px rgba(23,25,29,.12);padding:9px 12px;font:12px/1.65 var(--monof);color:var(--text);white-space:nowrap;min-width:150px}.tc.r{left:calc(100% + 8px)}.tc.l{right:calc(100% + 8px)}.hz:hover .tc{display:block}
+.tc b{display:block;font-weight:600;color:var(--ink);margin-bottom:2px}.tc div{display:flex;align-items:center;gap:8px}.tc i{width:8px;height:8px;flex:none}.tc em{font-style:normal;margin-left:auto;padding-left:18px;color:var(--ink)}.tc .sum{border-top:1px solid var(--line);margin-top:3px;padding-top:3px}
 .legend{font-size:12px;color:var(--mute);display:flex;gap:8px 18px;flex-wrap:wrap;margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
 .legend i{display:inline-block;width:8px;height:8px;margin-right:6px}
 .b0{background:var(--c0)}.b1{background:var(--c1)}.b2{background:var(--c2)}.b3{background:var(--c3)}.b4{background:var(--c4)}
@@ -257,6 +260,10 @@ fn arr(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
 
+const OG_DESC: &str = "Blocks, payments, mining, staking and supply of the z0 network. Public facts only.";
+const OG_IMAGE: &str = "https://z0.network/assets/z0-og-explorer.png";
+const OG_ALT: &str = "z0 Explorer. Every block. Public facts only.";
+
 /// The document around a page body.
 pub fn layout(active: &str, title: &str, chrome: &Value, body: &str, refresh: bool) -> String {
     let mut nav = String::new();
@@ -265,14 +272,15 @@ pub fn layout(active: &str, title: &str, chrome: &Value, body: &str, refresh: bo
     }
     let profile = chrome["profile"].as_str().unwrap_or("dev");
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"theme-color\" content=\"#F5F5F6\">{refresh}<title>{title} &middot; z0 explorer</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"{FAVICON}\"><style>{CSS}</style></head><body>\
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"theme-color\" content=\"#F5F5F6\">{refresh}<title>{title}</title><meta name=\"description\" content=\"{OG_DESC}\"><meta property=\"og:type\" content=\"website\"><meta property=\"og:site_name\" content=\"z0\"><meta property=\"og:locale\" content=\"en_US\"><meta property=\"og:title\" content=\"z0 Explorer\"><meta property=\"og:description\" content=\"{OG_DESC}\"><meta property=\"og:image\" content=\"{OG_IMAGE}\"><meta property=\"og:image:type\" content=\"image/png\"><meta property=\"og:image:width\" content=\"1200\"><meta property=\"og:image:height\" content=\"630\"><meta property=\"og:image:alt\" content=\"{OG_ALT}\">\
+<meta name=\"twitter:card\" content=\"summary_large_image\"><meta name=\"twitter:site\" content=\"@z0network\"><meta name=\"twitter:title\" content=\"z0 Explorer\"><meta name=\"twitter:description\" content=\"{OG_DESC}\"><meta name=\"twitter:image\" content=\"{OG_IMAGE}\"><meta name=\"twitter:image:alt\" content=\"{OG_ALT}\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"{FAVICON}\"><style>{CSS}</style></head><body>\
 <header class=\"top\"><div class=\"wrap\"><div class=\"bar\"><a class=\"brand\" href=\"/\" aria-label=\"z0 explorer home\">{LOGO}<span class=\"bdiv\" aria-hidden=\"true\"></span><span class=\"bname\">Explorer</span></a>{badge_html}\
 <form class=\"search\" action=\"/search\" method=\"get\" role=\"search\"><input name=\"q\" aria-label=\"Search\" placeholder=\"Height, block id, payment id, commitment, nullifier or z0pay1 proof\" autocomplete=\"off\"><button type=\"submit\">Search</button></form></div>\
 <nav class=\"pill\" aria-label=\"Sections\"><ul>{nav}</ul></nav></div></header><div class=\"wrap\"><main>{body}</main></div>\
 <footer class=\"foot\"><div class=\"wrap fmain\"><a href=\"https://z0.network/\" aria-label=\"z0.network\">{LOGO}</a><nav class=\"flinks\" aria-label=\"z0 network\"><a href=\"https://z0.network/\">z0.network</a><a href=\"https://pool.z0.network/\">Mining pool</a><a href=\"https://z0.network/docs/\">Documentation</a><a href=\"/api\">Explorer API</a></nav></div>\
 </footer></body></html>",
         refresh = if refresh { "<meta http-equiv=\"refresh\" content=\"30\">" } else { "" },
-        title = esc(title),
+        title = if title == "Home" { "z0 Explorer".to_string() } else { format!("{} | z0 Explorer", esc(title)) },
         badge_html = match chrome["badge"].as_str().unwrap_or("") {
             "" => String::new(),
             b => format!("<span class=\"badge {profile}\" title=\"{}\">{}</span><span class=\"mute\">{}</span>", esc(chrome["profile_note"].as_str().unwrap_or("")), esc(b), esc(chrome["network"].as_str().unwrap_or(""))),
@@ -281,6 +289,8 @@ pub fn layout(active: &str, title: &str, chrome: &Value, body: &str, refresh: bo
 }
 
 // Charts
+
+const ALGOS: [&str; 3] = ["SHA256d", "Scrypt", "QPoW"];
 
 const W: f64 = 720.0;
 const H: f64 = 170.0;
@@ -300,21 +310,57 @@ fn axis(max_label: &str, x0: &str, x1: &str) -> String {
     )
 }
 
-/// Stacked bars: one bar per entry, `values[i]` drawn in class `f{classes[i]}`. An entry that
-/// is not `known` is drawn as a grey stub: no data, not zero.
-pub fn bar_chart(title: &str, bars: &[(String, Vec<f64>, bool)], classes: &[usize], x0: &str, x1: &str) -> String {
+/// A hover zone over the chart from `x0` to `x1` (chart units) with its card: a heading, then
+/// one row per series as (colour class, name, value); class 9 is a total row without a swatch.
+/// `guide` draws a vertical line at that x while hovered. CSS only, no script.
+fn zone(x0: f64, x1: f64, guide: Option<f64>, heading: &str, rows: &[(usize, &str, String)]) -> String {
+    let pc = |v: f64, of: f64| v / of * 100.0;
+    let side = if (x0 + x1) / 2.0 > PAD_L + (W - PAD_L) / 2.0 { "l" } else { "r" };
+    let mut o = format!(
+        "<div class=\"hz\" style=\"left:{:.3}%;width:{:.3}%;top:{:.3}%;height:{:.3}%\">",
+        pc(x0, W),
+        pc((x1 - x0).max(0.5), W),
+        pc(PAD_T, H),
+        pc(H - PAD_B - PAD_T, H)
+    );
+    if let Some(g) = guide {
+        o.push_str(&format!("<i class=\"gd\" style=\"left:{:.3}%\"></i>", pc(g - x0, (x1 - x0).max(0.5))));
+    }
+    o.push_str(&format!("<div class=\"tc {side}\"><b>{}</b>", esc(heading)));
+    for (c, name, v) in rows {
+        let sw = if *c == 9 { String::new() } else { format!("<i class=\"b{c}\"></i>") };
+        o.push_str(&format!("<div{}>{sw}<span>{}</span><em>{}</em></div>", if *c == 9 { " class=\"sum\"" } else { "" }, esc(name), esc(v)));
+    }
+    o.push_str("</div></div>");
+    o
+}
+
+/// Stacked bars: one bar per entry, `values[i]` drawn in class `f{classes[i]}` and named
+/// `names[i]` on its hover card. An entry that is not `known` is drawn as a grey stub: no
+/// data, not zero.
+pub fn bar_chart(title: &str, bars: &[(String, Vec<f64>, bool)], classes: &[usize], names: &[&str], fmt: &dyn Fn(f64) -> String, x0: &str, x1: &str) -> String {
     let max = bars.iter().map(|b| b.1.iter().sum::<f64>()).fold(0.0, f64::max).max(1.0);
     let (pw, ph) = (W - PAD_L, H - PAD_B - PAD_T);
     let bw = pw / bars.len().max(1) as f64;
     let mut o = format!("<svg class=\"chart\" viewBox=\"0 0 {W} {H}\" role=\"img\" aria-label=\"{}\">", esc(title));
+    let mut hits = String::new();
     for (i, (label, values, known)) in bars.iter().enumerate() {
         let x = PAD_L + bw * i as f64;
+        let rows: Vec<(usize, &str, String)> = if *known {
+            let mut r: Vec<(usize, &str, String)> = values.iter().enumerate().map(|(j, v)| (classes.get(j).copied().unwrap_or(4), names.get(j).copied().unwrap_or(""), fmt(*v))).collect();
+            if values.len() > 1 {
+                r.push((9, "Total", fmt(values.iter().sum())));
+            }
+            r
+        } else {
+            vec![(9, "No data", String::new())]
+        };
+        hits.push_str(&zone(x, x + bw, None, label, &rows));
         if !known {
-            o.push_str(&format!("<rect class=\"unk\" x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"3\"><title>{}: no data</title></rect>", x + 0.5, H - PAD_B - 3.0, (bw - 1.0).max(0.5), esc(label)));
+            o.push_str(&format!("<rect class=\"unk\" x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"3\"/>", x + 0.5, H - PAD_B - 3.0, (bw - 1.0).max(0.5)));
             continue;
         }
         let mut y = H - PAD_B;
-        o.push_str(&format!("<g><title>{}</title>", esc(label)));
         for (j, v) in values.iter().enumerate() {
             let hh = v / max * ph;
             y -= hh;
@@ -322,15 +368,15 @@ pub fn bar_chart(title: &str, bars: &[(String, Vec<f64>, bool)], classes: &[usiz
                 o.push_str(&format!("<rect class=\"f{}\" stroke=\"none\" x=\"{:.1}\" y=\"{y:.1}\" width=\"{:.1}\" height=\"{hh:.1}\"/>", classes.get(j).copied().unwrap_or(4), x + 0.5, (bw - 1.0).max(0.5)));
             }
         }
-        o.push_str("</g>");
     }
     o.push_str(&axis(&format!("{max:.0}"), x0, x1));
     o.push_str("</svg>");
-    o
+    format!("<div class=\"cw\">{o}{hits}</div>")
 }
 
-/// Lines over a shared x range. `series`: (colour class, points).
-pub fn line_chart(title: &str, series: &[(usize, Vec<(f64, f64)>)], max_label: &dyn Fn(f64) -> String, x0: &str, x1: &str) -> String {
+/// Lines over a shared x range. `series`: (colour class, points), named `names[i]` on the
+/// hover cards; `x_label` names an x value there and `max_label` formats the values.
+pub fn line_chart(title: &str, series: &[(usize, Vec<(f64, f64)>)], names: &[&str], max_label: &dyn Fn(f64) -> String, x_label: &dyn Fn(f64) -> String, x0: &str, x1: &str) -> String {
     let all = || series.iter().flat_map(|s| s.1.iter());
     let ymax = all().map(|p| p.1).fold(0.0, f64::max);
     let ymax = if ymax > 0.0 { ymax } else { 1.0 };
@@ -338,12 +384,13 @@ pub fn line_chart(title: &str, series: &[(usize, Vec<(f64, f64)>)], max_label: &
     let xmax = all().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
     let span = if xmax > xmin { xmax - xmin } else { 1.0 };
     let (pw, ph) = (W - PAD_L, H - PAD_B - PAD_T);
+    let px = |x: f64| PAD_L + (x - xmin) / span * pw;
     let mut o = format!("<svg class=\"chart\" viewBox=\"0 0 {W} {H}\" role=\"img\" aria-label=\"{}\">", esc(title));
     for (class, points) in series {
         if points.is_empty() {
             continue;
         }
-        let pts: Vec<String> = points.iter().map(|(x, y)| format!("{:.1},{:.1}", PAD_L + (x - xmin) / span * pw, H - PAD_B - y / ymax * ph)).collect();
+        let pts: Vec<String> = points.iter().map(|(x, y)| format!("{:.1},{:.1}", px(*x), H - PAD_B - y / ymax * ph)).collect();
         if pts.len() == 1 {
             let (x, y) = pts[0].split_once(',').unwrap_or(("0", "0"));
             o.push_str(&format!("<circle class=\"f{class}\" cx=\"{x}\" cy=\"{y}\" r=\"2.5\"/>"));
@@ -352,8 +399,49 @@ pub fn line_chart(title: &str, series: &[(usize, Vec<(f64, f64)>)], max_label: &
         }
     }
     o.push_str(&axis(&max_label(ymax), x0, x1));
+    let mut hits = String::new();
+    // Hover columns: at most 120 positions, each showing every series at or before it.
+    let mut xs: Vec<f64> = all().map(|p| p.0).filter(|x| x.is_finite()).collect();
+    xs.sort_by(f64::total_cmp);
+    xs.dedup();
+    if xs.len() > 120 {
+        let step = (xs.len() - 1) as f64 / 119.0;
+        xs = (0..120).map(|i| xs[(i as f64 * step).round() as usize]).collect();
+        xs.dedup();
+    }
+    for (i, x) in xs.iter().enumerate() {
+        let left = if i == 0 { PAD_L } else { (px(xs[i - 1]) + px(*x)) / 2.0 };
+        let right = if i + 1 == xs.len() { W } else { (px(*x) + px(xs[i + 1])) / 2.0 };
+        let rows: Vec<(usize, &str, String)> = series
+            .iter()
+            .enumerate()
+            .filter_map(|(j, (class, points))| Some((*class, names.get(j).copied().unwrap_or(""), max_label(points.iter().rev().find(|p| p.0 <= *x)?.1))))
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        hits.push_str(&zone(left, right, Some(px(*x)), &x_label(*x), &rows));
+    }
     o.push_str("</svg>");
-    o
+    format!("<div class=\"cw\">{o}{hits}</div>")
+}
+
+/// Seconds since the previous block, one bar per block in its algorithm's colour.
+fn interval_chart(rows: &[(String, f64, usize)], x0: &str, x1: &str) -> String {
+    let max = rows.iter().map(|r| r.1).fold(0.0, f64::max).max(1.0);
+    let (pw, ph) = (W - PAD_L, H - PAD_B - PAD_T);
+    let bw = pw / rows.len().max(1) as f64;
+    let mut o = format!("<svg class=\"chart\" viewBox=\"0 0 {W} {H}\" role=\"img\" aria-label=\"Block intervals\">");
+    let mut hits = String::new();
+    for (i, (label, v, f)) in rows.iter().enumerate() {
+        let x = PAD_L + bw * i as f64;
+        let hh = v / max * ph;
+        o.push_str(&format!("<rect class=\"f{f}\" stroke=\"none\" x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{hh:.1}\"/>", x + 0.5, H - PAD_B - hh, (bw - 1.0).max(0.5)));
+        hits.push_str(&zone(x, x + bw, None, label, &[(*f, ALGOS[*f % 3], format!("{v:.0} s"))]));
+    }
+    o.push_str(&axis(&format!("{max:.0} s"), x0, x1));
+    o.push_str("</svg>");
+    format!("<div class=\"cw\">{o}{hits}</div>")
 }
 
 fn legend(items: &[(usize, &str)]) -> String {
@@ -380,7 +468,7 @@ fn blocks_per_hour_chart(data: &Value) -> String {
         .map(|r| {
             let t = r["time"].as_u64().unwrap_or(0);
             let v: Vec<f64> = FAMILIES.iter().map(|f| r[f.0].as_f64().unwrap_or(0.0)).collect();
-            (format!("{}: SHA256d {}, Scrypt {}, QPoW {}", hour_label(t), v[0], v[1], v[2]), v, r["known"] == true)
+            (format!("{} UTC", hour_label(t)), v, r["known"] == true)
         })
         .collect();
     let first = rows.first().and_then(|r| r["time"].as_u64()).unwrap_or(0);
@@ -388,7 +476,7 @@ fn blocks_per_hour_chart(data: &Value) -> String {
     format!(
         "<div class=\"card\"><div class=\"l mute\">Blocks per hour by algorithm, last {} hours (UTC)</div>{}{}</div>",
         rows.len(),
-        bar_chart("Blocks per hour by algorithm", &bars, &[0, 1, 2], &hour_label(first), &hour_label(last)),
+        bar_chart("Blocks per hour by algorithm", &bars, &[0, 1, 2], &ALGOS, &|v| format!("{v:.0}"), &hour_label(first), &hour_label(last)),
         legend(&[(0, "SHA256d"), (1, "Scrypt"), (2, "QPoW")])
     )
 }
@@ -407,7 +495,7 @@ fn hashrate_chart(data: &Value) -> String {
     let last = rows.last().and_then(|r| r["time"].as_u64()).unwrap_or(0);
     format!(
         "<div class=\"card\"><div class=\"l mute\">Estimated hashrate by algorithm, hourly</div>{}{}</div>",
-        line_chart("Hashrate by algorithm", &series, &|m| hashes(m, "H/s"), &hour_label(first), &hour_label(last)),
+        line_chart("Hashrate by algorithm", &series, &ALGOS, &|m| hashes(m, "H/s"), &|t| format!("{} UTC", hour_label(t as u64)), &hour_label(first), &hour_label(last)),
         legend(&[(0, "SHA256d"), (1, "Scrypt"), (2, "QPoW")])
     )
 }
@@ -422,14 +510,14 @@ fn activity_chart(data: &Value) -> String {
         .map(|r| {
             let d = utc(r["time"].as_u64().unwrap_or(0))[..10].to_string();
             let (p, st) = (r["payments"].as_f64().unwrap_or(0.0), r["stake"].as_f64().unwrap_or(0.0));
-            (format!("{d}: {p} private payments, {st} stake transactions"), vec![p, st], r["known"] == true)
+            (d, vec![p, st], r["known"] == true)
         })
         .collect();
     let day = |r: Option<&Value>| utc(r.and_then(|r| r["time"].as_u64()).unwrap_or(0))[..10].to_string();
     format!(
         "<div class=\"card\"><div class=\"l mute\">Transactions per day, last {} days (counts only)</div>{}{}</div>",
         rows.len(),
-        bar_chart("Transactions per day", &bars, &[0, 3], &day(rows.first()), &day(rows.last())),
+        bar_chart("Transactions per day", &bars, &[0, 3], &["Private payments", "Stake transactions"], &|v| format!("{v:.0}"), &day(rows.first()), &day(rows.last())),
         legend(&[(0, "Private payments"), (3, "Stake transactions")])
     )
 }
@@ -763,19 +851,17 @@ pub fn render_mining(m: &Value) -> String {
     b.push_str(&hashrate_chart(&m["charts"]["blocks_per_hour"]));
     let iv = arr(&m["charts"]["block_intervals"]);
     if !iv.is_empty() {
-        let bars: Vec<(String, Vec<f64>, bool)> = iv
+        let rows: Vec<(String, f64, usize)> = iv
             .iter()
             .map(|x| {
                 let f = FAMILIES.iter().position(|f| Some(f.0) == x["family"].as_str()).unwrap_or(0);
-                let mut v = vec![0.0; 3];
-                v[f] = x["seconds"].as_f64().unwrap_or(0.0);
-                (format!("block {}: {} s", n(&x["height"]), n(&x["seconds"])), v, true)
+                (format!("Block {}", n(&x["height"])), x["seconds"].as_f64().unwrap_or(0.0), f)
             })
             .collect();
         b.push_str(&format!(
             "<div class=\"card\"><div class=\"l mute\">Seconds since the previous block, last {} blocks</div>{}{}</div>",
             iv.len(),
-            bar_chart("Block intervals", &bars, &[0, 1, 2], &n(&iv[0]["height"]), &n(&iv[iv.len() - 1]["height"])),
+            interval_chart(&rows, &n(&iv[0]["height"]), &n(&iv[iv.len() - 1]["height"])),
             legend(&[(0, "SHA256d"), (1, "Scrypt"), (2, "QPoW")])
         ));
     }
@@ -815,7 +901,7 @@ pub fn render_staking(m: &Value) -> String {
     let series: Vec<(f64, f64)> = arr(&m["charts"]["weight"]).iter().filter_map(|x| Some((x["time"].as_f64()?, x["eligible_weight"].as_f64()? / ATOMS as f64))).collect();
     if series.len() >= 2 {
         let (t0, t1) = (series[0].0 as u64, series[series.len() - 1].0 as u64);
-        b.push_str(&format!("<div class=\"card\"><div class=\"l mute\">Eligible weight (Z0), explorer snapshots</div>{}</div>", line_chart("Eligible weight", &[(3, series)], &|m| num(m.round() as u64), &hour_label(t0), &hour_label(t1))));
+        b.push_str(&format!("<div class=\"card\"><div class=\"l mute\">Eligible weight (Z0), explorer snapshots</div>{}</div>", line_chart("Eligible weight", &[(3, series)], &["Eligible weight"], &|m| num(m.round() as u64), &|t| format!("{} UTC", hour_label(t as u64)), &hour_label(t0), &hour_label(t1))));
     }
 
     b.push_str("<h2>Attestations per epoch</h2><div class=\"card\"><table><tr><th class=\"n\">Epoch</th><th class=\"n\">Attestations</th><th class=\"n\">Attesting weight (Z0)</th><th class=\"n\">Participation</th></tr>");
@@ -835,12 +921,12 @@ pub fn render_staking(m: &Value) -> String {
 
     b.push_str("<h2>Finality</h2>");
     if f["enabled"] != true {
-        b.push_str(&kv(&[("Mode", format!("depth{}", f["finality_depth"].as_u64().map_or(String::new(), |d| format!(" ({} blocks)", num(d)))))]));
+        b.push_str(&kv(&[("Mode", "none (no stake checkpoints)".to_string())]));
     } else {
         b.push_str(&kv(&[
             ("Mode", format!("{}{}", s(&f["mode"]), if f["active"] == true { "" } else { " (checkpoint voting not active yet)" })),
             ("Checkpoint final height", n(&f["checkpoint_final_height"])),
-            ("Depth final height", n(&f["depth_final_height"])),
+            ("Blocks since the final checkpoint", n(&f["finality_lag"])),
             ("Key period", n(&f["period"])),
             ("Registered voting keys this period", n(&f["period_keys"])),
             ("Voting weight this period", format!("{} Z0", z(&f["denominator"]))),
@@ -905,7 +991,7 @@ pub fn render_supply(m: &Value) -> String {
         b.push_str(&format!(
             "<h2>Emission schedule</h2><div class=\"card\"><div class=\"l mute\">Cumulative issuance over 30 years of blocks (Z0), profile {}</div>{}{}</div>",
             s(&sc["name"]),
-            line_chart("Emission schedule", &[(4, capline), (0, sched), (3, actual)], &|m| format!("{:.0}M", m / 1e6), "year 0", "year 30"),
+            line_chart("Emission schedule", &[(4, capline), (0, sched), (3, actual)], &["Cap", "Scheduled", "Issued"], &|m| format!("{:.0}M", m / 1e6), &|y| format!("Year {y:.1}"), "year 0", "year 30"),
             legend(&[(0, "Scheduled (every staking budget claimed)"), (3, "Issued on this chain"), (4, "Cap")])
         ));
         let r = &m["reduction"];
@@ -962,6 +1048,147 @@ pub fn render_treasury(m: &Value) -> String {
     layout("/treasury", "Treasury", c, &b, false)
 }
 
+/// A parent coin amount in base units with its decimals: 1,234.5 DGB.
+pub fn coin(amount: u64, decimals: u32) -> String {
+    let unit = 10u64.pow(decimals);
+    let frac = format!("{:0w$}", amount % unit, w = decimals as usize);
+    let frac = frac.trim_end_matches('0');
+    if frac.is_empty() {
+        num(amount / unit)
+    } else {
+        format!("{}.{frac}", num(amount / unit))
+    }
+}
+
+fn coin_cell(m: &Value, sums: &Value, pending: &Value, c: &str) -> String {
+    let d = m["decimals"][c].as_u64().unwrap_or(8) as u32;
+    match sums[c].as_u64().unwrap_or(0) {
+        0 if pending[c].as_u64().unwrap_or(0) > 0 => "<span class=\"mute\">from node</span>".into(),
+        a => coin(a, d),
+    }
+}
+
+/// One line per coin with a nonzero amount, else 0.
+fn coin_lines(m: &Value, sums: &Value) -> String {
+    let lines: Vec<String> = arr(&m["coins"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|c| sums[c].as_u64().filter(|a| *a > 0).map(|a| format!("<div>{} {c}</div>", coin(a, m["decimals"][c].as_u64().unwrap_or(8) as u32))))
+        .collect();
+    if lines.is_empty() {
+        "0".into()
+    } else {
+        lines.concat()
+    }
+}
+
+fn coin_heads(m: &Value) -> String {
+    arr(&m["coins"]).iter().map(|c| format!("<th class=\"n\">{}</th>", s(c))).collect()
+}
+
+fn pool_label(p: &Value) -> String {
+    match p["name"].as_str() {
+        Some(n) if !n.is_empty() => esc(n),
+        _ => short(p["address"].as_str().unwrap_or("")),
+    }
+}
+
+/// Share percent and when the parent chains were last checked.
+fn share_note(m: &Value) -> String {
+    let pct = m["share_bps"].as_u64().map_or("n/a".into(), |x| format!("{}", x as f64 / 100.0));
+    match m["checked"].as_u64() {
+        Some(t) => format!("Share {pct}%, parent chains checked {}", utc(t)),
+        None => format!("Share {pct}%"),
+    }
+}
+
+pub fn render_pools(m: &Value) -> String {
+    let c = &m["chrome"];
+    let mut b = format!("<h1>Pools</h1><p class=\"note\">Week of {}</p>", s(&m["week"]));
+    if arr(&m["pools"]).is_empty() {
+        b.push_str("<div class=\"card\"><p class=\"mute\">No pools listed.</p></div>");
+        return layout("/pools", "Pools", c, &b, false);
+    }
+    b.push_str(&format!("<div class=\"card\"><table><tr><th>Pool</th><th class=\"n\">Blocks</th><th class=\"n\">Waiting</th>{}<th class=\"n\">Share due</th><th class=\"n\">Paid</th></tr>", coin_heads(m)));
+    for p in arr(&m["pools"]) {
+        let cells: String = arr(&m["coins"]).iter().filter_map(Value::as_str).map(|x| format!("<td class=\"n\">{}</td>", coin_cell(m, &p["treasury"], &p["pending"], x))).collect();
+        b.push_str(&format!(
+            "<tr><td><a href=\"/pool/{}\">{}</a></td><td class=\"n\">{}</td><td class=\"n\">{}</td>{cells}<td class=\"n\">{}</td><td class=\"n\">{}</td></tr>",
+            esc(p["address"].as_str().unwrap_or("")),
+            pool_label(p),
+            n(&p["blocks"]),
+            n(&p["waiting"]),
+            coin_lines(m, &p["due"]),
+            coin_lines(m, &p["paid"]),
+        ));
+    }
+    b.push_str(&format!("</table></div><p class=\"note\">{}</p>", share_note(m)));
+    layout("/pools", "Pools", c, &b, false)
+}
+
+fn status_cell(r: &Value) -> String {
+    let st = s(&r["status"]);
+    match (r["status"].as_str(), r["confirmations"].as_u64(), r["maturity"].as_u64()) {
+        (Some("waiting"), Some(c), Some(need)) => format!("{st} <span class=\"mute\">{}/{}</span>", num(c), num(need)),
+        (Some("orphaned"), ..) => format!("<span class=\"mute\">{st}</span>"),
+        _ => st,
+    }
+}
+
+pub fn render_pool(m: &Value) -> String {
+    let c = &m["chrome"];
+    let address = m["address"].as_str().unwrap_or("");
+    let mut b = format!("<h1>{}</h1><p class=\"note mono\">{}</p>", pool_label(m), esc(address));
+    b.push_str(&format!("<h2>Weeks</h2><div class=\"card\"><table><tr><th>Week</th><th class=\"n\">Blocks</th><th class=\"n\">Waiting</th>{}<th class=\"n\">Share due</th><th>Paid</th></tr>", coin_heads(m)));
+    for w in arr(&m["weeks"]) {
+        let cells: String = arr(&m["coins"]).iter().filter_map(Value::as_str).map(|x| format!("<td class=\"n\">{}</td>", coin_cell(m, &w["treasury"], &w["pending"], x))).collect();
+        let paid: String = arr(&w["paid"])
+            .iter()
+            .map(|p| {
+                let amount = coin(p["amount"].as_u64().unwrap_or(0), p["decimals"].as_u64().unwrap_or(8) as u32);
+                let tx = p["txid"].as_str().unwrap_or("");
+                let tx = match p["url"].as_str() {
+                    Some(u) => format!("<a class=\"mono\" href=\"{}\">{}</a>", esc(u), short(tx)),
+                    None => format!("<span class=\"mono\">{}</span>", short(tx)),
+                };
+                format!("<div>{amount} {} {tx}</div>", s(&p["coin"]))
+            })
+            .collect();
+        b.push_str(&format!(
+            "<tr><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td>{cells}<td class=\"n\">{}</td><td>{}</td></tr>",
+            s(&w["week"]),
+            n(&w["blocks"]),
+            n(&w["waiting"]),
+            coin_lines(m, &w["due"]),
+            if paid.is_empty() { "<span class=\"mute\">not yet</span>".into() } else { paid },
+        ));
+    }
+    b.push_str("</table></div><h2>Blocks</h2>");
+    if arr(&m["blocks"]).is_empty() {
+        b.push_str("<div class=\"card\"><p class=\"mute\">No blocks in these weeks.</p></div>");
+    } else {
+        b.push_str("<div class=\"card\"><table><tr><th>Height</th><th>Algorithm</th><th>Coin</th><th>Parent block</th><th>Status</th><th class=\"n\">Treasury</th><th class=\"n\">Share</th></tr>");
+        for r in arr(&m["blocks"]) {
+            let ticker = r["coin"].as_str().unwrap_or("");
+            let d = m["decimals"][ticker].as_u64().unwrap_or(8) as u32;
+            let amount = |v: &Value| v.as_u64().map_or("<span class=\"mute\">from node</span>".into(), |a| coin(a, d));
+            b.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td class=\"mono\">{}</td><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td></tr>",
+                block_link(&r["height"]),
+                family_label(&r["family"]),
+                esc(ticker),
+                short(r["parent_hash"].as_str().unwrap_or("")),
+                status_cell(r),
+                amount(&r["treasury"]),
+                if r["status"] == "matured" { amount(&r["share"]) } else { String::new() },
+            ));
+        }
+        b.push_str("</table></div>");
+    }
+    b.push_str(&format!("<p class=\"note\">{} <a href=\"/api/page/pool/{}\">JSON</a></p>", share_note(m), esc(address)));
+    layout("/pools", "Pool", c, &b, false)
+}
+
 /// Burns (Supply and Treasury pages): the total, burn outputs and registration burns as
 /// separate subtotals, the burn address and the newest burns.
 fn burns_section(bu: &Value, tip: u64) -> String {
@@ -986,7 +1213,7 @@ fn burns_section(bu: &Value, tip: u64) -> String {
     points.push((end as f64, total as f64 / ATOMS as f64));
     b.push_str(&format!(
         "<div class=\"card\"><div class=\"l mute\">Cumulative burns by block height (Z0)</div>{}{}</div></div>",
-        line_chart("Cumulative burns", &[(0, points)], &|m| if m >= 1e6 { format!("{:.1}M", m / 1e6) } else { format!("{m:.2}") }, "0", &num(end)),
+        line_chart("Cumulative burns", &[(0, points)], &["Burned"], &|m| if m >= 1e6 { format!("{:.1}M", m / 1e6) } else { format!("{m:.2}") }, &|h| format!("Height {}", num(h as u64)), "0", &num(end)),
         legend(&[(0, "Burned, all kinds")])
     ));
     if let Some(address) = bu["burn_address"].as_str() {
@@ -1211,10 +1438,12 @@ mod tests {
     #[test]
     fn charts_are_well_formed() {
         let bars = vec![("a".to_string(), vec![1.0, 2.0], true), ("b".to_string(), vec![0.0, 0.0], false)];
-        let svg = bar_chart("t", &bars, &[0, 1], "x0", "x1");
-        assert!(svg.starts_with("<svg") && svg.ends_with("</svg>") && svg.contains("no data"));
-        let l = line_chart("t", &[(0, vec![(0.0, 1.0), (1.0, 2.0)]), (1, vec![])], &|m| format!("{m}"), "a", "b");
-        assert!(l.contains("<polyline") && !l.contains("NaN"));
-        assert!(!line_chart("t", &[(0, vec![(5.0, 0.0)])], &|m| format!("{m}"), "a", "b").contains("NaN"));
+        let svg = bar_chart("t", &bars, &[0, 1], &["x", "y"], &|v| format!("{v}"), "x0", "x1");
+        assert!(svg.starts_with("<div class=\"cw\"><svg") && svg.contains("</svg>") && svg.contains("No data"));
+        assert!(svg.contains("<span>Total</span><em>3</em>") && svg.matches("class=\"hz\"").count() == 2, "{svg}");
+        let l = line_chart("t", &[(0, vec![(0.0, 1.0), (1.0, 2.0)]), (1, vec![])], &["p", "q"], &|m| format!("{m}"), &|x| format!("at {x}"), "a", "b");
+        assert!(l.contains("<polyline") && !l.contains("NaN") && l.contains("<b>at 1</b>"), "{l}");
+        assert!(!line_chart("t", &[(0, vec![(5.0, 0.0)])], &["p"], &|m| format!("{m}"), &|x| format!("{x}"), "a", "b").contains("NaN"));
+        assert!(zone(700.0, 710.0, None, "<x>", &[]).contains("<b>&lt;x&gt;</b>"), "escaped");
     }
 }

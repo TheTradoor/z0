@@ -28,6 +28,10 @@ use crate::{
 
 pub mod dummy_airs;
 
+/// z0 fork: whether this build proves with the ZK layout (feature `zk`). That layout reserves
+/// rows of every stacked column, so a trace needs a stacked height above its own.
+pub const ZK: bool = cfg!(feature = "zk");
+
 /// Macro to create a `Vec<AirRef<SC>>` from a list of AIRs.
 #[macro_export]
 macro_rules! any_air_arc_vec {

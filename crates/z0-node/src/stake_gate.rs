@@ -22,8 +22,12 @@
 //! Outside [`collect`] (block connection, template selection, pool pruning) the wrapper is
 //! transparent: it always runs the real verifier. A remembered call is only ever one the real
 //! verifier accepted with exactly these bytes and this context, so no check is skipped.
+//!
+//! A block works the same way: its stake section is staged inside [`collect`] under the lock
+//! (`Node::block_proofs`), the jobs run without it, and the block is then connected inside
+//! [`with_remembered`], where a remembered call is accepted and any other is verified at once.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,13 +54,13 @@ enum Call {
 }
 
 fn run(v: &dyn StakeProofVerifier, statement: &[u8], proof: &[u8], call: &Call) -> Result<(), String> {
-    match call {
+    crate::node::in_verify_slot(|| match call {
         Call::Create(c) => v.verify_bond_create(statement, proof, c),
         Call::Exit(c) => v.verify_bond_exit(statement, proof, c),
         Call::Attestation(c) => v.verify_attestation(statement, proof, c),
         Call::Session(c, duty) => v.verify_session_registration(statement, proof, c, duty),
         Call::Unbond(c) => v.verify_unbond(statement, proof, c),
-    }
+    })
 }
 
 /// Calls the real verifier accepted, bounded (oldest forgotten first).
@@ -101,6 +105,8 @@ impl Job {
 thread_local! {
     /// `Some` while this thread runs an admission inside [`collect`].
     static COLLECTING: RefCell<Option<Vec<Job>>> = const { RefCell::new(None) };
+    /// True while this thread runs `f` of [`with_remembered`].
+    static REMEMBERED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Run `f` (an admission under the node lock) with every stake verifier deferring: returns
@@ -118,6 +124,20 @@ pub fn collect<T>(f: impl FnOnce() -> T) -> (T, Vec<Job>) {
     let jobs = COLLECTING.with(|c| c.borrow_mut().take()).unwrap_or_default();
     drop(reset);
     (out, jobs)
+}
+
+/// Run `f` (a block connection under the node lock) with every stake verifier accepting the
+/// calls its jobs verified, and verifying any other call at once.
+pub fn with_remembered<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REMEMBERED.with(|r| r.set(false));
+        }
+    }
+    REMEMBERED.with(|r| r.set(true));
+    let _reset = Reset;
+    f()
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -149,12 +169,19 @@ impl Deferring {
     }
 
     fn check(&self, statement: &[u8], proof: &[u8], call: Call) -> Result<(), String> {
-        if !COLLECTING.with(|c| c.borrow().is_some()) || !self.inner.enabled() {
+        if crate::node::replaying() && self.inner.enabled() {
+            return Ok(());
+        }
+        let collecting = COLLECTING.with(|c| c.borrow().is_some());
+        if !(collecting || REMEMBERED.with(Cell::get)) || !self.inner.enabled() {
             return run(self.inner.as_ref(), statement, proof, &call);
         }
         let key = self.key(statement, proof, &call);
         if self.remembered.lock().unwrap_or_else(|e| e.into_inner()).set.contains(&key) {
             return Ok(());
+        }
+        if !collecting {
+            return run(self.inner.as_ref(), statement, proof, &call);
         }
         let job = Job { verifier: self.inner.clone(), remembered: self.remembered.clone(), statement: statement.to_vec(), proof: proof.to_vec(), call, key };
         COLLECTING.with(|c| {
@@ -247,8 +274,16 @@ mod tests {
         assert_eq!(jobs[0].run(), Err("bad proof".to_string()));
         let (r, _) = collect(|| v.verify_attestation(b"s", &[2], &context(7)));
         assert_eq!(r, Err(DEFERRED.to_string()), "a failed call is never remembered");
-        // Outside `collect` again a remembered call is verified for real (block connection).
+        // Outside `collect` again a remembered call is verified for real ...
         assert!(v.verify_attestation(b"s", &[1], &context(7)).is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 5);
+        // ... except inside `with_remembered`, where any other call is still verified at once.
+        assert!(with_remembered(|| v.verify_attestation(b"s", &[1], &context(7))).is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert!(with_remembered(|| v.verify_attestation(b"s", &[2], &context(7))).is_err());
+        assert!(with_remembered(|| v.verify_attestation(b"s", &[1], &context(9))).is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
+        assert!(v.verify_attestation(b"s", &[1], &context(7)).is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 8);
     }
 }

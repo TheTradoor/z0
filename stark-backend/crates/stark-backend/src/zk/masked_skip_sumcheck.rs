@@ -7,7 +7,7 @@
 //! degree `< 2^l` in `Z` and multilinear in `Y`, and `F` has total degree `deg`. This is the shape
 //! of the batch-constraint (zerocheck + LogUp input) sumcheck and of the stacked reduction.
 //!
-//! Masking (docs/zk-engine-plan.md 13.2, 13.7): `g(Z, Y) = a_0 + g_0(Z) + sum_j g_j(Y_j)` with
+//! Masking: `g(Z, Y) = a_0 + g_0(Z) + sum_j g_j(Y_j)` with
 //! `deg g_0 = deg (2^l - 1)` (the univariate round degree) and `deg g_j = deg`, committed in the
 //! mask vector; the sumcheck runs on `F + rho g`. A secret offset `K` (the mask part of a masked
 //! incoming claim, e.g. the GKR leaf claims of M3.2) is folded into `a_0`, so the public claim is

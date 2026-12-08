@@ -3,7 +3,7 @@
 
 use z0_core::{Amount, EpochStakingBudget, EpochSupplyState, StakingError, ISSUANCE_CAP};
 
-const VECTORS: &str = include_str!("../../../testdata/emission/staking_epochs.csv");
+const VECTORS: &str = include_str!("../../../research/emission/staking_epochs.csv");
 
 const COLUMNS: [&str; 20] = [
     "scenario",

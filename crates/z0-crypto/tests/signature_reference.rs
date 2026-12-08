@@ -7,7 +7,7 @@ use serde_json::Value;
 #[test]
 fn native_verification_agrees_with_independent_complete_signature_cases() {
     let data: Value =
-        serde_json::from_str(include_str!("../../../testdata/signatures/cases.json")).unwrap();
+        serde_json::from_str(include_str!("../../../research/signatures/cases.json")).unwrap();
     assert_eq!(data["public_synthetic_fixture"], true);
     let cases = data["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 49);

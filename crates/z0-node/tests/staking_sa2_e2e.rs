@@ -5,7 +5,7 @@
 //! stake-air proof made by the wallet's sa2 backend (`z0_wallet::sa2_prover`, running the
 //! `sa2-prover` process over the private transport) and is submitted with `proof_suite = 2`;
 //! z0d verifies it against the key manifest pinned in network.json `stake_suites` (mempool
-//! admission, block connection and the restart replay). Unproven transports, wrong suites and a
+//! admission and block connection; the restart replay reproduces the state). Unproven transports, wrong suites and a
 //! registration proof offered for another period are refused.
 //!
 //! Ignored by default (it needs the prover build and the key package):
@@ -206,7 +206,7 @@ fn create(node: &Mutex<Node>, bond: &Bond, coin: &Coin) -> StakeTx {
     let c = net(&n);
     let l = n.chain().ledger();
     let r = n.height();
-    let a = l.finalized_height().min(r);
+    let a = l.branch_final_height(r).min(r);
     let commitment = coin.commitment(c.chain, c.protocol);
     let (leaf_index, siblings) = note_path(&n, &commitment, a);
     let o = n.leaves().unwrap().origin_path(l, &commitment, r).unwrap();
@@ -220,7 +220,7 @@ fn exit(node: &Mutex<Node>, bond: &Bond) -> StakeTx {
     let c = net(&n);
     let l = n.chain().ledger();
     let r = n.height();
-    let a = l.finalized_height().min(r);
+    let a = l.branch_final_height(r).min(r);
     let (leaf_index, siblings) = note_path(&n, &bond.commitment(&c), a);
     let context = l.bond_exit_context(l.note_root_at(a).unwrap(), r).unwrap();
     bond_exit(&c, bond, leaf_index, siblings, &context, FEE).0
@@ -345,13 +345,13 @@ fn bond_attest_register_vote_exit_with_sa2_proofs() {
     assert_eq!(mine(&node, &[]).stake.len(), 1);
     assert!(refused(submit(&node, "submitexit", &ex), "repeat exit").contains("NullifierSpent"));
 
-    // 6. Restart: the replay re-verifies every suite-2 proof in the stored blocks.
+    // 6. Restart: the replay rebuilds the state and finality from the stored blocks.
     let digest = node.lock().unwrap().chain().ledger().state_digest();
     let fin = call(&node, "getfinality", json!({})).unwrap();
     drop(node);
     let started = Instant::now();
     let n = open_node(&d);
-    eprintln!("replay with sa2 proof verification: {:.1} s", started.elapsed().as_secs_f64());
+    eprintln!("replay: {:.1} s", started.elapsed().as_secs_f64());
     assert_eq!(n.chain().ledger().state_digest(), digest);
     let node = Mutex::new(n);
     assert_eq!(call(&node, "getfinality", json!({})).unwrap()["final_slot"], fin["final_slot"]);

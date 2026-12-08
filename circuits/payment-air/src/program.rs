@@ -562,6 +562,26 @@ pub fn build(p: &Program, n: &Native) -> Built {
     Built { airs, traces, names, byte_tally }
 }
 
+/// The AIR names [`build`] gives `p` and `n`, in order, without building any trace.
+pub fn air_names(p: &Program, n: &Native) -> Vec<String> {
+    let has = |k: fn(&ObjKind) -> bool| p.objs.iter().skip(1).any(|(kind, len)| k(kind) && *len > 0);
+    let perms = n.sponge.iter().map(|(_, rows)| rows.len()).sum();
+    let mut names: Vec<String> = keccakf_split(perms).iter().map(|_| "keccakf".into()).collect();
+    names.extend(n.sponge.iter().map(|(r, _)| format!("sponge_r{r}")));
+    names.extend(n.asm.iter().map(|(r, _)| format!("assembler_r{r}")));
+    names.extend(n.sponge.iter().map(|(r, _)| format!("digest_bytes_r{r}")));
+    let flags = [
+        (has(|k| matches!(k, ObjKind::Blob)), "blob"),
+        (has(|k| matches!(k, ObjKind::Public)), "public"),
+        (!p.merkle.is_empty(), "merkle"),
+        (p.index_cmp, "index"),
+        (!p.eqs.is_empty(), "eq"),
+        (!p.consts.is_empty(), "const"),
+    ];
+    names.extend(flags.iter().filter(|(on, _)| *on).map(|(_, name)| name.to_string()));
+    names
+}
+
 fn resolve_const(segs: &[Seg], pos: usize) -> u8 {
     let mut at = 0;
     for s in segs {

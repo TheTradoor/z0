@@ -400,6 +400,9 @@ impl<SC: StarkProtocolConfig> PrepKeygenData<SC> {
             )
             .unwrap();
             debug_assert_eq!(trace.width(), data.mat_view(0).width());
+            // the shared commitment replaces this one: keep the trace, not its codeword
+            #[cfg(feature = "shared-preprocessed")]
+            let data = data.without_tree();
             let vdata = VerifierSinglePreprocessedData {
                 commit,
                 hypercube_dim: log2_strict_usize(trace.height()) as isize - params.l_skip as isize,

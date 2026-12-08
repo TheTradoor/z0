@@ -55,7 +55,8 @@
 //!   (`getfinality.registration`): an attestation with duty `session_key_duty_id(q)`, the
 //!   session key derived by [`crate::vote_duty`] (bond secrets, period, installation id), and a
 //!   throwaway claim capability, serial and blinding derived per period (the claim is never
-//!   paid; nothing links a bond's registrations of different periods). It goes through the same
+//!   paid). With `getfinality.params.bond_forfeit` the registration names the bond: checkpoint
+//!   id = its end tag, ended root pinned to that tag. It goes through the same
 //!   reservation journal (duty q is its own reservation key);
 //! * runs the voting duty ([`crate::vote_duty::VoteDuty`], journal `<wallet>.votes`).
 
@@ -224,6 +225,8 @@ pub struct StakingDaemon {
     open_bonds: bool,
     /// The ended set fetched this step: `(epoch, root, set)`.
     ended: Option<(u64, Digest64, z0_stake::EndedSet)>,
+    /// Registrations name their bond (`getfinality.params.bond_forfeit`).
+    bond_forfeit: bool,
 }
 
 /// Proves one session-key registration: `(transport, duty, cancel) -> (proof, suite)`. Runs on
@@ -345,7 +348,9 @@ impl StakingDaemon {
         }
         let tip = history.tip();
         log.journal_tip = Some((tip.entries, hex::encode(tip.digest)));
-        let finality = rpc.call("getfinality", json!({})).ok().and_then(|f| f.get("enabled").and_then(Value::as_bool)).unwrap_or(false);
+        let fin = rpc.call("getfinality", json!({})).ok();
+        let finality = fin.as_ref().and_then(|f| f.get("enabled").and_then(Value::as_bool)).unwrap_or(false);
+        let bond_forfeit = fin.as_ref().is_some_and(names_bond);
         let votes = if finality {
             let journal = VoteJournal::open_or_create(&wallet_path.with_extension("votes"), chain)?;
             Some(VoteDuty::new(chain, journal).with_queue(RegistrationQueue::open(&wallet_path.with_extension("registrations"))?))
@@ -353,7 +358,7 @@ impl StakingDaemon {
             None
         };
         let epoch_blocks = if info.epoch_blocks == 0 { EPOCH_BLOCKS } else { info.epoch_blocks };
-        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None };
+        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit };
         d.save_log()?;
         Ok((d, report))
     }
@@ -576,6 +581,7 @@ impl StakingDaemon {
             return Ok(());
         };
         let fin = rpc.call("getfinality", json!({}))?;
+        self.bond_forfeit = names_bond(&fin);
         let next = info.height + 1;
         let periods: Vec<(u64, u64, u64)> = fin
             .get("registration")
@@ -872,6 +878,13 @@ impl StakingDaemon {
         let chain = self.chain;
         let epoch = ctx.epoch;
         let bad = |m: &str| WalletError::Format(m.to_string());
+        // A registration that names its bond: checkpoint id = the end tag, ended root pinned to it.
+        let named = registration.is_some() && self.bond_forfeit;
+        let mut ctx = ctx.clone();
+        if named {
+            ctx.checkpoint_id = hot_end_tag(hb, &chain)?;
+        }
+        let ctx = &ctx;
         let opening = Zeroizing::new(hex::decode(&hb.opening).map_err(|_| bad("keystore bond opening"))?);
         let commitment = hex64(&hb.commitment, "bond commitment")?;
         let seed_bytes: [u8; 32] = hex::decode(&hb.voting_seed).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| bad("keystore voting seed"))?;
@@ -889,9 +902,18 @@ impl StakingDaemon {
             None => None,
             Some((root, set)) => {
                 let tag = hot_end_tag(hb, &chain)?;
-                Some((root, set.witness(&chain, &tag).ok_or_else(|| bad("the bond was unstaked (its end tag is in the ended set): it no longer attests"))?))
+                let witness = set.witness(&chain, &tag).ok_or_else(|| bad("the bond was unstaked (its end tag is in the ended set): it no longer attests"))?;
+                if named {
+                    let pinned = z0_stake::pinned_ended_root(&chain, &tag).zip(z0_stake::pinned_ended_witness(&chain, &tag));
+                    Some(pinned.ok_or_else(|| bad("the bond's end tag cannot be pinned"))?)
+                } else {
+                    Some((root, witness))
+                }
             }
         };
+        if named && ended.is_none() {
+            return Err(bad("registrations that name their bond need open-ended bonds"));
+        }
 
         // Membership under the epoch's snapshot anchor (the note root after block E*L).
         let np = rpc.call("getnotepath", json!({"commitment": hb.commitment, "anchor_height": snapshot_height(epoch, self.epoch_blocks)}))?;
@@ -1025,6 +1047,11 @@ pub fn first_journal_barrier(ks: &crate::stake::Keystore, barrier: u64) -> u64 {
     }
     let first = ks.bonds.iter().map(|b| b.activation_epoch).min().unwrap_or(0);
     barrier.min(first.saturating_sub(1))
+}
+
+/// Whether `getfinality` says registrations name their bond.
+fn names_bond(fin: &Value) -> bool {
+    fin.get("params").and_then(|p| p.get("bond_forfeit")).and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// The end tag (exit tag) of a keystore bond.

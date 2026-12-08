@@ -3,16 +3,17 @@
 //! nothing private is implied, and the pages need no script and no external resource.
 mod fake;
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use fake::{Chain, FakeNode, Z0};
+use fake::{Chain, FakeNode, DGB_REWARD, POOL_A, POOL_A_SHORT, POOL_B, Z0};
 use serde_json::Value;
 use z0_explorer::history::History;
 use z0_explorer::{abridge, Explorer, NodeFactory, Reply, API_DOCS};
 use z0_wallet::NodeRpc;
 
-const PAGES: [&str; 8] = ["/", "/blocks", "/mining", "/staking", "/supply", "/treasury", "/network", "/api"];
+const PAGES: [&str; 9] = ["/", "/blocks", "/mining", "/staking", "/supply", "/treasury", "/pools", "/network", "/api"];
 
 fn explorer(chain: &Arc<Chain>, history: History) -> (Explorer, Arc<AtomicU64>) {
     let calls = Arc::new(AtomicU64::new(0));
@@ -44,9 +45,14 @@ fn json(ex: &Explorer, path: &str, query: &str) -> Value {
 
 /// What every page must be: complete, navigable, self-contained and script-free.
 fn check_document(path: &str, page: &str, badge: &str) {
+    check_document_linking(path, page, badge, &[]);
+}
+
+/// As `check_document`, with links to these hosts allowed too (coin explorers of payouts).
+fn check_document_linking(path: &str, page: &str, badge: &str, hosts: &[&str]) {
     assert!(page.starts_with("<!doctype html>") && page.ends_with("</html>"), "{path}");
     assert!(page.contains("<nav class=\"pill\""), "{path}: pill navigation");
-    for label in ["Home", "Blocks", "Mining", "Staking", "Supply", "Treasury", "API"] {
+    for label in ["Home", "Blocks", "Mining", "Staking", "Supply", "Treasury", "Pools", "API"] {
         assert!(page.contains(&format!(">{label}</a>")), "{path}: nav {label}");
     }
     if badge.is_empty() {
@@ -62,10 +68,10 @@ fn check_document(path: &str, page: &str, badge: &str) {
     // The only absolute URLs are plain links to the other z0 sites.
     for rest in page.split("https://").skip(1) {
         let host = rest.split(['/', '"']).next().unwrap();
-        assert!(host == "z0.network" || host.ends_with(".z0.network"), "{path}: link to {host}");
+        assert!(host == "z0.network" || host.ends_with(".z0.network") || hosts.contains(&host), "{path}: link to {host}");
     }
     for (i, _) in page.match_indices("https://") {
-        assert!(page[..i].ends_with("href=\""), "{path}: https URL outside a link");
+        assert!(page[..i].ends_with("href=\"") || page[..i].ends_with("content=\""), "{path}: https URL outside a link or a link preview tag");
     }
     assert!(!page.contains("NaN") && !page.contains("undefined"), "{path}");
     assert!(page.contains("action=\"/search\""), "{path}: search");
@@ -367,7 +373,7 @@ fn api_documentation_matches_the_handlers() {
         for e in endpoints {
             let path = e["path"].as_str().unwrap();
             let Some(request) = e["example_request"].as_str() else {
-                assert!(["/api/docs", "/api/tx/<commitment|nullifier>"].contains(&path) || (dev_net && path == "/api/checkpoint"), "{path}: no example request");
+                assert!(["/api/docs", "/api/tx/<commitment|nullifier>", "/api/page/pool/<address>"].contains(&path) || (dev_net && path == "/api/checkpoint"), "{path}: no example request");
                 continue;
             };
             let (p, q) = request.split_once('?').unwrap_or((request, ""));
@@ -393,7 +399,7 @@ fn api_documentation_matches_the_handlers() {
             assert_eq!(documented, real, "{request}: shape");
             with_example += 1;
         }
-        assert_eq!(with_example, API_DOCS.len() - if dev_net { 6 } else { 5 });
+        assert_eq!(with_example, API_DOCS.len() - if dev_net { 7 } else { 6 });
         // Paging as documented: the cursor of one answer is the next request.
         let first = json(&ex, "/api/page/blocks", "count=2");
         let next = json(&ex, "/api/page/blocks", &format!("from={}&count=2", first["older_from"]));
@@ -575,4 +581,233 @@ fn a_newer_node_fills_what_was_not_reported() {
     assert!(page.contains("Scheduled changes") && page.contains("SHA256d treasury to") && page.contains(" hours"), "{page}");
     let page = html(&ex, "/network", "");
     assert!(page.contains("Registry keys") && page.contains("2 of 3") && page.contains("20,160 blocks"), "{page}");
+}
+
+fn with_pools(chain: &Arc<Chain>, config: &str) -> Explorer {
+    let (ex, _) = explorer(chain, History::memory());
+    let ex = ex.with_pool_share(z0_explorer::pools::Config::parse(config).unwrap());
+    while ex.sync().unwrap() > 0 {}
+    ex
+}
+
+/// The visible text of the page body: no layout, tags or entities.
+fn main_text(page: &str) -> String {
+    let body = page.split("<main>").nth(1).unwrap().split("</main>").next().unwrap();
+    let mut text = String::new();
+    let mut in_tag = false;
+    for c in body.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            c if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    ["&amp;", "&quot;", "&#39;", "&lt;", "&gt;"].iter().fold(text, |t, e| t.replace(e, ""))
+}
+
+const QTC_AMOUNT: u64 = 3_000_000_000_000;
+
+/// The status file entry of a parent block as scripts/pool-share.sh writes it: by height,
+/// matured, orphaned (a Quantus block matured without its amount) or still waiting.
+fn parent_status(row: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let (h, coin) = (row["height"].as_u64().unwrap(), row["parent_chain"].as_str()?);
+    let maturity = if coin == "DOGE" { 240 } else { 100 };
+    match (coin, h % 4) {
+        ("QTC", 0 | 2) => Some(json!({"chain": coin, "status": "matured", "finalized": true, "amount": QTC_AMOUNT})),
+        ("QTC", 1) => Some(json!({"chain": coin, "status": "matured", "finalized": true, "amount": null})),
+        (_, 0 | 2) => Some(json!({"chain": coin, "status": "matured", "confirmations": 300, "maturity": maturity, "amount": row["treasury_amount"]})),
+        (_, 1) => Some(json!({"chain": coin, "status": "orphaned", "amount": row["treasury_amount"]})),
+        ("DOGE", _) => Some(json!({"chain": coin, "status": "waiting", "confirmations": 12, "maturity": maturity, "amount": row["treasury_amount"]})),
+        _ => None,
+    }
+}
+
+fn write_status(chain: &Chain, path: &std::path::Path, entry: impl Fn(&serde_json::Value) -> Option<serde_json::Value>) {
+    let mut parents = serde_json::Map::new();
+    for h in 1..=chain.tip() {
+        for r in chain.pool_rows(h) {
+            if let Some(e) = entry(&r) {
+                parents.insert(r["parent_hash"].as_str().unwrap().to_string(), e);
+            }
+        }
+    }
+    std::fs::write(path, serde_json::json!({"updated": chain.now() - 600, "share_bps": 500, "parents": parents}).to_string()).unwrap();
+}
+
+/// Expected sums of one pool's rows: matured treasury per coin, matured rows without an
+/// amount per coin, rows waiting.
+fn pool_sums(chain: &Chain, pool: &str, keep: impl Fn(u64) -> bool, entry: impl Fn(&serde_json::Value) -> Option<serde_json::Value>) -> (BTreeMap<String, u64>, BTreeMap<String, u64>, u64) {
+    let (mut treasury, mut pending, mut waiting) = (BTreeMap::new(), BTreeMap::new(), 0);
+    for h in (1..=chain.tip()).filter(|h| chain.pool_of(*h) == pool && keep(*h)) {
+        for r in chain.pool_rows(h).iter().filter(|r| r["parent_chain"].is_string()) {
+            let coin = r["parent_chain"].as_str().unwrap().to_string();
+            let e = entry(r).unwrap_or_default();
+            match (e["status"].as_str(), r["treasury_amount"].as_u64().or(e["amount"].as_u64())) {
+                (Some("matured"), Some(a)) => *treasury.entry(coin).or_default() += a,
+                (Some("matured"), None) => *pending.entry(coin).or_default() += 1,
+                (Some("orphaned"), _) => {}
+                _ => waiting += 1,
+            }
+        }
+    }
+    (treasury, pending, waiting)
+}
+
+#[test]
+fn pool_share_pages() {
+    use z0_explorer::pools::{week_label, Config};
+    let chain = Arc::new(Chain::main(9000));
+    let tip = chain.tip();
+    let week = week_label(chain.now());
+    let dir = std::env::temp_dir().join(format!("z0explorer-pools-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let status_file = dir.join("pool-status.json");
+    let _ = std::fs::remove_file(&status_file);
+    let config = format!(
+        r#"{{"share_bps": 500, "weeks": 4, "status_file": "{}", "pools": [
+            {{"name": "Alpha Pool", "address": "{POOL_A_SHORT}", "paid": [{{"week": "{week}", "coin": "DGB", "amount": 150000000, "txid": "{}"}}]}},
+            {{"address": "{POOL_B}"}}
+        ]}}"#,
+        status_file.display(),
+        "ab".repeat(32)
+    );
+
+    // No status file yet: every parent block waits and nothing is due.
+    let ex = with_pools(&chain, &config);
+    let m = json(&ex, "/api/page/pools", "");
+    assert!(m["checked"].is_null());
+    let a = &m["pools"][0];
+    assert_eq!((a["treasury"]["DGB"].as_u64(), a["due"]["DGB"].as_u64(), a["waiting"].as_u64()), (Some(0), Some(0), a["blocks"].as_u64()));
+    let p = json(&ex, &format!("/api/page/pool/{POOL_A}"), "");
+    assert!(p["blocks"].as_array().unwrap().iter().all(|b| b["status"] == "waiting" && b["share"].is_null()));
+
+    // The status file is read on the next request.
+    write_status(&chain, &status_file, parent_status);
+    let this_week = |h: u64| week_label(chain.time(h)) == week;
+    let (treasury, pending, waiting) = pool_sums(&chain, POOL_A, this_week, parent_status);
+
+    // The list: the configured pools only, this week's blocks and matured revenue per coin.
+    let m = json(&ex, "/api/page/pools", "");
+    assert_eq!((m["configured"].as_bool(), m["week"].as_str(), m["share_bps"].as_u64()), (Some(true), Some(week.as_str()), Some(500)));
+    assert_eq!(m["checked"].as_u64(), Some(chain.now() - 600));
+    let pools = m["pools"].as_array().unwrap();
+    assert_eq!(pools.len(), 2, "a pool nobody lists is not shown");
+    let mine = |pool: &str, fam: &str| (1..=tip).filter(|h| chain.pool_of(*h) == pool && chain.family(*h) == fam && this_week(*h)).count() as u64;
+    let a = &pools[0];
+    assert_eq!(a["name"], "Alpha Pool");
+    assert_eq!(a["blocks"].as_u64().unwrap(), mine(POOL_A, "sha256d") + mine(POOL_A, "scrypt") + mine(POOL_A, "qpow"));
+    for c in ["DGB", "DOGE", "QTC"] {
+        let t = treasury.get(c).copied().unwrap_or(0);
+        assert_eq!((a["treasury"][c].as_u64(), a["due"][c].as_u64()), (Some(t), Some(t * 500 / 10_000)), "{c}");
+        assert_eq!(a["pending"][c].as_u64(), Some(pending.get(c).copied().unwrap_or(0)), "{c}");
+    }
+    assert_eq!(a["waiting"].as_u64(), Some(waiting));
+    assert!(treasury["DGB"] > 0 && treasury["DGB"] < DGB_REWARD * mine(POOL_A, "sha256d"), "orphaned and waiting rows are left out");
+    assert!(treasury["QTC"] > 0 && waiting > 0);
+    assert_eq!((a["paid"]["DGB"].as_u64(), a["paid"]["DOGE"].as_u64()), (Some(150_000_000), Some(0)));
+    let page = html(&ex, "/pools", "");
+    check_document("/pools", &page, "");
+    assert!(page.contains(&format!("href=\"/pool/{POOL_A_SHORT}\">Alpha Pool</a>")) && page.contains(&format!("href=\"/pool/{POOL_B}\">")));
+    assert_eq!(page, z0_explorer::html::render_pools(&m));
+
+    // One pool by either form of its address: weeks first, then every block.
+    let all_a = |tip: u64| (1..=tip).filter(|h| chain.pool_of(*h) == POOL_A).count() as u64;
+    for key in [POOL_A_SHORT, POOL_A] {
+        let p = json(&ex, &format!("/api/page/pool/{key}"), "");
+        assert_eq!((p["address"].as_str(), p["long_address"].as_str()), (Some(POOL_A_SHORT), Some(POOL_A)));
+        let weeks = p["weeks"].as_array().unwrap();
+        assert_eq!(weeks[0]["week"], week.as_str());
+        assert_eq!(weeks[0]["paid"][0]["url"], format!("https://digiexplorer.info/tx/{}", "ab".repeat(32)));
+        assert_eq!(weeks.iter().map(|w| w["blocks"].as_u64().unwrap()).sum::<u64>(), all_a(tip));
+        assert_eq!(weeks[0]["waiting"].as_u64(), Some(waiting));
+        assert_eq!(weeks[0]["due"]["DGB"].as_u64(), Some(treasury["DGB"] / 20));
+        let (all_t, _, all_w) = pool_sums(&chain, POOL_A, |_| true, parent_status);
+        assert_eq!(weeks.iter().map(|w| w["waiting"].as_u64().unwrap()).sum::<u64>(), all_w);
+        assert_eq!(weeks.iter().map(|w| w["treasury"]["DOGE"].as_u64().unwrap()).sum::<u64>(), all_t["DOGE"]);
+        let blocks = p["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len() as u64, all_a(tip), "one row per block: the unregistered Scrypt parent is left out");
+        assert!(blocks.iter().all(|b| b["coin"].is_string()));
+        assert!(blocks.windows(2).all(|w| w[0]["height"].as_u64() > w[1]["height"].as_u64()), "newest first");
+        let find = |coin: &str, status: &str| blocks.iter().find(|b| b["coin"] == coin && b["status"] == status).unwrap();
+        let dgb = find("DGB", "matured");
+        assert_eq!((dgb["treasury"].as_u64(), dgb["share"].as_u64()), (Some(DGB_REWARD), Some(DGB_REWARD / 20)));
+        assert!(find("DGB", "orphaned")["share"].is_null());
+        assert!(find("QTC", "waiting")["treasury"].is_null());
+        let qtc = blocks.iter().find(|b| b["coin"] == "QTC" && b["treasury"].as_u64().is_some()).unwrap();
+        assert_eq!((qtc["status"].as_str(), qtc["share"].as_u64()), (Some("matured"), Some(QTC_AMOUNT / 20)));
+        let doge = find("DOGE", "waiting");
+        assert_eq!((doge["confirmations"].as_u64(), doge["maturity"].as_u64(), doge["share"].as_u64()), (Some(12), Some(240), None));
+        let page = html(&ex, &format!("/pool/{key}"), "");
+        check_document_linking("/pool", &page, "", &["digiexplorer.info"]);
+        assert_eq!(page, z0_explorer::html::render_pool(&p));
+        for text in [
+            "<h1>Alpha Pool</h1>",
+            "<h2>Weeks</h2>",
+            "<h2>Blocks</h2>",
+            "<th class=\"n\">Waiting</th>",
+            "waiting <span class=\"mute\">12/240</span>",
+            "<td>matured</td>",
+            "<span class=\"mute\">orphaned</span>",
+            "from node",
+            "1.5 DGB",
+            "<td class=\"n\">13.85</td>",
+            "<td class=\"n\">500</td>",
+            "parent chains checked",
+            &format!("href=\"/api/page/pool/{POOL_A_SHORT}\">JSON</a>"),
+        ] {
+            assert!(page.contains(text), "pool page: {text}");
+        }
+    }
+    for path in ["/pools".to_string(), format!("/pool/{POOL_A}"), format!("/pool/{POOL_B}")] {
+        let text = main_text(&html(&ex, &path, ""));
+        for bad in [";", "&middot", "\u{b7}", "\u{2192}", "\u{2014}", "\u{2013}", " - "] {
+            assert!(!text.contains(bad), "{path}: `{bad}`");
+        }
+    }
+    assert!(matches!(ex.get(&format!("/pool/{}", fake::POOL_C), ""), Reply::Html(404, _)), "only listed pools have a page");
+
+    // New blocks are picked up, and a reorganization replaces the rows it changed.
+    chain.fork_from.store(tip - 5, Ordering::SeqCst);
+    chain.fork.store(1, Ordering::SeqCst);
+    chain.height.store(tip + 3, Ordering::SeqCst);
+    let p = json(&ex, &format!("/api/page/pool/{POOL_A}"), "");
+    assert_eq!(p["blocks"][0]["height"].as_u64(), (1..=tip + 3).rev().find(|h| chain.pool_of(*h) == POOL_A));
+    assert_eq!(p["blocks"].as_array().unwrap().len() as u64, all_a(tip + 3));
+    for b in p["blocks"].as_array().unwrap() {
+        assert_eq!(b["z0_hash"].as_str().unwrap(), chain.id(b["height"].as_u64().unwrap()), "rows of the replaced blocks are read again");
+    }
+
+    // Without a config the section is an empty list.
+    let plain = synced(&chain);
+    assert!(html(&plain, "/pools", "").contains("No pools listed."));
+    assert_eq!(json(&plain, "/api/page/pools", "")["configured"], false);
+    assert!(matches!(plain.get(&format!("/pool/{POOL_A}"), ""), Reply::Html(404, _)));
+
+    // Bad configs are refused with the reason.
+    for (bad, why) in [
+        ("{}", "pools"),
+        (r#"{"pools": [{"address": "x", "paid": [{"week": "2026-12-08", "coin": "DGB", "amount": 1, "txid": "ab"}]}]}"#, "Monday"),
+        (r#"{"pools": [{"address": "x", "paid": [{"week": "2026-12-07", "coin": "DGB", "amount": 1, "txid": "<a>"}]}]}"#, "txid"),
+        (r#"{"explorers": {"QTC": "http://x/{txid}"}, "pools": []}"#, "https"),
+    ] {
+        let e = Config::parse(bad).err().unwrap();
+        assert!(e.contains(why), "{bad}: {e}");
+    }
+
+    if let Ok(dir) = std::env::var("Z0_EXPLORER_SHOTS") {
+        let out = std::path::Path::new(&dir).join("pools");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("pools.html"), html(&ex, "/pools", "")).unwrap();
+        std::fs::write(out.join("pool.html"), html(&ex, &format!("/pool/{POOL_A_SHORT}"), "")).unwrap();
+    }
+
+    // A rewritten status file replaces the old one.
+    let all_matured = |r: &Value| r["parent_chain"].as_str().map(|c| serde_json::json!({"chain": c, "status": "matured", "amount": r["treasury_amount"]}));
+    write_status(&chain, &status_file, all_matured);
+    let m = json(&ex, "/api/page/pools", "");
+    assert_eq!(m["pools"][0]["waiting"], 0);
+    assert_eq!(m["pools"][0]["treasury"]["DGB"].as_u64(), Some(pool_sums(&chain, POOL_A, this_week, all_matured).0["DGB"]));
+    let _ = std::fs::remove_dir_all(&dir);
 }

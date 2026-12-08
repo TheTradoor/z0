@@ -456,17 +456,17 @@ fn pq_hiding_profile_identity_and_salt_width_are_explicit() {
     ];
     for (actual, legacy) in identities {
         #[cfg(feature = "hiding-merkle")]
-        assert_eq!(actual, format!("{legacy}/hiding-v2-salt16"));
+        assert_eq!(actual, format!("{legacy}/hiding-v2-salt10"));
         #[cfg(not(feature = "hiding-merkle"))]
         assert_eq!(actual, legacy);
     }
     #[cfg(feature = "hiding-merkle")]
     {
         use openvm_stark_backend::StarkProtocolConfig;
-        assert_eq!(Pq128InnerConfig::MERKLE_SALT_ELEMS, 16);
-        assert_eq!(Pq128RootConfig::MERKLE_SALT_ELEMS, 16);
-        assert_eq!(Rom128InnerConfig::MERKLE_SALT_ELEMS, 16);
-        assert_eq!(Rom128RootConfig::MERKLE_SALT_ELEMS, 16);
+        assert_eq!(Pq128InnerConfig::MERKLE_SALT_ELEMS, 10);
+        assert_eq!(Pq128RootConfig::MERKLE_SALT_ELEMS, 10);
+        assert_eq!(Rom128InnerConfig::MERKLE_SALT_ELEMS, 10);
+        assert_eq!(Rom128RootConfig::MERKLE_SALT_ELEMS, 10);
     }
 }
 
@@ -818,7 +818,7 @@ fn transcript_binds_the_proof() {
     assert!(openvm_stark_backend::verifier::verify(root.config(), &vk, &proof, &mut ts).is_err());
 }
 
-/// Audit findings ZK-1 / ZK-2 (docs/security-audit.md in the z0 project).
+/// Audit findings ZK-1 / ZK-2.
 #[test]
 fn audit_zk1_zero_bit_pow_witness_and_zk2_pre_hash_are_bound() {
     let params = pq_app_params(12).unwrap();

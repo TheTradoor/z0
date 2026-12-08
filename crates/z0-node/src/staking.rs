@@ -25,6 +25,7 @@ use std::collections::HashSet;
 
 use z0_ledger::stake::{ATTESTATION_START_OFFSET, MAX_STAKE_PROOF_BYTES};
 use z0_ledger::{Ledger, StakeReject, StakeSummary, StakeTx};
+use z0_mining::header::TxDigests;
 use z0_relation::Digest64;
 
 /// Epoch length in blocks (D3).
@@ -55,6 +56,17 @@ pub struct StakePoolLimits {
 impl Default for StakePoolLimits {
     fn default() -> Self {
         Self { max_entries: 1024, max_bytes: 512 * 1024 * 1024 }
+    }
+}
+
+impl StakePoolLimits {
+    /// With a consensus block byte limit (main, test) the pool holds as many blocks' worth of
+    /// bytes as the mempool (`mempool::MEMPOOL_BLOCKS`); without (dev rules) the defaults.
+    pub fn for_block_limits(limits: &z0_ledger::BlockLimits) -> Self {
+        match limits.max_block_bytes {
+            Some(block) => Self { max_bytes: crate::mempool::MEMPOOL_BLOCKS * block, ..Self::default() },
+            None => Self::default(),
+        }
     }
 }
 
@@ -89,6 +101,8 @@ impl std::fmt::Display for StakeRefusal {
 struct Entry {
     id: Digest64,
     tx: StakeTx,
+    /// Statement and proof digests, hashed once at admission (block relay reuses them).
+    digests: TxDigests,
     keys: Vec<Digest64>,
     /// On the Dandelion stem: kept out of templates until fluffed.
     embargoed: bool,
@@ -187,6 +201,11 @@ impl StakePool {
         self.entries.iter().any(|e| e.id == *id && e.embargoed)
     }
 
+    /// Every admitted transaction with its statement and proof digests, arrival order.
+    pub fn iter(&self) -> impl Iterator<Item = (&StakeTx, &TxDigests)> {
+        self.entries.iter().map(|e| (&e.tx, &e.digests))
+    }
+
     /// Full admission against the ledger tip (proof verified by the ledger's stake verifier).
     pub fn admit(&mut self, ledger: &Ledger, tx: StakeTx, payment_spends: impl Fn(&Digest64) -> bool) -> Result<(Digest64, StakeSummary), StakeRefusal> {
         // Registry updates (kind 7) carry signatures only: accepted on chains without staking.
@@ -211,7 +230,8 @@ impl StakePool {
         }
         self.keys.extend(k.iter().copied());
         self.bytes += size;
-        self.entries.push(Entry { id, tx, keys: k, embargoed: false });
+        let digests = TxDigests::of(&tx.statement, &tx.proof);
+        self.entries.push(Entry { id, tx, digests, keys: k, embargoed: false });
         Ok((id, summary))
     }
 

@@ -236,8 +236,8 @@ fn phrase_subaddresses_proofs_watch_only_rpc_and_supply() {
     let mixed = ViewKey::from_json(&serde_json::to_vec(&mixed).unwrap()).unwrap();
     assert!(Wallet::create_watch_only(&mixed, PASS, KdfParams::insecure_for_tests(), 0).is_err());
 
-    // 5) The exchange wallet RPC: payments to subaddresses become final, then a transfer that
-    // spends bob's subaddress note.
+    // 5) The exchange wallet RPC: payments to subaddresses become spendable, then a transfer
+    // that spends bob's subaddress note.
     mine_n(&node, 62);
     let a_path = d.join("a.json");
     let mut a = Wallet::create("z0-dev", PASS, KdfParams::insecure_for_tests()).unwrap();
@@ -253,7 +253,7 @@ fn phrase_subaddresses_proofs_watch_only_rpc_and_supply() {
     };
     let bal = ok("get_balance", json!({}));
     assert_eq!(bal["balance"].as_u64().unwrap(), e.balance().total);
-    assert_eq!(bal["unlocked"].as_u64().unwrap(), 1_055_000, "payment notes final; the reward is immature");
+    assert_eq!(bal["unlocked"].as_u64().unwrap(), 1_055_000, "payment notes spendable; the reward is immature");
     let per = bal["per_subaddress"].as_array().unwrap();
     assert_eq!(per.iter().find(|p| p["index"] == 1).unwrap()["balance"], 700_000);
     let addrs = ok("list_addresses", json!({}));
@@ -267,7 +267,9 @@ fn phrase_subaddresses_proofs_watch_only_rpc_and_supply() {
     let tin = ok("get_transfers", json!({"out": false}));
     let list = tin["transfers"].as_array().unwrap();
     assert_eq!(list.len(), 5);
-    assert!(list.iter().filter(|t| t["kind"] == "payment").all(|t| t["final"] == true));
+    // Deep and spendable, not final: this chain has no stake checkpoints.
+    assert_eq!(tin["finalized_height"], 0);
+    assert!(list.iter().filter(|t| t["kind"] == "payment").all(|t| t["final"] == false && t["confirmations"].as_u64() > Some(60)));
     let only1 = ok("get_transfers", json!({"subaddress": 1}));
     assert_eq!(only1["transfers"].as_array().unwrap().len(), 1);
     assert!(svc.handle(&json!({"method": "transfer", "params": {"address": "nope", "amount": 1}}))["error"].is_string());
@@ -350,7 +352,7 @@ fn phrase_subaddresses_proofs_watch_only_rpc_and_supply() {
     assert_eq!(by_id["height"], h1);
     let nf = p["nullifiers"][0].as_str().unwrap();
     let st = call(&node, "gettxstatus", json!({"nullifier": nf}));
-    assert_eq!((st["found"].clone(), st["height"].clone(), st["final"].clone()), (json!(true), json!(h1), json!(true)));
+    assert_eq!((st["found"].clone(), st["height"].clone(), st["final"].clone()), (json!(true), json!(h1), json!(false)));
     let st = call(&node, "gettxstatus", json!({"commitment": hex::encode(p1[0].0)}));
     assert_eq!((st["kind"].clone(), st["height"].clone()), (json!("output"), json!(h1)));
     assert_eq!(call(&node, "gettxstatus", json!({"commitment": "ab".repeat(64)}))["found"], false);

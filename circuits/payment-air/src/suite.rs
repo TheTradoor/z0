@@ -14,15 +14,19 @@
 //! before the shapes; without it the notes have version 2, so the manifests of the version 2
 //! suites stay byte-identical. The node checks the suite's note version against its chain's.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
 
-use openvm_stark_backend::{codec::Decode, keygen::types::MultiStarkVerifyingKey, proof::Proof};
+use openvm_stark_backend::keygen::types::MultiStarkVerifyingKey;
 use sha3::{Digest, Sha3_512};
 use z0_relation::{TransportContext, PaymentStatement};
 
 use crate::{
-    payment::{payment_program_v, KeyMode, PaymentVerifier, Shape, DEV_MATURITY, NOTE_V2, NOTE_V3},
-    verifier::{shape_airs, ShapeVerifier},
+    payment::{payment_program_v, setup_airs, KeyMode, PaymentVerifier, Shape, DEV_MATURITY, NOTE_V2, NOTE_V3},
+    verifier::{shape_names, ShapeVerifier},
     Engine, SC,
 };
 
@@ -50,12 +54,12 @@ impl ShapeVerifier {
     /// shape's other AIRs (a key of another program fails every proof).
     pub fn from_vk(engine: Engine, program: crate::program::Program, vk: MultiStarkVerifyingKey<SC>) -> Result<Self, String> {
         crate::verifier::required_airs(&vk).map_err(|e| format!("verifying key: {e:?}"))?;
-        let (airs, names) = shape_airs(&program);
+        let names = shape_names(&program);
         let total = vk.inner.per_air.len();
-        if total < airs.len() {
-            return Err(format!("verifying key has {total} AIRs, the program alone has {}", airs.len()));
+        if total < names.len() {
+            return Err(format!("verifying key has {total} AIRs, the program alone has {}", names.len()));
         }
-        Ok(Self { engine, extra_airs: total - names.len(), vk, program, names })
+        Ok(Self { engine, extra_airs: total - names.len(), vk, program, names, prep: None })
     }
 }
 
@@ -80,11 +84,26 @@ impl PaymentVerifier {
         maturity: u64,
         note_version: u16,
     ) -> Result<Self, String> {
+        Self::from_vk_cached(engine, mode, shape, vk, maturity, note_version, None)
+    }
+
+    /// [`Self::from_vk_v`] with the preprocessed commitment read from (or written to) the cache
+    /// file `cache` (see `prep_cache`).
+    pub fn from_vk_cached(
+        engine: Engine,
+        mode: KeyMode,
+        shape: Shape,
+        vk: MultiStarkVerifyingKey<SC>,
+        maturity: u64,
+        note_version: u16,
+        cache: Option<&Path>,
+    ) -> Result<Self, String> {
         if note_version != NOTE_V2 && note_version != NOTE_V3 {
             return Err(format!("note version {note_version} is not supported"));
         }
         let (program, ids) = payment_program_v(mode, shape, note_version);
-        Ok(Self { inner: ShapeVerifier::from_vk(engine, program, vk)?, ids, maturity })
+        let inner = ShapeVerifier::from_vk(engine, program, vk)?.with_prep_cached(|| setup_airs(mode, shape, note_version), cache)?;
+        Ok(Self { inner, ids, maturity })
     }
 }
 
@@ -185,6 +204,12 @@ pub fn read_suite_manifest(dir: &Path, manifest_sha3_512: &str) -> Result<Manife
     Ok(Manifest { maturity: maturity.unwrap_or(DEV_MATURITY), note_version: note.unwrap_or(NOTE_V2), entries: out })
 }
 
+/// The verifier of one shape, built when the shape is first used.
+pub struct LazyVerifier {
+    vk: Mutex<Option<MultiStarkVerifyingKey<SC>>>,
+    built: OnceLock<Result<PaymentVerifier, String>>,
+}
+
 /// One suite: a verifier per shape.
 pub struct SuiteVerifier {
     pub mode: KeyMode,
@@ -194,13 +219,25 @@ pub struct SuiteVerifier {
     /// the suite's note version (2, or 3 from the manifest's `note 3` line): a node checks it
     /// against its chain's note version
     pub note_version: u16,
-    pub shapes: HashMap<Shape, PaymentVerifier>,
+    shapes: HashMap<Shape, LazyVerifier>,
+    log_stacked_height: usize,
+    /// where the preprocessed commitments are cached, one file per shape
+    cache: Option<PathBuf>,
+    /// one shape is built at a time (the build peaks at about 1.5 GB)
+    building: Mutex<()>,
 }
 
 impl SuiteVerifier {
     /// Load `dir` (manifest + key files); refuses unless `SHA3-512(manifest) == manifest_sha3_512`
     /// and every key file matches its manifest digest.
     pub fn load(dir: &Path, manifest_sha3_512: &str, mode: KeyMode, log_stacked_height: usize) -> Result<Self, String> {
+        Self::load_cached(dir, manifest_sha3_512, mode, log_stacked_height, None)
+    }
+
+    /// [`Self::load`] with the preprocessed commitments cached in `cache` (pqzk build), in a
+    /// directory per manifest. Keys are read and checked here; a shape's verifier is built when
+    /// the shape is first used (or by [`Self::build_all`]).
+    pub fn load_cached(dir: &Path, manifest_sha3_512: &str, mode: KeyMode, log_stacked_height: usize, cache: Option<&Path>) -> Result<Self, String> {
         let mut shapes = HashMap::new();
         let Manifest { maturity, note_version, entries } = read_suite_manifest(dir, manifest_sha3_512)?;
         for (shape, digest, file) in entries {
@@ -209,12 +246,39 @@ impl SuiteVerifier {
                 return Err(format!("key file {file} differs from its manifest digest"));
             }
             let vk = decode_vk(&bytes)?;
-            let v = PaymentVerifier::from_vk_v(crate::engine(log_stacked_height), mode, shape, vk, maturity, note_version)?;
-            if shapes.insert(shape, v).is_some() {
+            crate::verifier::required_airs(&vk).map_err(|e| format!("{file}: {e:?}"))?;
+            if shapes.insert(shape, LazyVerifier { vk: Mutex::new(Some(vk)), built: OnceLock::new() }).is_some() {
                 return Err(format!("shape {}x{} listed twice", shape.n_in, shape.n_out));
             }
         }
-        Ok(Self { mode, maturity, note_version, shapes })
+        let pin = manifest_sha3_512.trim().to_ascii_lowercase();
+        let cache = cache.map(|c| c.join(format!("pa2-{}", &pin[..32.min(pin.len())])));
+        Ok(Self { mode, maturity, note_version, shapes, log_stacked_height, cache, building: Mutex::new(()) })
+    }
+
+    /// The shapes this suite has keys for.
+    pub fn shapes(&self) -> Vec<Shape> {
+        self.shapes.keys().copied().collect()
+    }
+
+    /// The verifier of `shape`, built on first use.
+    pub fn shape(&self, shape: Shape) -> Result<&PaymentVerifier, String> {
+        let lazy = self.shapes.get(&shape).ok_or_else(|| format!("no pinned key for shape {}x{}", shape.n_in, shape.n_out))?;
+        let built = lazy.built.get_or_init(|| {
+            let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
+            let vk = lazy.vk.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("verifying key already used")?;
+            let path = self.cache.as_ref().map(|c| c.join(format!("prep_{}x{}.bin", shape.n_in, shape.n_out)));
+            let engine = crate::engine(self.log_stacked_height);
+            PaymentVerifier::from_vk_cached(engine, self.mode, shape, vk, self.maturity, self.note_version, path.as_deref())
+        });
+        built.as_ref().map_err(|e| format!("shape {}x{}: {e}", shape.n_in, shape.n_out))
+    }
+
+    /// Build every shape now (to have the first payments verified without the wait).
+    pub fn build_all(&self) -> Result<(), String> {
+        let mut shapes = self.shapes();
+        shapes.sort_by_key(|s| (s.n_in, s.n_out));
+        shapes.into_iter().try_for_each(|s| self.shape(s).map(|_| ()))
     }
 
     /// Verify a payment: the statement's shape selects the pinned key; the proof bytes decode as
@@ -222,8 +286,7 @@ impl SuiteVerifier {
     pub fn verify(&self, statement: &[u8], proof: &[u8], ctx: &TransportContext) -> Result<(), String> {
         let st = PaymentStatement::from_bytes(statement).map_err(|e| format!("statement: {e:?}"))?;
         let shape = Shape::new(st.input_nullifiers.len(), st.outputs.len()).ok_or("unsupported shape")?;
-        let v = self.shapes.get(&shape).ok_or_else(|| format!("no pinned key for shape {}x{}", shape.n_in, shape.n_out))?;
-        let proof = Proof::<SC>::decode_from_bytes(proof).map_err(|e| format!("proof decode: {e}"))?;
-        v.verify(&proof, statement, ctx).map_err(|e| format!("{e:?}"))
+        let v = self.shape(shape)?;
+        v.verify_bytes(proof, statement, ctx).map_err(|e| format!("{e:?}"))
     }
 }

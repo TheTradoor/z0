@@ -74,32 +74,27 @@ where
     let num_sumcheck_rounds = whir_params.num_sumcheck_rounds();
     let twiddles = DftTwiddles::new(l_skip);
 
-    // Phase 1: MLE conversion using allocation-free eval_to_coeff_cpu
-    let mles: Vec<Vec<SC::F>> = tracing::info_span!("whir_mle_conversion").in_scope(|| {
-        committed_mats
-            .par_iter()
-            .flat_map(|(mat, _)| {
-                mat.par_columns().map(|col| {
+    // MLE evaluations of the columns, batched by `mu` a few columns at a time
+    const COLS: usize = 16;
+    let mut f_evals: Vec<SC::EF> = SC::EF::zero_vec(1usize << m);
+    tracing::info_span!("whir_f_evals_batch").in_scope(|| {
+        let cols: Vec<&[SC::F]> = committed_mats.iter().flat_map(|(mat, _)| mat.columns()).collect();
+        for (chunk, mus) in cols.chunks(COLS).zip(mu_powers.chunks(COLS)) {
+            let mles: Vec<Vec<SC::F>> = chunk
+                .par_iter()
+                .map(|col| {
                     let mut x = eval_to_coeff_cpu(col, &twiddles);
                     Mle::coeffs_to_evals_inplace(&mut x);
                     x
                 })
-            })
-            .collect()
+                .collect();
+            f_evals.par_iter_mut().enumerate().for_each(|(i, f)| {
+                for (mle_j, mu_j) in mles.iter().zip(mus) {
+                    *f += *mu_j * mle_j[i];
+                }
+            });
+        }
     });
-
-    // Phase 2: Batch into f_evals, then drop mles to free ~300MB
-    let mut f_evals: Vec<SC::EF> = tracing::info_span!("whir_f_evals_batch").in_scope(|| {
-        (0..1usize << m)
-            .into_par_iter()
-            .map(|i| {
-                mles.iter()
-                    .zip(mu_powers.iter())
-                    .fold(SC::EF::ZERO, |acc, (mle_j, mu_j)| acc + *mu_j * mle_j[i])
-            })
-            .collect()
-    });
-    drop(mles);
 
     let mut w_evals = evals_mobius_eq_hypercube(u);
 
@@ -240,6 +235,13 @@ where
             query_indices.push(index as usize);
         }
         let mut zs = Vec::with_capacity(num_queries);
+        let mut round0_rows = Vec::new();
+        if whir_round == 0 {
+            for (mat, tree) in committed_mats {
+                assert_eq!(tree.codeword_height(), 1 << log_rs_domain_size);
+                round0_rows.push(tree.opened_rows_of(mat, &query_indices)?.into_iter());
+            }
+        }
         if !is_last_round {
             codeword_opened_values.push(vec![]);
             codeword_merkle_proofs.push(vec![]);
@@ -256,8 +258,7 @@ where
                 for com_idx in 0..committed_mats.len() {
                     debug_assert_eq!(initial_round_merkle_proofs[com_idx].len(), query_idx);
                     let tree = &committed_mats[com_idx].1;
-                    assert_eq!(tree.backing_matrix().height(), 1 << log_rs_domain_size);
-                    let opened_rows = tree.get_opened_rows(index)?;
+                    let opened_rows = round0_rows[com_idx].next().expect("one row set per query");
                     initial_round_opened_rows[com_idx].push(opened_rows);
                     debug_assert_eq!(tree.proof_depth(), depth);
                     let proof = tree.query_merkle_proof(index)?;
@@ -468,7 +469,7 @@ where
                     num_leaves,
                     bb_salts,
                     salt_width * ef_width,
-                    query_stride,
+                    |r| r % query_stride,
                 );
                 return unsafe { reinterpret_vec(d) };
             }

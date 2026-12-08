@@ -2,11 +2,13 @@
 //!
 //! `submit` validates, in order:
 //! 1. known parent, version, family, height;
-//! 2. timestamp: strictly after the upper median of up to 11 predecessors; more than
-//!    `future_limit` ahead of local UTC (900 s on main and test, 7200 s on dev) is DEFERRED,
-//!    not invalid;
-//! 3. the target equals the family's ASERT value derived from the parent, never the candidate's
-//!    claim;
+//! 2. timestamp: strictly after the upper median of up to 11 predecessors and no earlier than
+//!    the family's minimum spacing after the nearest ancestor of the same family
+//!    (`work::family_min_time`); more than `future_limit` ahead of local UTC (300 s on main
+//!    and test, 7200 s on dev) is DEFERRED, not invalid;
+//! 3. the target equals the family's ASERT value at the block's reference time
+//!    (`work::reference_time`: the parent's time, or the block's own time less the stall
+//!    grace when the chain was silent), never the candidate's claim;
 //! 4. body root and header commitment;
 //! 5. the seal, which must be of the header's family, against that target;
 //! 6. the treasury rule: the parent block pays the z0 treasury all of its miner revenue (SOAP, 100%;
@@ -17,42 +19,54 @@
 //! Proof families (both at launch): SHA256d AuxPoW (eCash and other
 //! Bitcoin-format parents) and Quantus QPoW. Each family has its own target schedule; see `work`.
 //!
-//! Fork choice: `work::chain_score`, the product over
-//! families of (base + cumulative family work). A side branch replaces the tip only with a
-//! STRICTLY higher score (ties keep the tip), only through the ledger's full re-validation, and
-//! never across finalized history. With one family this is exactly the cumulative-work rule.
+//! Fork choice: the sum of `work::block_weight` over the chain. A block weighs its work relative
+//! to its family's reference work, scaled by the geometric mean of the family references, and
+//! a quarter of that while its family holds more than six of the latest twelve blocks. A side branch
+//! replaces the tip with a higher score, or with an equal score and the smaller block id, so
+//! every node resolves a tie the same way; only through the ledger's full re-validation, and
+//! never across finalized history. With one family the score orders like cumulative work.
+//!
+//! Detached blocks (`set_side_depth`, off by default): a block whose parent's body the ledger
+//! does not hold, or whose parent is an active block more than the side depth below the tip,
+//! is checked as far as its header goes and recorded with its score, but the ledger does not
+//! take its body. Old fork points are cheap to mine on (ASERT eases with time), so a deep
+//! branch gets bodies only once its score beats the tip: `missing_bodies` lists what to offer
+//! again after `want`. Nothing here is finality; any branch above the ledger's finalized
+//! height can still win. At most `MAX_DETACHED` detached headers are kept, the lightest
+//! dropped first, and none that forks below what the ledger can still disconnect.
 //!
 //! Parent anchoring (docs/parent-anchoring.md; OFF unless `set_anchoring`): after step 6, the
 //! block's relay section is applied to its branch's relay view (R2, `relay`) and the seal's
-//! anchors are checked (R1, R3-R5, `anchor`). The relay section and anchor declarations are
+//! anchors are checked (R1, R3-R5, `anchor`). A block stamped several block spacings after
+//! its parent may relay that many times the per-block header limit (`work::relay_budget`), so
+//! the view catches up after a silence. The relay section and anchor declarations are
 //! bound into the body root. Without anchoring, blocks and their bytes carry none of this.
 //!
 //! Open: header and seal persistence across restarts (the ledger journal stores bodies only),
 //! orphan block handling, peer networking.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use z0_ledger::{
-    Accepted, BlockBody, BlockId, ChainParams, Ledger, LedgerError, PaymentProofVerifier, RewardPolicy, StakeProofVerifier,
-    StakeTx,
+    Accepted, BlockBody, BlockId, BodyDigest, ChainParams, Ledger, LedgerError, PaymentProofVerifier, RewardPolicy,
+    StakeProofVerifier, StakeTx,
 };
 use z0_qpow::{QuantusSeal, SealError};
 
 use crate::anchor::{anchor_digest, check_anchors, AnchorCtx, AnchorError, BlockSeal};
-use crate::auxpow::{AuxPow, AuxPowError, PowHash};
+use crate::auxpow::{AuxPow, AuxPowError};
 use crate::big::U320;
-use crate::header::{body_root_anchored, ChildHeader, HEADER_VERSION};
+use crate::header::{body_root_anchored, body_root_of_digest, ChildHeader, HEADER_VERSION};
+use crate::headers;
 use crate::governance::{ChainSpecCodec, Registry, RegistryRules};
 use crate::registry::AnchorParams;
 use z0_ledger::governance::{GovernanceParams, GovernanceReject, GovernanceState};
-use crate::relay::{BranchRelay, RelayBatch, RelayNode, RelayStore};
+use crate::relay::{read_views, BranchRelay, RelayBatch, RelayNode, RelayStore, RelayWriter};
 use crate::parents::ProofFamily;
 use crate::treasury::{self, TreasuryError};
-use crate::work::{
-    chain_score, check_time, cmp_score, expected_target, family_spacing_at, work, FamilyState, TimeCheck, WorkParams, MEDIAN_WINDOW,
-};
+use crate::work::{expected_target, family_min_time, family_spacing_at, is_active, median_time, reference_time, relay_budget, work, FamilyState, WorkParams, MEDIAN_WINDOW};
 
 /// A block's proof of work, one variant per proof family.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +116,8 @@ pub enum ChainError {
     SealFamilyMismatch,
     BadHeight,
     TimeNotAfterMedian,
+    /// Header time too close to the nearest ancestor of the same family.
+    FamilySpacing,
     /// Local quarantine: retry when the local clock catches up. Not a consensus invalidity.
     Deferred,
     WrongTarget,
@@ -123,9 +139,10 @@ pub enum ChainError {
 pub enum Submitted {
     /// Extended the tip.
     Extended,
-    /// Valid header on a side branch with no higher score than the tip (stored).
+    /// Valid header on a side branch that does not beat the tip (stored).
     SideBranch,
-    /// Side branch had a strictly higher score; the ledger reorganized to it.
+    /// Side branch beat the tip (higher score, or equal score and smaller id); the ledger
+    /// reorganized to it.
     Reorganized,
     /// Side branch scored higher but failed full validation; tip unchanged.
     ReorgRejected(LedgerError),
@@ -136,27 +153,88 @@ struct HeaderNode {
     parent: BlockId,
     height: u64,
     time: u64,
-    /// Each family's schedule in the ancestry, this block inclusive (block counts, last
-    /// height, ASERT anchor and ideal schedule).
+    /// Each family's schedule in the ancestry, this block inclusive.
     families: Vec<FamilyState>,
     /// Cumulative work of each family, this block inclusive.
     family_work: Vec<U320>,
-    score: Vec<u64>,
+    /// Reference work of each family (`work::next_reference`), this block inclusive.
+    references: Vec<U320>,
+    /// Family index of this block (0 at the genesis, which belongs to no family).
+    family: usize,
+    /// Family indexes of the latest blocks, this one last (`headers::Ancestry::recent`).
+    recent: Vec<u8>,
+    /// Height of each family's latest block in the ancestry (0 before its first).
+    last_heights: Vec<u64>,
+    /// Sum of `work::block_weight` over the ancestry, this block inclusive.
+    score: U320,
     /// Parent-relay view after this block (anchoring only).
     relay: Option<Arc<BranchRelay>>,
     /// Registry updates of this branch, this block inclusive.
     gov: Arc<GovernanceState>,
 }
 
+impl HeaderNode {
+    fn ancestry(&self) -> headers::Ancestry<'_> {
+        headers::Ancestry {
+            height: self.height,
+            time: self.time,
+            families: &self.families,
+            family_work: &self.family_work,
+            references: &self.references,
+            family: self.family,
+            recent: &self.recent,
+            score: self.score,
+        }
+    }
+}
+
+/// The last reorganization of the active chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reorg {
+    /// Height of the common ancestor.
+    pub fork_height: u64,
+    /// Active blocks that were disconnected.
+    pub depth: u64,
+}
+
+z0_ledger::snap_struct!(Reorg { fork_height, depth });
+
+const CHECKPOINT_MAGIC: [u8; 8] = *b"z0chain2";
+
+/// Most block ids marked wanted at once.
+const MAX_WANTED: usize = 1 << 16;
+
+/// Most detached headers kept. A branch longer than the node can reorganize is of no use.
+pub const MAX_DETACHED: usize = 1 << 16;
+
+/// One family on the tip, for operators (`Chain::tip_lanes`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaneState {
+    pub blocks: u64,
+    pub last_height: u64,
+    pub last_time: u64,
+    pub next_target: U320,
+}
+
 pub struct Chain {
     ledger: Ledger,
     work: WorkParams,
-    bases: Vec<U320>,
     headers: HashMap<BlockId, HeaderNode>,
+    /// Side blocks deeper than this below the tip are detached; `None`: never.
+    side_depth: Option<u64>,
+    /// Blocks whose bodies are accepted wherever they fork (a branch that beat the tip).
+    wanted: HashSet<BlockId>,
+    /// Detached headers by block weight, lightest first.
+    detached: BTreeSet<(U320, BlockId)>,
+    last_reorg: Option<Reorg>,
+    /// Blocks that hold a relay view, by height (the genesis block is not listed).
+    views: std::collections::BTreeMap<u64, Vec<BlockId>>,
     /// Parent anchoring: the registry and the shared store of validated relayed headers.
     anchoring: Option<(AnchorParams, RelayStore)>,
     /// Genesis registry and update payload rules (`set_governance`); `None`: no updates.
     rules: Option<Arc<RegistryRules>>,
+    /// Headers below this height (but the genesis) are dropped: the ledger archived them.
+    pruned_below: u64,
 }
 
 impl Chain {
@@ -170,8 +248,6 @@ impl Chain {
         let genesis = Self::genesis_header(&work_params);
         let ledger = Ledger::new(ledger_params, genesis.commitment(), verifier, rewards);
         let n = work_params.families.len();
-        let bases: Vec<U320> = work_params.families.iter().map(|f| work(f.initial_target)).collect();
-        let zero = vec![U320::ZERO; n];
         let mut headers = HashMap::new();
         headers.insert(
             ledger.genesis_id(),
@@ -179,14 +255,30 @@ impl Chain {
                 parent: [0; 64],
                 height: 0,
                 time: work_params.genesis_time,
-                families: vec![FamilyState::default(); n],
-                score: chain_score(&zero, &bases),
-                family_work: zero,
+                families: vec![FamilyState::genesis(work_params.genesis_time); n],
+                family_work: vec![U320::ZERO; n],
+                references: work_params.families.iter().map(|f| work(f.initial_target)).collect(),
+                family: 0,
+                recent: Vec::new(),
+                last_heights: vec![0; n],
+                score: U320::ZERO,
                 relay: None,
                 gov: Arc::new(GovernanceState::default()),
             },
         );
-        Ok(Self { ledger, work: work_params, bases, headers, anchoring: None, rules: None })
+        Ok(Self {
+            ledger,
+            work: work_params,
+            headers,
+            side_depth: None,
+            wanted: HashSet::new(),
+            detached: BTreeSet::new(),
+            last_reorg: None,
+            views: Default::default(),
+            anchoring: None,
+            rules: None,
+            pruned_below: 0,
+        })
     }
 
     /// Emission v2 genesis (`Ledger::set_genesis_emission`): the profile's supply and the
@@ -324,35 +416,79 @@ impl Chain {
         Ok(store.prevalidate(&entry, raw)?.hash)
     }
 
+    /// As `prevalidate_relay`, for a header as its chain's node serialises it. Returns the
+    /// relay encoding, which is what a block must carry.
+    pub fn admit_relay(&mut self, chain: u8, raw: &[u8]) -> Result<Vec<u8>, AnchorError> {
+        let format = self
+            .anchors_after(&self.ledger.tip_id())
+            .ok_or(AnchorError::NotEnabled)?
+            .chain(chain)
+            .ok_or(AnchorError::UnknownChain(chain))?
+            .format;
+        let relay = crate::relay::canonical_header(format, raw)?;
+        self.prevalidate_relay(chain, &relay)?;
+        Ok(relay)
+    }
+
     /// Order `candidates` (raw relay headers of `chain`) into a batch extending the relay view
-    /// of block `id`: only headers not yet relayed there whose parent is relayed or earlier in
-    /// the batch, at most the chain's per-block cap. Validity is not checked (submission does).
-    pub fn plan_relay(&self, id: &BlockId, chain: u8, candidates: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    /// of block `id` in a block with header time `time`: only headers not yet relayed there
+    /// whose parent is relayed or earlier in the batch, whose time the block may carry and
+    /// which the relay window admits, at most the chain's per-block cap times the relay budget
+    /// of that time. Validity is not checked (submission does).
+    pub fn plan_relay(&self, id: &BlockId, chain: u8, candidates: &[Vec<u8>], time: u64) -> Vec<Vec<u8>> {
         let Some(params) = self.anchors_after(id) else { return vec![] };
         let (Some(entry), Some(view)) = (params.chain(chain), self.relay_view(id)) else { return vec![] };
+        let cap = entry.max_headers_per_block as usize * self.relay_budget(id, time).unwrap_or(1) as usize;
         let parsed: Vec<(usize, crate::relay::ParsedHeader)> = candidates
             .iter()
             .enumerate()
             .filter_map(|(i, raw)| crate::relay::parse_header(entry.format, raw).ok().map(|h| (i, h)))
             .filter(|(_, h)| !view.contains(entry, &h.hash))
+            // A Quantus header's time is known from its proof, recorded at admission.
+            .filter(|(_, h)| self.relay_node(chain, &h.hash).map_or(h.time, |n| n.time) <= time.saturating_add(crate::work::FUTURE_LIMIT))
             .collect();
-        let mut known: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+        // The window as submission will see it, header by header.
+        let mut top = view.top(entry);
+        let tip = params.index(chain).map(|i| view.tip(i, entry));
+        let mut best = tip.and_then(|t| self.relay_node(chain, &t)).map(|n| (n.height, n.work));
+        let mut known: HashMap<[u8; 32], u64> = HashMap::new();
         let mut out = Vec::new();
         let mut progress = true;
-        while progress && out.len() < entry.max_headers_per_block as usize {
+        while progress && out.len() < cap {
             progress = false;
             for (i, h) in &parsed {
-                if out.len() >= entry.max_headers_per_block as usize {
+                if out.len() >= cap {
                     break;
                 }
-                if !known.contains(&h.hash) && (view.contains(entry, &h.prev) || known.contains(&h.prev)) {
-                    known.insert(h.hash);
-                    out.push(candidates[*i].clone());
-                    progress = true;
+                if known.contains_key(&h.hash) {
+                    continue;
                 }
+                let Some(parent) = known.get(&h.prev).copied().or_else(|| view.height_of(entry, &h.prev)) else { continue };
+                let height = parent + 1;
+                if best.is_some_and(|b| crate::relay::check_window(top, b.0, height).is_err()) {
+                    continue;
+                }
+                known.insert(h.hash, height);
+                top = top.max(height);
+                if let (Some(node), Some(b)) = (self.relay_node(chain, &h.hash), best.as_mut()) {
+                    if node.work > b.1 {
+                        *b = (height, node.work);
+                    }
+                }
+                out.push(candidates[*i].clone());
+                progress = true;
             }
         }
         out
+    }
+
+    /// Whether a block on `id` may still relay `raw`, an admitted header of `chain`: not relayed
+    /// there and not below the relay window. One too far ahead may become relayable later.
+    pub fn relay_pending(&self, id: &BlockId, chain: u8, raw: &[u8]) -> bool {
+        let Some(params) = self.anchors_after(id) else { return false };
+        let (Some(entry), Some(view)) = (params.chain(chain), self.relay_view(id)) else { return false };
+        let Ok(h) = crate::relay::parse_header(entry.format, raw) else { return false };
+        !view.contains(entry, &h.hash) && self.relay_node(chain, &h.hash).is_some_and(|n| n.height + crate::relay::RELAY_WINDOW > view.top(entry))
     }
 
     /// The genesis header: no work, empty body, genesis time, family 0's initial target recorded.
@@ -371,6 +507,16 @@ impl Chain {
 
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
+    }
+
+    /// See `Ledger::set_body_source`.
+    pub fn set_body_source(&mut self, source: Box<dyn z0_ledger::BodySource>, keep: u64) {
+        self.ledger.set_body_source(source, keep);
+    }
+
+    /// Keep the ledger's data below the reorg horizon in `dir` (`Ledger::set_archive`).
+    pub fn set_archive(&mut self, dir: &std::path::Path) -> Result<(), LedgerError> {
+        self.ledger.set_archive(dir)
     }
 
     /// Verify stake transactions with `verifier` (default: refused). Only before any block.
@@ -414,6 +560,16 @@ impl Chain {
         self.ledger.set_registry(params)
     }
 
+    /// Fee floor of payments, before the first block (see `Ledger::set_fee_floor`).
+    pub fn set_fee_floor(&mut self, floor: z0_ledger::FeeFloor) -> Result<(), LedgerError> {
+        self.ledger.set_fee_floor(floor)
+    }
+
+    /// Reward accounts, before the first block (see `Ledger::set_reward_accounts`).
+    pub fn set_reward_accounts(&mut self, params: z0_ledger::accounts::RewardAccountParams) -> Result<(), LedgerError> {
+        self.ledger.set_reward_accounts(params)
+    }
+
     /// Payment proof suites (AG-1), before the first block (see `Ledger::set_payment_suites`).
     pub fn set_payment_suites(&mut self, suites: Vec<z0_ledger::PaymentSuite>) -> Result<(), LedgerError> {
         self.ledger.set_payment_suites(suites)
@@ -437,21 +593,31 @@ impl Chain {
         Self::total(&self.headers[&self.ledger.tip_id()].family_work)
     }
 
+    /// Fork-choice score of block `id`: the sum of the block weights of its ancestry.
+    pub fn score(&self, id: &BlockId) -> Option<U320> {
+        self.headers.get(id).map(|n| n.score)
+    }
+
+    /// Fork-choice order: the higher score, then the smaller block id.
+    fn beats(&self, id: &BlockId, other: &BlockId) -> bool {
+        headers::beats(&self.headers[id].score, id, &self.headers[other].score, other)
+    }
+
     /// Per-family block counts of the tip.
     pub fn tip_family_blocks(&self) -> Vec<u64> {
         self.headers[&self.ledger.tip_id()].families.iter().map(|f| f.blocks).collect()
     }
 
-    /// Families active at the tip (a block among the last `ACTIVE_WINDOW` blocks), 0..=3.
+    /// Families active at the tip (`work::is_active`), 0..=3.
     pub fn tip_active_families(&self) -> u64 {
         let tip = &self.headers[&self.ledger.tip_id()];
-        tip.families.iter().filter(|f| f.blocks > 0 && tip.height - f.last_height < crate::work::ACTIVE_WINDOW).count() as u64
+        tip.families.iter().filter(|f| is_active(&self.work, f, tip.time)).count() as u64
     }
 
     /// Spacing in force for the next block of each family on the tip, in seconds.
     pub fn tip_family_spacing(&self) -> Vec<u64> {
         let tip = &self.headers[&self.ledger.tip_id()];
-        (0..tip.families.len()).map(|f| family_spacing_at(&self.work, &tip.families, tip.height, f)).collect()
+        (0..tip.families.len()).map(|f| family_spacing_at(&self.work, &tip.families, tip.time, f)).collect()
     }
 
     pub fn cumulative_work(&self, id: &BlockId) -> Option<U320> {
@@ -463,9 +629,369 @@ impl Chain {
         self.work.families.iter().position(|f| f.family == family)
     }
 
-    /// Finality comes from the checkpoint layer (not defined yet); this only forwards it.
+    /// Mark the active block at `height` final (`Ledger::finalize`). The node calls it with the
+    /// height of a final checkpoint only. The relay views of blocks below the final one are
+    /// released: no block can attach there. The relay store is cut below what a view on top of
+    /// the final block can read.
     pub fn finalize(&mut self, height: u64) -> Result<(), LedgerError> {
-        self.ledger.finalize(height)
+        let before = self.ledger.finalized_height();
+        self.ledger.finalize(height)?;
+        if height > before {
+            let kept = self.views.split_off(&height);
+            let released = std::mem::replace(&mut self.views, kept);
+            let genesis = (before == 0).then(|| self.ledger.genesis_id());
+            for id in released.into_values().flatten().chain(genesis) {
+                if let Some(node) = self.headers.get_mut(&id) {
+                    node.relay = None;
+                }
+            }
+            self.prune_relay_store(height);
+        }
+        self.drop_stale_detached();
+        Ok(())
+    }
+
+
+    /// Bound what the ledger keeps for reorganizations: undo data above `undo_below`, bodies of
+    /// side blocks above `side_below`. Neither finalizes anything.
+    pub fn prune(&mut self, undo_below: u64, side_below: u64) {
+        self.ledger.prune_reorg_data(undo_below);
+        self.ledger.prune_side_blocks(side_below);
+        self.drop_stale_detached();
+        self.prune_headers();
+    }
+
+    /// Drop the headers below the ledger's archive (they can never be a parent again), in steps.
+    fn prune_headers(&mut self) {
+        const STEP: u64 = 256;
+        let cut = self.ledger.archive_base();
+        if cut < self.pruned_below + STEP {
+            return;
+        }
+        if self.ledger.finalized_height() < cut {
+            self.prune_relay_store(cut);
+        }
+        let genesis = self.ledger.genesis_id();
+        self.headers.retain(|id, n| n.height >= cut || *id == genesis);
+        self.views = self.views.split_off(&cut);
+        self.headers.shrink_to(self.headers.len() * 5 / 4);
+        self.pruned_below = cut;
+    }
+
+    /// The chain's state for a node checkpoint (`Ledger::snapshot`); `None` without a working
+    /// ledger archive. Relay views and governance states shared by headers are written once.
+    pub fn snapshot(&self) -> Option<Vec<u8>> {
+        use z0_ledger::snap::Snap;
+        let ledger = self.ledger.snapshot()?;
+        let mut relay = RelayWriter::default();
+        let mut govs: Vec<&GovernanceState> = Vec::new();
+        let mut gov_index: HashMap<*const GovernanceState, u64> = HashMap::new();
+        let mut headers = Vec::new();
+        self.headers.len().put(&mut headers);
+        for (id, n) in &self.headers {
+            id.put(&mut headers);
+            n.parent.put(&mut headers);
+            n.height.put(&mut headers);
+            n.time.put(&mut headers);
+            n.families.put(&mut headers);
+            n.family_work.put(&mut headers);
+            n.references.put(&mut headers);
+            n.family.put(&mut headers);
+            n.recent.put(&mut headers);
+            n.last_heights.put(&mut headers);
+            n.score.put(&mut headers);
+            n.relay.as_ref().map(|v| relay.view(v)).put(&mut headers);
+            let g = *gov_index.entry(Arc::as_ptr(&n.gov)).or_insert_with(|| {
+                govs.push(&n.gov);
+                govs.len() as u64 - 1
+            });
+            g.put(&mut headers);
+        }
+        let mut out = CHECKPOINT_MAGIC.to_vec();
+        ledger.put(&mut out);
+        relay.finish().put(&mut out);
+        govs.len().put(&mut out);
+        for g in govs {
+            g.put(&mut out);
+        }
+        out.extend_from_slice(&headers);
+        self.side_depth.put(&mut out);
+        self.wanted.put(&mut out);
+        self.detached.put(&mut out);
+        self.last_reorg.put(&mut out);
+        self.views.put(&mut out);
+        match &self.anchoring {
+            Some((_, store)) => {
+                1u8.put(&mut out);
+                store.put(&mut out);
+            }
+            None => 0u8.put(&mut out),
+        }
+        self.pruned_below.put(&mut out);
+        Some(out)
+    }
+
+    /// Put back a [`Chain::snapshot`] on a chain configured like the one that wrote it and
+    /// holding only its genesis (`Ledger::restore`). On an error the chain is unusable.
+    pub fn restore(&mut self, bytes: &[u8], dir: &std::path::Path) -> Result<(), String> {
+        use z0_ledger::snap::{Reader, Snap};
+        if self.headers.len() != 1 {
+            return Err("checkpoint: the chain is not fresh".into());
+        }
+        let r = &mut Reader::new(bytes);
+        if r.bytes(8) != Some(&CHECKPOINT_MAGIC[..]) {
+            return Err("checkpoint: not a chain snapshot".into());
+        }
+        let bad = |what: &str| format!("checkpoint: {what}");
+        let ledger: Vec<u8> = Snap::take(r).ok_or_else(|| bad("truncated"))?;
+        let views = read_views(&Vec::<u8>::take(r).ok_or_else(|| bad("relay views"))?).ok_or_else(|| bad("relay views"))?;
+        let govs: Vec<Arc<GovernanceState>> = Vec::<GovernanceState>::take(r).ok_or_else(|| bad("governance states"))?.into_iter().map(Arc::new).collect();
+        let n = usize::take(r).filter(|n| *n <= r.left()).ok_or_else(|| bad("headers"))?;
+        let mut headers = HashMap::with_capacity(n);
+        for _ in 0..n {
+            let header = (|| {
+                let id = BlockId::take(r)?;
+                let node = HeaderNode {
+                    parent: Snap::take(r)?,
+                    height: Snap::take(r)?,
+                    time: Snap::take(r)?,
+                    families: Snap::take(r)?,
+                    family_work: Snap::take(r)?,
+                    references: Snap::take(r)?,
+                    family: Snap::take(r)?,
+                    recent: Snap::take(r)?,
+                    last_heights: Snap::take(r)?,
+                    score: Snap::take(r)?,
+                    relay: match <Option<u64> as Snap>::take(r)? {
+                        Some(i) => Some(views.get(usize::try_from(i).ok()?)?.clone()),
+                        None => None,
+                    },
+                    gov: govs.get(usize::try_from(u64::take(r)?).ok()?)?.clone(),
+                };
+                Some((id, node))
+            })()
+            .ok_or_else(|| bad("headers"))?;
+            headers.insert(header.0, header.1);
+        }
+        let side_depth = Snap::take(r).ok_or_else(|| bad("side depth"))?;
+        let wanted = Snap::take(r).ok_or_else(|| bad("wanted blocks"))?;
+        let detached = Snap::take(r).ok_or_else(|| bad("detached headers"))?;
+        let last_reorg = Snap::take(r).ok_or_else(|| bad("last reorganization"))?;
+        let views = Snap::take(r).ok_or_else(|| bad("views"))?;
+        let store: Option<RelayStore> = match u8::take(r) {
+            Some(0) if self.anchoring.is_none() => None,
+            Some(1) if self.anchoring.is_some() => Some(Snap::take(r).ok_or_else(|| bad("relay store"))?),
+            _ => return Err(bad("anchoring differs")),
+        };
+        let pruned_below = Snap::take(r).ok_or_else(|| bad("pruned height"))?;
+        if !r.is_done() {
+            return Err(bad("trailing bytes"));
+        }
+        let fits = |l: &Ledger| headers.get(&l.tip_id()).is_some_and(|n| n.height == l.tip_height()) && headers.contains_key(&l.genesis_id());
+        self.ledger.restore(&ledger, dir, fits).map_err(|e| e.to_string())?;
+        self.headers = headers;
+        self.side_depth = side_depth;
+        self.wanted = wanted;
+        self.detached = detached;
+        self.last_reorg = last_reorg;
+        self.views = views;
+        if let (Some((_, s)), Some(store)) = (&mut self.anchoring, store) {
+            *s = store;
+        }
+        self.pruned_below = pruned_below;
+        Ok(())
+    }
+
+    /// The header of `parent`; a parent the ledger archived is below the reorg horizon.
+    fn parent_node(&self, parent: &BlockId) -> Result<&HeaderNode, ChainError> {
+        match self.headers.get(parent) {
+            Some(n) => Ok(n),
+            None if self.ledger.archived_height_of(parent).is_some() => Err(ChainError::Ledger(LedgerError::BelowReorgHorizon)),
+            None => Err(ChainError::UnknownParent),
+        }
+    }
+
+    /// Headers held, for operators.
+    pub fn headers_held(&self) -> usize {
+        self.headers.len()
+    }
+
+    /// Detached headers at or below the height the ledger can disconnect to cannot win.
+    fn drop_stale_detached(&mut self) {
+        let base = self.ledger.reorg_base();
+        let headers = &mut self.headers;
+        self.detached.retain(|(_, id)| match headers.get(id) {
+            Some(n) if n.height <= base => {
+                headers.remove(id);
+                false
+            }
+            Some(_) => true,
+            None => false,
+        });
+    }
+
+    /// Number of detached headers held.
+    pub fn detached_len(&self) -> usize {
+        self.detached.len()
+    }
+
+    /// Run the fork choice again for a side block whose branch is now held in full.
+    pub fn reconsider(&mut self, id: &BlockId) -> Submitted {
+        let old_tip = self.ledger.tip_id();
+        if *id == old_tip || !self.headers.contains_key(id) || !self.ledger.has_block(id) {
+            return Submitted::SideBranch;
+        }
+        let outcome = self.choose(*id, &old_tip);
+        if outcome == Submitted::Reorganized {
+            self.note_reorg(&old_tip);
+        }
+        outcome
+    }
+
+    fn choose(&mut self, id: BlockId, old_tip: &BlockId) -> Submitted {
+        let higher = self.beats(&id, old_tip);
+        if self.ledger.finality_params().is_some() {
+            return self.finality_fork_choice(id, higher);
+        }
+        if !higher {
+            return Submitted::SideBranch;
+        }
+        match self.ledger.reorganize_to(id) {
+            Ok(()) => Submitted::Reorganized,
+            Err(e) => Submitted::ReorgRejected(e),
+        }
+    }
+
+    /// Detach side blocks that fork more than `depth` below the tip (see the module docs).
+    pub fn set_side_depth(&mut self, depth: Option<u64>) {
+        self.side_depth = depth;
+    }
+
+    /// Whether the header of `id` passed the header checks (its body may not be held).
+    pub fn has_header(&self, id: &BlockId) -> bool {
+        self.headers.contains_key(id)
+    }
+
+    /// Whether block `id` is known by header only.
+    pub fn is_detached(&self, id: &BlockId) -> bool {
+        self.headers.contains_key(id) && !self.ledger.has_block(id)
+    }
+
+    /// Whether `id` would replace the tip by score (higher, or equal and the smaller id).
+    pub fn beats_tip(&self, id: &BlockId) -> bool {
+        let tip = self.ledger.tip_id();
+        *id != tip && self.headers.contains_key(id) && self.beats(id, &tip)
+    }
+
+    /// Parent and height of a known header.
+    pub fn header_link(&self, id: &BlockId) -> Option<(BlockId, u64)> {
+        self.headers.get(id).map(|n| (n.parent, n.height))
+    }
+
+    /// The blocks of the branch ending at `id` whose bodies the ledger does not hold, oldest
+    /// first. Empty when the whole branch is held.
+    pub fn missing_bodies(&self, id: &BlockId) -> Vec<BlockId> {
+        let mut out = Vec::new();
+        let mut cursor = *id;
+        while let Some(n) = self.headers.get(&cursor) {
+            if self.ledger.block_at(n.height) == Some(cursor) {
+                break;
+            }
+            if !self.ledger.has_block(&cursor) {
+                out.push(cursor);
+            }
+            cursor = n.parent;
+        }
+        out.reverse();
+        out
+    }
+
+    /// Height at which the branch ending at `id` leaves the active chain.
+    pub fn fork_height(&self, id: &BlockId) -> Option<u64> {
+        let mut cursor = *id;
+        loop {
+            let n = self.headers.get(&cursor)?;
+            if self.ledger.block_at(n.height) == Some(cursor) {
+                return Some(n.height);
+            }
+            cursor = n.parent;
+        }
+    }
+
+    /// Accept the bodies of these blocks wherever they fork (their branch beat the tip).
+    pub fn want(&mut self, ids: &[BlockId]) {
+        if self.wanted.len() + ids.len() > MAX_WANTED {
+            self.wanted.clear();
+        }
+        self.wanted.extend(ids.iter().copied());
+    }
+
+    pub fn is_wanted(&self, id: &BlockId) -> bool {
+        self.wanted.contains(id)
+    }
+
+    /// The last reorganization, if any since the chain was built.
+    pub fn last_reorg(&self) -> Option<Reorg> {
+        self.last_reorg
+    }
+
+    fn detach(&self, parent: &BlockId, parent_height: u64, id: &BlockId) -> bool {
+        let Some(depth) = self.side_depth else { return false };
+        if !self.ledger.has_block(parent) {
+            return true;
+        }
+        if self.wanted.contains(id) || self.ledger.block_at(parent_height) != Some(*parent) {
+            return false;
+        }
+        self.ledger.tip_height() - parent_height > depth
+    }
+
+    fn note_reorg(&mut self, old_tip: &BlockId) {
+        let old_height = self.headers[old_tip].height;
+        if let Some(fork_height) = self.fork_height(old_tip) {
+            self.last_reorg = Some(Reorg { fork_height, depth: old_height - fork_height });
+        }
+    }
+
+    fn prune_relay_store(&mut self, final_height: u64) {
+        let Some(id) = self.ledger.block_at(final_height) else { return };
+        let (Some(params), Some(view)) = (self.anchors_after(&id), self.relay_view(&id)) else { return };
+        let tops: Vec<(u8, [u8; 32], u64)> = params.chains.iter().map(|c| (c.id, c.checkpoint.hash, view.top(c))).collect();
+        if let Some((_, store)) = &mut self.anchoring {
+            for (chain, checkpoint, top) in tops {
+                store.prune(chain, &checkpoint, top);
+            }
+        }
+    }
+
+    /// Parent headers held by the relay store.
+    pub fn relay_headers_stored(&self) -> usize {
+        self.anchoring.as_ref().map_or(0, |(_, store)| store.count())
+    }
+
+    /// Relayed header hashes held by all relay views together (shared layers counted once).
+    pub fn relay_entries_retained(&self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        self.headers.values().filter_map(|n| n.relay.as_deref()).map(|v| v.count_entries(&mut seen)).sum()
+    }
+
+    /// Header time of the tip.
+    pub fn tip_time(&self) -> u64 {
+        self.headers[&self.ledger.tip_id()].time
+    }
+
+    /// Each family on the tip: its block count, the height and header time of its latest block
+    /// and the target of its next one.
+    pub fn tip_lanes(&self) -> Vec<LaneState> {
+        let tip = &self.headers[&self.ledger.tip_id()];
+        (0..tip.families.len())
+            .map(|f| LaneState {
+                blocks: tip.families[f].blocks,
+                last_height: tip.last_heights[f],
+                last_time: tip.families[f].time,
+                next_target: expected_target(&self.work, f, &tip.families, tip.time),
+            })
+            .collect()
     }
 
     /// Up to 11 predecessor times of a candidate whose parent is `parent`.
@@ -481,6 +1007,25 @@ impl Chain {
             cursor = (node.height > 0).then_some(node.parent);
         }
         times
+    }
+
+    /// Earliest valid header time of a block of family index `family` extending `parent`:
+    /// after the median of the predecessors and the family's minimum spacing. A template
+    /// takes the later of this and the local clock.
+    pub fn min_time(&self, parent: &BlockId, family: usize) -> Result<u64, ChainError> {
+        let node = self.headers.get(parent).ok_or(ChainError::UnknownParent)?;
+        if family >= self.work.families.len() {
+            return Err(ChainError::BadFamily);
+        }
+        let after_median = median_time(&self.predecessor_times(parent)) + 1;
+        let spaced = family_min_time(&self.work, &node.families, node.time, family);
+        Ok(after_median.max(spaced.unwrap_or(0)))
+    }
+
+    /// Relayed headers a block stamped `time` on `parent` may carry for each header of a
+    /// chain's per-block limit (`work::relay_budget`).
+    pub fn relay_budget(&self, parent: &BlockId, time: u64) -> Option<u32> {
+        self.headers.get(parent).map(|n| relay_budget(&self.work, n.time, time))
     }
 
     /// Header for a candidate block of family index `family` extending `parent`, at `time`.
@@ -514,7 +1059,7 @@ impl Chain {
         if family >= self.work.families.len() {
             return Err(ChainError::BadFamily);
         }
-        let target = expected_target(&self.work, family, &node.families, node.time);
+        let target = expected_target(&self.work, family, &node.families, reference_time(&self.work, node.time, time));
         Ok(ChildHeader {
             version: HEADER_VERSION,
             family: family as u8,
@@ -541,19 +1086,20 @@ impl Chain {
     /// final height (the ledger refuses it), then the highest justified checkpoint, then the
     /// most work. Justification is only known after connecting a branch, so a side branch that
     /// has more work or carries votes is connected on trial and kept only if
-    /// `(justified slot, score)` beats that of the old tip; otherwise the old tip is restored.
+    /// `(justified slot, score)` beats that of the old tip (equal on both: the smaller id);
+    /// otherwise the old tip is restored.
     fn finality_fork_choice(&mut self, id: BlockId, higher: bool) -> Submitted {
         if !higher && !self.ledger.branch_carries_votes(&id) {
             return Submitted::SideBranch;
         }
         let old_tip = self.ledger.tip_id();
-        let old = (self.ledger.justified_slot().unwrap_or(0), self.headers[&old_tip].score.clone());
+        let old = self.ledger.justified_slot().unwrap_or(0);
         if let Err(e) = self.ledger.reorganize_to(id) {
             return if higher { Submitted::ReorgRejected(e) } else { Submitted::SideBranch };
         }
-        let new = (self.ledger.justified_slot().unwrap_or(0), self.headers[&id].score.clone());
-        let better = match new.0.cmp(&old.0) {
-            Ordering::Equal => cmp_score(&new.1, &old.1) == Ordering::Greater,
+        let new = self.ledger.justified_slot().unwrap_or(0);
+        let better = match new.cmp(&old) {
+            Ordering::Equal => higher,
             o => o == Ordering::Greater,
         };
         if better {
@@ -581,6 +1127,19 @@ impl Chain {
         self.submit_block(header, &BlockSeal { seal: seal.clone(), anchors: None }, body, stake, local_utc)
     }
 
+    /// The checks of `submit_block` that need only the header and the seal, without the body:
+    /// parent known, header rules, expected target and proof of work. A block that passes
+    /// carries real work at the difficulty its parent demands; whether its body, anchors and
+    /// treasury output are valid is only known after `submit_block`.
+    pub fn check_work(&self, header: &ChildHeader, block_seal: &BlockSeal, local_utc: u64) -> Result<(), ChainError> {
+        if block_seal.anchors.is_some() && self.anchoring.is_none() {
+            return Err(ChainError::Anchor(AnchorError::NotEnabled));
+        }
+        let parent = self.parent_node(&header.parent)?;
+        let (_, target) = headers::check_header(&self.work, &parent.ancestry(), &self.predecessor_times(&header.parent), header, block_seal.seal.family(), local_utc)?;
+        headers::check_seal(&self.work, header, &block_seal.seal, &target)
+    }
+
     /// As `submit_full`, for a block seal that may carry a parent-anchoring section.
     pub fn submit_block(
         &mut self,
@@ -590,46 +1149,40 @@ impl Chain {
         stake: Vec<StakeTx>,
         local_utc: u64,
     ) -> Result<(BlockId, Submitted), ChainError> {
+        let digest = BodyDigest::of(&body, &stake);
+        self.submit_block_digested(header, block_seal, body, stake, digest, local_utc)
+    }
+
+    /// As `submit_block`, with the body's digest form computed by the caller (outside any lock):
+    /// body root, block id and proof checks use its statement and proof digests, so no proof is
+    /// hashed here. `digest` must be `BodyDigest::of(&body, &stake)`.
+    pub fn submit_block_digested(
+        &mut self,
+        header: &ChildHeader,
+        block_seal: &BlockSeal,
+        body: BlockBody,
+        stake: Vec<StakeTx>,
+        digest: BodyDigest,
+        local_utc: u64,
+    ) -> Result<(BlockId, Submitted), ChainError> {
         let seal = &block_seal.seal;
         let section = block_seal.anchors.as_ref();
         if section.is_some() && self.anchoring.is_none() {
             return Err(ChainError::Anchor(AnchorError::NotEnabled));
         }
-        let parent = self.headers.get(&header.parent).ok_or(ChainError::UnknownParent)?.clone();
-        if header.version != HEADER_VERSION {
-            return Err(ChainError::BadVersion);
+        let parent = self.parent_node(&header.parent)?.clone();
+        // The ledger refuses these further down; their parent's relay view may be released.
+        if parent.height < self.ledger.finalized_height() {
+            return Err(ChainError::Ledger(LedgerError::AtOrBelowFinalized));
         }
-        let fam = header.family as usize;
-        let family = self.work.families.get(fam).ok_or(ChainError::BadFamily)?.family;
-        if seal.family() != family {
-            return Err(ChainError::SealFamilyMismatch);
-        }
-        if parent.height.checked_add(1) != Some(header.height) {
-            return Err(ChainError::BadHeight);
-        }
-        match check_time(header.time, &self.predecessor_times(&header.parent), local_utc, self.work.future_limit) {
-            TimeCheck::Ok => {}
-            TimeCheck::NotAfterMedian => return Err(ChainError::TimeNotAfterMedian),
-            TimeCheck::Deferred => return Err(ChainError::Deferred),
-        }
-        let target = expected_target(&self.work, fam, &parent.families, parent.time);
-        if header.target_value() != target {
-            return Err(ChainError::WrongTarget);
-        }
-        if header.body_root != body_root_anchored(&body, &stake, section.and_then(|s| s.digest()).as_ref()) {
+        let (fam, target) = headers::check_header(&self.work, &parent.ancestry(), &self.predecessor_times(&header.parent), header, seal.family(), local_utc)?;
+        if header.body_root != body_root_of_digest(&digest, section.and_then(|s| s.digest()).as_ref()) {
             return Err(ChainError::BodyRootMismatch);
         }
         if body.header_commitment != header.commitment() {
             return Err(ChainError::HeaderCommitmentMismatch);
         }
-        let commitment = header.aux_hash();
-        match seal {
-            Seal::AuxPow(a) => a.check(&commitment, self.work.aux_chain_id, &target).map_err(ChainError::AuxPow)?,
-            Seal::Qpow(q) => q.check(&commitment, &target.to_be_bytes().unwrap()).map_err(ChainError::Qpow)?,
-            Seal::ScryptAuxPow(a) => {
-                a.check_with(&commitment, self.work.aux_chain_id, &target, PowHash::Scrypt).map_err(ChainError::AuxPow)?
-            }
-        }
+        headers::check_seal(&self.work, header, seal, &target)?;
         // The registry in force at this height on the parent's branch (genesis plus applied
         // registry updates; an update of this block activates `delay` blocks later at the
         // earliest), then this block's own updates for its children.
@@ -656,7 +1209,8 @@ impl Chain {
                 }
                 let before = parent.relay.as_ref().expect("every node has a relay view under anchoring");
                 let (batches, anchors) = section.map(|s| (&s.relay[..], &s.anchors[..])).unwrap_or((&[], &[]));
-                let view = before.apply(params, store, header.height, header.time, batches).map_err(|e| ChainError::Anchor(AnchorError::Relay(e)))?;
+                let budget = relay_budget(&self.work, parent.time, header.time);
+                let view = before.apply(params, store, header.height, header.time, budget, batches).map_err(|e| ChainError::Anchor(AnchorError::Relay(e)))?;
                 let ctx = AnchorCtx { params, store, branch: &view, header, aux_chain_id: self.work.aux_chain_id };
                 parent_anchored = check_anchors(&ctx, seal, anchors).map_err(ChainError::Anchor)?;
                 Some(if batches.is_empty() { before.clone() } else { Arc::new(view) })
@@ -675,36 +1229,71 @@ impl Chain {
             .map_err(ChainError::Treasury)?;
         }
 
-        let mut family_work = parent.family_work.clone();
-        family_work[fam] = family_work[fam].checked_add(work(target)).ok_or(ChainError::WorkOverflow)?;
-        if family_work.iter().try_fold(U320::ZERO, |a, w| a.checked_add(*w)).is_none() {
-            return Err(ChainError::WorkOverflow);
-        }
-        let mut families = parent.families.clone();
-        families[fam] = families[fam].after_block(parent.height, parent.time, family_spacing_at(&self.work, &parent.families, parent.height, fam));
-        let score = chain_score(&family_work, &self.bases);
+        let headers::Advance { families, family_work, references, recent, weight, score } = headers::advance(&self.work, &parent.ancestry(), header, fam, target)?;
 
-        // Compare against the tip before the ledger possibly moves it.
-        let higher = cmp_score(&score, &self.headers[&self.ledger.tip_id()].score) == Ordering::Greater;
-        let (id, accepted) = self.ledger.accept_block_full(header.parent, body, stake).map_err(ChainError::Ledger)?;
-        self.headers.insert(
-            id,
-            HeaderNode { parent: header.parent, height: header.height, time: header.time, families, family_work, score, relay, gov },
-        );
-        let outcome = match accepted {
-            Accepted::Connected => Submitted::Extended,
-            Accepted::StoredSideBranch if self.ledger.finality_params().is_some() => self.finality_fork_choice(id, higher),
-            Accepted::StoredSideBranch => {
-                if higher {
-                    match self.ledger.reorganize_to(id) {
-                        Ok(()) => Submitted::Reorganized,
-                        Err(e) => Submitted::ReorgRejected(e),
+        // The tip before the ledger possibly moves it.
+        let old_tip = self.ledger.tip_id();
+        let has_view = relay.is_some();
+        let mut last_heights = parent.last_heights.clone();
+        last_heights[fam] = header.height;
+        let node = HeaderNode {
+            parent: header.parent,
+            height: header.height,
+            time: header.time,
+            families,
+            family_work,
+            references,
+            family: fam,
+            recent,
+            last_heights,
+            score,
+            relay,
+            gov,
+        };
+        let detached_id = z0_ledger::block_id_of_digest(&header.parent, header.height, &digest);
+        if self.detach(&header.parent, parent.height, &detached_id) {
+            if self.headers.contains_key(&detached_id) {
+                return Err(ChainError::Ledger(LedgerError::DuplicateBlock));
+            }
+            // Nothing that cannot be reorganized to is kept, not even a header.
+            let fork = self.fork_height(&header.parent);
+            if fork.is_none_or(|f| f < self.ledger.finalized_height()) {
+                return Err(ChainError::Ledger(LedgerError::AtOrBelowFinalized));
+            }
+            if fork.is_some_and(|f| f < self.ledger.reorg_base()) {
+                return Err(ChainError::Ledger(LedgerError::BelowReorgHorizon));
+            }
+            if self.detached.len() >= MAX_DETACHED {
+                // Full: only a heavier header displaces the lightest one.
+                match self.detached.first().copied() {
+                    Some((w, lightest)) if w < weight => {
+                        self.detached.remove(&(w, lightest));
+                        self.headers.remove(&lightest);
                     }
-                } else {
-                    Submitted::SideBranch
+                    _ => return Err(ChainError::Deferred),
                 }
             }
+            self.detached.insert((weight, detached_id));
+            if has_view {
+                self.views.entry(header.height).or_default().push(detached_id);
+            }
+            self.headers.insert(detached_id, node);
+            return Ok((detached_id, Submitted::SideBranch));
+        }
+        let (id, accepted) = self.ledger.accept_block_digested(header.parent, body, stake, digest).map_err(ChainError::Ledger)?;
+        self.wanted.remove(&id);
+        self.detached.remove(&(weight, id));
+        if has_view && !self.headers.contains_key(&id) {
+            self.views.entry(header.height).or_default().push(id);
+        }
+        self.headers.insert(id, node);
+        let outcome = match accepted {
+            Accepted::Connected => Submitted::Extended,
+            Accepted::StoredSideBranch => self.choose(id, &old_tip),
         };
+        if outcome == Submitted::Reorganized {
+            self.note_reorg(&old_tip);
+        }
         Ok((id, outcome))
     }
 }

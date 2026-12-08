@@ -3,7 +3,7 @@ name = "stake-air-gpu"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "CUDA bench of the stake-air relations (attestation, bond exit, bond creation)"
+description = "Windows CUDA bench of the stake-air relations (attestation, bond exit, bond creation); same setup as payment-air's z0-gpu-bench"
 
 [[bin]]
 name = "stake-air-gpu"

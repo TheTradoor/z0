@@ -19,9 +19,12 @@
 //!   payment output) as the real ones where the chain has them, at heights drawn half uniformly
 //!   over the chain and half from the recent [`RECENT_BLOCKS`]. To pick them the wallet
 //!   downloads short block windows at random; it downloads a window around each real note the
-//!   same way, in random order, so the downloads do not single the real notes out. The node
-//!   still learns that one of the set is spent around now (1 in 8 for a 1-input payment, 2 in 8
-//!   for two inputs ...), and can weigh the candidates by age.
+//!   same way, in random order, so the downloads do not single the real notes out. The set
+//!   asked for a given set of inputs is kept in the wallet file ([`WitnessSets`]) and asked
+//!   again unchanged on every later attempt, so a node that makes requests fail cannot compare
+//!   two sets and find the real notes in their overlap. The node still learns that one of the
+//!   set is spent around now (1 in 8 for a 1-input payment, 2 in 8 for two inputs ...), and
+//!   can weigh the candidates by age.
 //! * Submitting: `submitpayment` shows the node the payment and the client's IP address (it
 //!   then relays it on the Dandelion stem). The nullifiers checked with `isspent` just before
 //!   are those of the same payment. Use Tor or a VPN to hide the address.
@@ -33,7 +36,9 @@
 //!   can hide incoming payments or show notes that do not exist on the real chain (a spend of
 //!   one is refused by honest nodes); it cannot spend, and it never sees keys.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -43,8 +48,8 @@ use crate::WalletError;
 
 /// Most public nodes in one list.
 pub const MAX_PUBLIC_NODES: usize = 16;
-/// Public nodes a new wallet offers (none run yet; the GUI shows the list for editing).
-pub const DEFAULT_PUBLIC_NODES: &[&str] = &[];
+/// Public nodes a new wallet uses by default (the GUI shows the list for editing).
+pub const DEFAULT_PUBLIC_NODES: &[&str] = &["https://node1.z0.network", "https://node2.z0.network:9443"];
 
 /// Where the wallet's node is: the user's own z0d (URL and RPC token file) or public nodes.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,14 +77,34 @@ impl NodeRpc for NodeClient {
     fn third_party(&self) -> bool {
         matches!(self, Self::Public(_))
     }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, CallFailure> {
+        match self {
+            Self::Own(n) => n.request(method, params),
+            Self::Public(n) => NodeRpc::request(n, method, params),
+        }
+    }
+
+    fn verified(&mut self) -> Option<crate::headers::Verified<'_>> {
+        match self {
+            Self::Own(_) => None,
+            Self::Public(n) => n.verified(),
+        }
+    }
 }
 
 /// A client for `choice`. `chain`: the wallet's chain id; a public node serving another chain
 /// is skipped (the own node is checked by `sync` and `prepare_send`).
 pub fn connect(choice: &NodeChoice, chain: Option<[u8; 32]>) -> Result<NodeClient, WalletError> {
+    connect_checked(choice, chain, None)
+}
+
+/// As [`connect`]; with `rules` (the network's own, [`crate::headers::LightRules`]) public
+/// nodes are not trusted for the chain: the wallet follows the header chain itself.
+pub fn connect_checked(choice: &NodeChoice, chain: Option<[u8; 32]>, rules: Option<crate::headers::LightRules>) -> Result<NodeClient, WalletError> {
     Ok(match choice {
         NodeChoice::Own { url, token_file } => NodeClient::Own(HttpNode::from_token_file(url, token_file)?),
-        NodeChoice::Public { urls } => NodeClient::Public(PublicNodes::new(urls)?.with_chain(chain)),
+        NodeChoice::Public { urls } => NodeClient::Public(PublicNodes::new(urls)?.with_chain(chain).with_rules(rules)),
     })
 }
 
@@ -175,6 +200,10 @@ pub struct PublicNodes {
     chain: Option<[u8; 32]>,
     /// Whether the current node's chain was checked against `chain`.
     checked: bool,
+    /// The network's rules: with them every node's headers are checked by the wallet.
+    rules: Option<crate::headers::LightRules>,
+    /// One client per node for following headers (made on first use).
+    followers: Vec<HttpNode>,
 }
 
 impl PublicNodes {
@@ -187,13 +216,19 @@ impl PublicNodes {
             return Err(WalletError::Format(format!("at most {MAX_PUBLIC_NODES} public nodes")));
         }
         let client = HttpNode::public(&urls[0]);
-        Ok(Self { urls, current: 0, client, chain: None, checked: false })
+        Ok(Self { urls, current: 0, client, chain: None, checked: false, rules: None, followers: Vec::new() })
     }
 
     /// Accept only nodes serving `chain` (the wallet's chain id).
     pub fn with_chain(mut self, chain: Option<[u8; 32]>) -> Self {
         self.chain = chain;
         self.checked = chain.is_none();
+        self
+    }
+
+    /// Check every node's header chain against `rules` instead of trusting the nodes.
+    pub fn with_rules(mut self, rules: Option<crate::headers::LightRules>) -> Self {
+        self.rules = rules;
         self
     }
 
@@ -221,7 +256,11 @@ impl PublicNodes {
         if self.checked || self.chain.is_none() {
             return Ok(());
         }
-        let info = self.client.request("getinfo", json!({}))?;
+        // Nothing of the caller's request has left yet, however this probe fails.
+        let info = self.client.request("getinfo", json!({})).map_err(|f| match f {
+            CallFailure::Lost(m) => CallFailure::Unreachable(m),
+            f => f,
+        })?;
         if Self::chain_of(&info) != self.chain {
             return Err(CallFailure::Unreachable("serves another chain".into()));
         }
@@ -232,7 +271,14 @@ impl PublicNodes {
 
 impl NodeRpc for PublicNodes {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
+        NodeRpc::request(self, method, params).map_err(CallFailure::into_error)
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, CallFailure> {
         let mut failures = Vec::new();
+        // A submission one node may have taken: a later node's refusal (it can be "already
+        // pending") does not settle what became of it.
+        let mut lost = false;
         for _ in 0..self.urls.len() {
             match self.check_chain().and_then(|_| self.client.request(method, params.clone())) {
                 Ok(v) => {
@@ -243,18 +289,37 @@ impl NodeRpc for PublicNodes {
                     }
                     return Ok(v);
                 }
-                Err(CallFailure::Answer(e)) => return Err(e),
+                Err(CallFailure::Answer(e)) if lost && method.starts_with("submit") => {
+                    failures.push(format!("{}: {e}", self.current_url()));
+                    break;
+                }
+                Err(CallFailure::Answer(e)) => return Err(CallFailure::Answer(e)),
                 Err(CallFailure::Unreachable(why)) => {
+                    failures.push(format!("{}: {why}", self.current_url()));
+                    self.advance();
+                }
+                Err(CallFailure::Lost(why)) => {
+                    lost = true;
                     failures.push(format!("{}: {why}", self.current_url()));
                     self.advance();
                 }
             }
         }
-        Err(WalletError::Node(format!("no public node could answer ({})", failures.join("; "))))
+        let m = format!("no public node could answer ({})", failures.join("; "));
+        Err(if lost { CallFailure::Lost(m) } else { CallFailure::Unreachable(m) })
     }
 
     fn third_party(&self) -> bool {
         true
+    }
+
+    fn verified(&mut self) -> Option<crate::headers::Verified<'_>> {
+        let rules = self.rules.as_ref()?;
+        if self.followers.is_empty() {
+            self.followers = self.urls.iter().map(|u| HttpNode::public(u)).collect();
+        }
+        let servers = self.urls.iter().zip(self.followers.iter_mut()).map(|(u, c)| crate::headers::Server { name: u.clone(), rpc: c }).collect();
+        Some(crate::headers::Verified { rules, servers })
     }
 }
 
@@ -270,6 +335,74 @@ pub const RECENT_BLOCKS: u64 = 5760;
 pub const DECOY_WINDOW: u64 = 8;
 /// Most windows downloaded for one witness request (beyond: decoys of any kind).
 const MAX_WINDOWS: usize = 32;
+
+/// The commitment sets this wallet asked third-party nodes for, by input set (hex, the inputs
+/// sorted). The same inputs are always asked for inside the same set, across attempts, restarts
+/// and nodes. Part of the wallet file ([`crate::ScanState::witness_sets`]); the lock lets
+/// [`spend_witness_kept`] record a set through the shared wallet a payment is prepared from,
+/// before the request leaves. A set is dropped once one of its inputs is spent for good.
+#[derive(Debug, Default)]
+pub struct WitnessSets(Mutex<BTreeMap<String, Vec<String>>>);
+
+impl WitnessSets {
+    fn map(&self) -> MutexGuard<'_, BTreeMap<String, Vec<String>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn key(inputs: &[String]) -> String {
+        let mut sorted = inputs.to_vec();
+        sorted.sort();
+        sorted.join(",")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map().is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.map().len()
+    }
+
+    /// The set recorded for these input commitments (hex, in any order).
+    pub fn get(&self, inputs: &[String]) -> Option<Vec<String>> {
+        self.map().get(&Self::key(inputs)).cloned()
+    }
+
+    fn insert(&self, inputs: &[String], set: Vec<String>) {
+        self.map().insert(Self::key(inputs), set);
+    }
+
+    /// Drop the sets that have an input for which `spent` holds.
+    pub fn forget_spent(&self, spent: impl Fn(&str) -> bool) {
+        self.map().retain(|inputs, _| !inputs.split(',').any(&spent));
+    }
+}
+
+impl Clone for WitnessSets {
+    fn clone(&self) -> Self {
+        Self(Mutex::new(self.map().clone()))
+    }
+}
+
+impl PartialEq for WitnessSets {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || *self.map() == *other.map()
+    }
+}
+
+impl Eq for WitnessSets {}
+
+impl Serialize for WitnessSets {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.map().serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for WitnessSets {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        BTreeMap::deserialize(d).map(|m| Self(Mutex::new(m)))
+    }
+}
 
 /// A note about to be spent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,7 +436,9 @@ fn window_notes(rpc: &mut dyn NodeRpc, from: u64, top: u64) -> Result<Vec<([u8; 
     let (_, blocks) = crate::node::get_blocks(rpc, from, count)?;
     let mut out = Vec::new();
     for b in blocks.iter().filter(|b| b.height >= 1 && b.height <= top) {
-        out.extend(b.reward_outputs.iter().map(|c| (*c, true)));
+        // A claim note (`RewardRole::Claim`) has an ordinary origin.
+        let claim = |i: usize| b.reward_openings.get(i).and_then(|o| z0_ledger::issuance::RewardOpening::from_bytes(o).ok()).is_some_and(|o| o.role == z0_ledger::issuance::RewardRole::Claim);
+        out.extend(b.reward_outputs.iter().enumerate().map(|(i, c)| (*c, !claim(i))));
         for raw in &b.payment_statements {
             if let Ok(s) = z0_relation::PaymentStatement::from_bytes(raw) {
                 out.extend(s.outputs.iter().map(|o| (o.commitment, false)));
@@ -373,11 +508,21 @@ fn anchor_height(rpc: &mut dyn NodeRpc) -> Result<u64, WalletError> {
     a.get("anchors").and_then(Value::as_array).and_then(|l| l.first()).and_then(|x| x.get("height")).and_then(Value::as_u64).ok_or_else(|| WalletError::Node("the node has no eligible anchor yet".into()))
 }
 
+/// [`spend_witness_kept`] with a set drawn for this one call. A wallet uses
+/// [`spend_witness_kept`] with its own [`WitnessSets`], so that a second attempt asks for the
+/// same set.
+pub fn spend_witness(rpc: &mut dyn NodeRpc, real: &[RealInput]) -> Result<Value, WalletError> {
+    spend_witness_kept(rpc, real, &WitnessSets::default())
+}
+
 /// `getspendwitness` for `real` (1..=8 notes): the node's answer, with `inputs` exactly for
 /// `real`, in order. Against the own node this is the plain call. Against a third-party node
 /// ([`NodeRpc::third_party`]) the request carries [`WITNESS_SET`] commitments: the real ones
-/// and decoys, shuffled, under the newest eligible anchor (see the module docs).
-pub fn spend_witness(rpc: &mut dyn NodeRpc, real: &[RealInput]) -> Result<Value, WalletError> {
+/// and decoys, shuffled, under the newest eligible anchor (see the module docs). The set is
+/// the one `sets` holds for these inputs; a new one is drawn only when there is none, and is
+/// recorded in `sets` before it is asked for. The caller saves the wallet whether or not the
+/// call succeeds.
+pub fn spend_witness_kept(rpc: &mut dyn NodeRpc, real: &[RealInput], sets: &WitnessSets) -> Result<Value, WalletError> {
     let hexes: Vec<String> = real.iter().map(|r| hex::encode(r.commitment)).collect();
     if !rpc.third_party() || real.is_empty() || real.len() >= WITNESS_SET {
         return rpc.call("getspendwitness", json!({ "commitments": hexes }));
@@ -387,10 +532,18 @@ pub fn spend_witness(rpc: &mut dyn NodeRpc, real: &[RealInput]) -> Result<Value,
         // Asking would name the note in a failing request; wait for it to be final instead.
         return Err(WalletError::Node("an input note is not under a final anchor yet; try again in a few blocks".into()));
     }
-    let decoys = pick_decoys(rpc, real, top, WITNESS_SET - real.len())?;
-    let mut set: Vec<[u8; 64]> = real.iter().map(|r| r.commitment).chain(decoys).collect();
-    shuffle(&mut set)?;
-    let set_hex: Vec<String> = set.iter().map(hex::encode).collect();
+    let set_hex = match sets.get(&hexes) {
+        // Its decoys were under an earlier anchor, so they are under this one.
+        Some(set) => set,
+        None => {
+            let decoys = pick_decoys(rpc, real, top, WITNESS_SET - real.len())?;
+            let mut set: Vec<[u8; 64]> = real.iter().map(|r| r.commitment).chain(decoys).collect();
+            shuffle(&mut set)?;
+            let set: Vec<String> = set.iter().map(hex::encode).collect();
+            sets.insert(&hexes, set.clone());
+            set
+        }
+    };
     let mut tries = 0;
     let w = loop {
         // The same set on every try: a second set would show the real notes as the overlap.
@@ -445,10 +598,39 @@ mod tests {
         assert_eq!(serde_json::from_str::<NodeChoice>(&text).unwrap(), choice);
     }
 
-    /// A fake node: blocks of 2 reward notes, final up to 290.
+    #[test]
+    fn a_submission_one_node_may_hold_is_not_settled_by_the_next() {
+        use crate::node::tests::{peer, read_request};
+        use std::io::Write;
+        let refuse = |mut s: std::net::TcpStream| {
+            read_request(&mut s);
+            let body = r#"{"error":"refused: nullifier already pending"}"#;
+            write!(s, "HTTP/1.1 200 OK
+Content-Length: {}
+Connection: close
+
+{body}", body.len()).unwrap();
+        };
+        // The first node takes the request and never answers; the second refuses it.
+        let (a, ta) = peer(|mut s| read_request(&mut s));
+        let (b, tb) = peer(refuse);
+        let mut nodes = PublicNodes::new(&[a, b]).unwrap();
+        assert!(matches!(NodeRpc::request(&mut nodes, "submitpayment", json!({})), Err(CallFailure::Lost(m)) if m.contains("already pending")));
+        ta.join().unwrap();
+        tb.join().unwrap();
+        // With nothing lost before it, a refusal is the answer.
+        let (b, tb) = peer(refuse);
+        let mut nodes = PublicNodes::new(&[b]).unwrap();
+        assert!(matches!(NodeRpc::request(&mut nodes, "submitpayment", json!({})), Err(CallFailure::Answer(_))));
+        tb.join().unwrap();
+    }
+
+    /// A fake node: blocks of 2 reward notes, final up to 290. `refuse`: it answers no
+    /// witness request.
     struct Chain {
         calls: Vec<(String, Value)>,
         third: bool,
+        refuse: bool,
     }
 
     fn note(h: u64, i: u8) -> [u8; 64] {
@@ -473,6 +655,7 @@ mod tests {
                         .collect();
                     Ok(json!({"tip_height": 300, "blocks": blocks}))
                 }
+                "getspendwitness" if self.refuse => Err(WalletError::Node("try again".into())),
                 "getspendwitness" => {
                     let list = p["commitments"].as_array().unwrap();
                     let inputs: Vec<Value> = list.iter().map(|c| json!({"commitment": c, "note_path": {}, "origin": {}})).collect();
@@ -487,10 +670,58 @@ mod tests {
         }
     }
 
+    fn requested(node: &Chain) -> Vec<Vec<String>> {
+        let sets = node.calls.iter().filter(|(m, _)| m == "getspendwitness");
+        sets.map(|(_, p)| p["commitments"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect()).collect()
+    }
+
+    #[test]
+    fn the_same_inputs_are_always_asked_for_in_the_same_set() {
+        let a = [RealInput { commitment: note(100, 1), height: 100, reward: true }];
+        let b = [RealInput { commitment: note(200, 2), height: 200, reward: true }];
+        let sets = WitnessSets::default();
+        // A node that lets the request fail, hoping for a second, different set.
+        let mut hostile = Chain { calls: vec![], third: true, refuse: true };
+        assert!(spend_witness_kept(&mut hostile, &a, &sets).is_err());
+        let first = requested(&hostile);
+        assert_eq!((first.len(), first[0].len(), sets.len()), (1, WITNESS_SET, 1));
+        assert!(spend_witness_kept(&mut hostile, &a, &sets).is_err());
+        assert_eq!(requested(&hostile), vec![first[0].clone(), first[0].clone()]);
+        // The retry downloads no windows either: nothing new to compare.
+        let downloads = hostile.calls.iter().filter(|(m, _)| m == "getblocks").count();
+        assert_eq!(downloads, WITNESS_SET);
+
+        // After a restart (the wallet file read back) and against another node: the same set.
+        let sets: WitnessSets = serde_json::from_str(&serde_json::to_string(&sets).unwrap()).unwrap();
+        let mut other = Chain { calls: vec![], third: true, refuse: false };
+        spend_witness_kept(&mut other, &a, &sets).unwrap();
+        assert_eq!(requested(&other), vec![first[0].clone()]);
+        assert!(other.calls.iter().all(|(m, _)| m != "getblocks"));
+
+        // Other inputs have a set of their own; one that is spent for good is forgotten.
+        spend_witness_kept(&mut other, &b, &sets).unwrap();
+        assert_eq!(sets.len(), 2);
+        assert_ne!(requested(&other)[1], first[0]);
+        let spent = hex::encode(note(100, 1));
+        sets.forget_spent(|c| c == spent);
+        assert_eq!((sets.len(), sets.get(&[spent]).is_none(), sets.get(&[hex::encode(note(200, 2))]).is_some()), (1, true, true));
+
+        // Without a kept set every call draws again (what the wallet no longer does).
+        let mut plain = Chain { calls: vec![], third: true, refuse: false };
+        spend_witness(&mut plain, &a).unwrap();
+        spend_witness(&mut plain, &a).unwrap();
+        assert_ne!(requested(&plain)[0], requested(&plain)[1]);
+        // The own node is asked plainly and nothing is kept.
+        let sets = WitnessSets::default();
+        let mut own = Chain { calls: vec![], third: false, refuse: false };
+        spend_witness_kept(&mut own, &a, &sets).unwrap();
+        assert!(sets.is_empty());
+    }
+
     #[test]
     fn decoys_hide_the_real_notes() {
         let real = vec![RealInput { commitment: note(100, 1), height: 100, reward: true }, RealInput { commitment: note(250, 2), height: 250, reward: true }];
-        let mut node = Chain { calls: vec![], third: true };
+        let mut node = Chain { calls: vec![], third: true, refuse: false };
         let w = spend_witness(&mut node, &real).unwrap();
         // The answer is for the real notes only, in order.
         let got: Vec<&str> = w["inputs"].as_array().unwrap().iter().map(|i| i["commitment"].as_str().unwrap()).collect();
@@ -516,7 +747,7 @@ mod tests {
         // The real notes' positions in the request vary.
         let mut positions = BTreeMap::new();
         for _ in 0..40 {
-            let mut node = Chain { calls: vec![], third: true };
+            let mut node = Chain { calls: vec![], third: true, refuse: false };
             spend_witness(&mut node, &real[..1]).unwrap();
             let (_, req) = node.calls.iter().find(|(m, _)| m == "getspendwitness").unwrap();
             let pos = req["commitments"].as_array().unwrap().iter().position(|c| c.as_str() == Some(&hex::encode(note(100, 1)))).unwrap();
@@ -525,13 +756,13 @@ mod tests {
         assert!(positions.len() >= 3, "shuffled: {positions:?}");
 
         // A note above the anchor is not named at all.
-        let mut node = Chain { calls: vec![], third: true };
+        let mut node = Chain { calls: vec![], third: true, refuse: false };
         let late = [RealInput { commitment: note(295, 1), height: 295, reward: true }];
         assert!(spend_witness(&mut node, &late).unwrap_err().to_string().contains("final anchor"));
         assert!(node.calls.iter().all(|(m, _)| m != "getspendwitness"));
 
         // The own node gets the plain request.
-        let mut own = Chain { calls: vec![], third: false };
+        let mut own = Chain { calls: vec![], third: false, refuse: false };
         spend_witness(&mut own, &real).unwrap();
         assert_eq!(own.calls.len(), 1);
         assert_eq!(own.calls[0].1, json!({"commitments": [hex::encode(note(100, 1)), hex::encode(note(250, 2))]}));

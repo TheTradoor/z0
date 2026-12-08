@@ -1,6 +1,6 @@
 [package]
 name = "z0-relation"
-description = "Transparent local payment and stake witness checks for z0 research"
+description = "z0 note, capability and payment formats and the native payment relation check"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -137,6 +137,7 @@ impl Unbond {
                 accepted_anchors: &anchors,
                 ended_tags: ended,
                 slashed_exit_tags: slashed,
+                params: v3(),
             },
         )
     }
@@ -210,7 +211,7 @@ fn creations_follow_the_chain_kind() {
     with_note_version_3(|| {
         let open = create(&CreateSpec { term: OPEN_TERM_EPOCHS, bond: open_spec(), ..CreateSpec::default() });
         assert!(open.statement.is_open());
-        assert_eq!(open.statement.unlock_epoch().unwrap(), OPEN_UNLOCK_EPOCH);
+        assert_eq!(open.statement.unlock_epoch(&v3()).unwrap(), OPEN_UNLOCK_EPOCH);
         evaluate_transport_bond_create_with(&open.bytes(), &open.context, &v3()).expect("open creation on a v3 chain");
         let fixed = create(&CreateSpec::default());
         assert!(matches!(
@@ -222,5 +223,37 @@ fn creations_follow_the_chain_kind() {
     assert!(matches!(
         evaluate_transport_bond_create_with(&open.bytes(), &open.context, &StakeParams::DEV),
         Err(TransportStakeError::Stake(StakeError::TermNotInMenu))
+    ));
+}
+
+fn other_binding(pk: &[u8]) -> Digest64 {
+    framed_hash(b"z0.test.owner-key-binding", &[pk])
+}
+
+#[test]
+fn creation_takes_the_owner_binding_of_the_payment_suite() {
+    let spec = CreateSpec { term: OPEN_TERM_EPOCHS, bond: open_spec(), ..CreateSpec::default() };
+    let open = with_owner_binding(other_binding, || create(&spec));
+    let input = decode_transport_bond_create_input(&open.bytes()).unwrap();
+    let bound = |pk: &[u8]| -> Result<Digest64, StakeError> { Ok(other_binding(pk)) };
+    assert!(matches!(
+        check_transport_bond_create_with(&input, &open.context, &v3()),
+        Err(TransportStakeError::Stake(StakeError::OwnerKeyMismatch))
+    ));
+    check_transport_bond_create_bound(&input, &open.context, &v3(), &bound).expect("inputs with the suite binding");
+
+    // The binding still has to be that of the key that signs.
+    let mut wrong = with_owner_binding(other_binding, || create(&spec));
+    wrong.witness.inputs[1].owner_public_key = auth(0x7f).public_key();
+    let input = decode_transport_bond_create_input(&wrong.bytes()).unwrap();
+    assert!(matches!(
+        check_transport_bond_create_bound(&input, &wrong.context, &v3(), &bound),
+        Err(TransportStakeError::Stake(StakeError::OwnerKeyMismatch))
+    ));
+    let plain = with_note_version_3(|| create(&spec));
+    let input = decode_transport_bond_create_input(&plain.bytes()).unwrap();
+    assert!(matches!(
+        check_transport_bond_create_bound(&input, &plain.context, &v3(), &bound),
+        Err(TransportStakeError::Stake(StakeError::OwnerKeyMismatch))
     ));
 }

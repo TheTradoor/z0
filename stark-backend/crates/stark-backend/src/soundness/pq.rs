@@ -1,7 +1,7 @@
 //! z0 fork, feature `pq128`: post-quantum estimator mode.
 //!
 //! Wraps the upstream [`SoundnessCalculator`] (proven round-by-round bounds) with the security
-//! model of the z0 engine plan (`docs/zk-engine-plan.md` in the z0 project, section 4.1):
+//! model of the z0 engine plan:
 //!
 //! * **M-QROM (target).** Fiat-Shamir of a round-by-round knowledge-sound IOP in the quantum random
 //!   oracle model with at most `T = 2^128` quantum oracle queries. The Fiat-Shamir loss is taken to

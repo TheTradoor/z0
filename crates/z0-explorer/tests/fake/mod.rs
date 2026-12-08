@@ -18,12 +18,21 @@ pub const DGB_ADDRESS: &str = "dgb1q0yaxj5xd3vusjg7mmez735wszdt6we8jw7d2e9";
 pub const DOGE_SCRIPT: &str = "76a9146f0eb21fc9ac9463d96da8dc42e08862c5798af4" /* + 88ac */;
 pub const DOGE_ADDRESS: &str = "DFGK9dhSzEFQihBB5DrtfrAc3tAFy2nKXj";
 
-/// The owner's Quantus treasury: its account id and SS58 address (mainnet-plan 2.2).
+/// The Quantus treasury: its account id and SS58 address (mainnet-plan 2.2).
 pub const QTC_ACCOUNT: &str = "3471d7e76f686b1a8fa5e36d8f6f7a13597e5b7b08adb8d03cc3098f4e4014cb";
 pub const QTC_ADDRESS: &str = "qzkdzwj1WpDCebTbTCsNuBw49d11tD8SFSV7FwkfFcXqLC8pD";
 
 /// The burn address the fake reports (any text: the explorer shows it as it is).
 pub const BURN_ADDRESS: &str = "z0main1burnburnburnburnburnburnburnburnburnburnburnburn";
+
+/// Pools in `getpoolshare` rows (long addresses) and a short form of pool A.
+pub const POOL_A: &str = "z0main1poolaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+pub const POOL_A_SHORT: &str = "z0s1poolashort";
+pub const POOL_B: &str = "z0main1poolbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+pub const POOL_C: &str = "z0main1poolcccccccccccccccccccccccccccccccccccccccccc";
+/// Treasury amount of every DigiByte parent (277 DGB) and Dogecoin co-child (10,000 DOGE).
+pub const DGB_REWARD: u64 = 27_700_000_000;
+pub const DOGE_REWARD: u64 = 1_000_000_000_000;
 
 pub struct Chain {
     pub network: &'static str,
@@ -335,6 +344,29 @@ impl Chain {
         ]})
     }
 
+    /// Pool of block h: A, B and a pool nobody lists, in runs of three blocks.
+    pub fn pool_of(&self, h: u64) -> &'static str {
+        [POOL_A, POOL_B, POOL_C][(h / 3 % 3) as usize]
+    }
+
+    /// `getpoolshare` rows of block h: SHA256d on a DigiByte parent, Scrypt under an
+    /// unregistered parent with a Dogecoin co-child, QPoW on Quantus (amount from the node).
+    pub fn pool_rows(&self, h: u64) -> Vec<Value> {
+        let row = |chain: Value, id: Value, position: &str, hash: String, amount: Option<u64>| {
+            json!({"height": h, "z0_hash": self.id(h), "time": self.time(h), "family": self.family(h), "pool_address": self.pool_of(h),
+                "parent_chain": chain, "parent_chain_id": id, "position": position, "parent_hash": hash, "parent_height": 100 + h,
+                "treasury_amount": amount, "amount_source": if amount.is_some() { "coinbase" } else { "from parent node" }})
+        };
+        match self.family(h) {
+            "sha256d" => vec![row(json!("DGB"), json!(1), "parent", format!("{:064x}", 0xd6b0_0000u64 + h), Some(DGB_REWARD))],
+            "scrypt" => vec![
+                row(Value::Null, Value::Null, "parent", format!("{:064x}", 0x1c00_0000u64 + h), Some(1)),
+                row(json!("DOGE"), json!(2), "cochild", format!("{:064x}", 0xd06e_0000u64 + h), Some(DOGE_REWARD)),
+            ],
+            _ => vec![row(json!("QTC"), json!(3), "parent", format!("{:064x}", 0x9c00_0000u64 + h), None)],
+        }
+    }
+
     pub fn handle(&self, method: &str, p: &Value) -> Result<Value, String> {
         let tip = self.tip();
         match method {
@@ -413,6 +445,17 @@ impl Chain {
             }
             "getstakesuites" => Ok(json!({"next_height": tip + 1, "suites": [{"suite": 2, "name": "SA2-V1", "kind": "stake-air", "manifest_sha3_512": "33".repeat(64), "params_id": "sa2-main", "protocol_version": 1, "activation_height": 0, "sunset_height": null, "active_next": true}]})),
             "getanchorstate" => Ok(self.anchor_state()),
+            "resolveaddress" => {
+                let a = p["address"].as_str().unwrap_or("");
+                Ok(json!({"found": true, "address": if a == POOL_A_SHORT { POOL_A } else { a }}))
+            }
+            "getpoolshare" => {
+                let from = p["from_height"].as_u64().unwrap_or(1).max(1);
+                let to = p["to_height"].as_u64().unwrap_or(tip).min(tip);
+                let last = to.min(from + 499);
+                let rows: Vec<Value> = (from..=last).flat_map(|h| self.pool_rows(h)).collect();
+                Ok(json!({"from_height": from, "to_height": last, "tip_height": tip, "next_height": (last < to).then_some(last + 1), "rows": rows}))
+            }
             // A newer z0d: the registry key set, one scheduled treasury change and its history.
             "getregistry" if self.fields => {
                 let pending = json!({"sequence": 0, "action": "set_treasury", "detail": {"target": "sha256d", "script": "a914".to_string() + &"5c".repeat(20) + "87"}, "inclusion_height": 1, "activation_height": tip + 100, "blocks_left": 99, "cancelled_at": null, "status": "pending", "id": "77".repeat(64)});

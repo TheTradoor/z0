@@ -1,6 +1,20 @@
 //! z0 note, capability and payment formats, and the native payment relation check over
 //! private witnesses.
 //!
+//! This crate is the specification the payment circuits are tested against.
+//!
+//! * Capabilities ([`RecipientCapability`]): the receive identity an address encodes.
+//! * Notes ([`NoteOpening`], [`NoteParameters`]): openings, commitments and the note versions;
+//!   nullifiers are derived from the note and the owner's [`NullifierSecret`].
+//! * Origins ([`OriginRecord`], [`OriginFrontier`]): where a note came from, for reward maturity.
+//! * Payments ([`PaymentStatement`], [`PaymentWitness`], [`check_payment`]): the public statement,
+//!   the private witness and the native check of the relation.
+//! * Transport ([`TransportPaymentInput`], [`check_transport_payment`]): the private input a
+//!   prover consumes and the kernel that checks it against a [`TransportContext`].
+//! * Registry attachments ([`PaymentAttachment`]): short-address registrations and public burns.
+//! * Local storage ([`CommitmentFrontier`], [`NullifierAccumulator`], [`LocalPublicStorage`]):
+//!   append-only trees and accumulators for tests and tools; consensus state lives in `z0-ledger`.
+//!
 //! Anchors, spent sets and snapshot parameters are caller inputs. Senders of legacy v1 outputs
 //! know the nullifier secret and can predict spend nullifiers; v2 and v3 capabilities keep it
 //! out of the sender API.

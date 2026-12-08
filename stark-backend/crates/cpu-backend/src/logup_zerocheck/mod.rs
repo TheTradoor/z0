@@ -24,7 +24,7 @@ use openvm_stark_backend::{
     dft::Radix2BowersSerial,
     interaction::SymbolicInteraction,
     poly_common::{eq_uni_poly, eval_eq_mle, eval_eq_sharp_uni, eval_eq_uni, UnivariatePoly},
-    proof::{column_openings_by_rot, BatchConstraintProof, GkrProof},
+    proof::{column_openings_by_rot_cols, BatchConstraintProof, GkrProof},
     prover::{
         error::LogupZerocheckError,
         fractional_sumcheck_gkr::{fractional_sumcheck, Frac},
@@ -639,6 +639,8 @@ pub(crate) struct RowMajorEvalHelper<'a, SC: StarkProtocolConfig> {
     pub public_values: Vec<SC::F>,
     pub preprocessed_trace: Option<&'a RowMajorMatrix<SC::F>>,
     pub needs_next: bool,
+    /// Per opening part, per column: the rotated opening is sent (a constraint reads it).
+    pub rot: Vec<Vec<bool>>,
     pub constraint_degree: u8,
 }
 
@@ -991,6 +993,7 @@ where
                     public_values,
                     preprocessed_trace,
                     needs_next,
+                    rot: pk.vk.rot_columns(),
                     constraint_degree: pk.vk.max_constraint_degree,
                 }
             })
@@ -1397,14 +1400,17 @@ where
             let openings_of_air: Vec<Vec<SC::EF>> = if helper.needs_next {
                 let common_main_rot = mat_evals.pop().unwrap();
                 let common_main = mat_evals.pop().unwrap();
+                // a rotation nothing reads on the next row is not sent
                 iter::once(&[common_main, common_main_rot] as &[_])
                     .chain(mat_evals.chunks_exact(2))
-                    .map(|pair| {
+                    .zip(&helper.rot)
+                    .map(|(pair, rot)| {
                         pair[0]
                             .values
                             .iter()
                             .zip(pair[1].values.iter())
-                            .flat_map(|(&claim, &claim_rot)| [claim, claim_rot])
+                            .zip(rot)
+                            .flat_map(|((&claim, &claim_rot), &r)| iter::once(claim).chain(r.then_some(claim_rot)))
                             .collect_vec()
                     })
                     .collect_vec()
@@ -1550,13 +1556,14 @@ where
         #[cfg(feature = "zk")]
         Some(zk) => {
             let xi = zk
-                .prove_gkr(transcript, &gkr_input_evals)
+                .prove_gkr_owned(transcript, gkr_input_evals)
                 .map_err(LogupZerocheckError::Zk)?;
             (None, xi)
         }
         _ => {
             let (frac_sum_proof, xi) =
                 fractional_sumcheck::<SC, _>(transcript, &gkr_input_evals, true)?;
+            drop(gkr_input_evals);
             (Some(frac_sum_proof), xi)
         }
     };
@@ -1807,14 +1814,14 @@ where
 
     // Observe openings
     for (helper, openings) in prover.eval_helpers.iter().zip(column_openings.iter()) {
-        for (claim, claim_rot) in column_openings_by_rot(&openings[0], helper.needs_next) {
+        for (claim, claim_rot) in column_openings_by_rot_cols(&openings[0], &helper.rot[0]).expect("openings") {
             transcript.observe_ext(claim);
             transcript.observe_ext(claim_rot);
         }
     }
     for (helper, openings) in prover.eval_helpers.iter().zip(column_openings.iter()) {
-        for part in openings.iter().skip(1) {
-            for (claim, claim_rot) in column_openings_by_rot(part, helper.needs_next) {
+        for (part, rot) in openings.iter().zip(&helper.rot).skip(1) {
+            for (claim, claim_rot) in column_openings_by_rot_cols(part, rot).expect("openings") {
                 transcript.observe_ext(claim);
                 transcript.observe_ext(claim_rot);
             }

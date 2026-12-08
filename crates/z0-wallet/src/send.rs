@@ -23,7 +23,9 @@
 //! Fees: the fee is public in the statement, so an unusual fee fingerprints the wallet that chose
 //! it. [`FEE_TIERS`] are the standard steps this wallet recommends (`--fee low` etc.);
 //! [`parse_fee`] accepts a tier name or an amount and [`is_standard_fee`] lets the caller warn
-//! about anything else.
+//! about anything else. On a chain with a fee floor (docs/payments.md) the statement's fee is
+//! the floor of the payment's shape plus the sender's fee, so the public fee stays one of a few
+//! values per shape.
 //!
 //! Note version 3 chains ([`SendOptions`], docs/short-addresses.md): every statement carries the
 //! attachment field. The recipient output can carry a subaddress tag; a payment to the chain's
@@ -34,7 +36,9 @@
 //! Trust: the wallet uses its own node for the anchor, the paths and the context (the RPC is
 //! authenticated and local). The witness is checked locally against that context before proving;
 //! a node lying about the context only makes the proof useless, never spends anything else.
-//! Privacy: the witness RPC tells the node which note is spent (fine for your own node).
+//! Privacy: the witness RPC tells the node which note is spent (fine for your own node). A
+//! public node is asked for a set with decoys that is kept in the wallet ([`crate::light`]):
+//! save the wallet after [`prepare_send`] whether it succeeded or not.
 
 use serde_json::{json, Value};
 use z0_core::Amount;
@@ -47,7 +51,7 @@ use z0_relation::{
 };
 use zeroize::Zeroizing;
 
-use crate::node::{node_info, NodeInfo, NodeRpc};
+use crate::node::{node_info, CallFailure, NodeInfo, NodeRpc};
 use crate::scan::{hex64, Note, PendingSpend, ScanState};
 use crate::{fingerprint, format_amount, Wallet, WalletError};
 
@@ -64,6 +68,14 @@ pub const MAX_MULTI_INPUTS: usize = 8;
 pub const INPUT_SHAPES: [usize; 6] = [1, 2, 3, 4, 6, 8];
 /// Outputs of every payment this wallet builds (recipient + change, the change possibly zero).
 pub const OUTPUTS: usize = 2;
+
+/// Atoms burned per address registration on main and test: 0.01 Z0 (z0-node
+/// `profile::rules::REGISTRY_BURN`).
+pub const REGISTRY_BURN: u64 = crate::ATOMS_PER_COIN / 100;
+
+/// The fee floor on main and test as (atoms per payment, atoms per input and per output):
+/// 0.001 Z0 each, burned (z0-node `profile::rules::FEE_FLOOR`).
+pub const FEE_FLOOR: (u64, u64) = (crate::ATOMS_PER_COIN / 1000, crate::ATOMS_PER_COIN / 1000);
 
 /// Standard fee steps in atoms. Wallets that all use the same few values keep the public fee from
 /// fingerprinting them. Fees are currently burned (docs/payments.md); `zero` is the default.
@@ -90,6 +102,7 @@ pub fn parse_fee(s: &str) -> Result<u64, WalletError> {
     }
 }
 
+
 /// What to send.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SendRequest {
@@ -99,22 +112,41 @@ pub struct SendRequest {
     pub label: String,
     /// Atoms to the recipient (> 0).
     pub amount: u64,
-    /// Atoms of native fee (the statement carries it; currently burned, docs/payments.md).
+    /// Atoms of native fee on top of the chain's fee floor and of a registration's burn.
     pub fee: u64,
 }
 
 /// What a payment on a note version 3 chain can carry besides [`SendRequest`]. The default is a
 /// plain payment.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SendOptions {
     /// Subaddress tag of the recipient output (all zero: none). From a tagged short address
     /// ([`resolve_address`]).
     pub tag: [u8; 4],
     /// Also register this wallet's capability for its short address. The registry burn
-    /// (`getinfo.registry.burn`) is added to the fee. With `amount` 0 the payment does only
+    /// ([`registry_burn`]) is added to the fee. With `amount` 0 the payment does only
     /// that (both outputs return to this wallet).
     pub register: bool,
+    /// Also register these capabilities (version 3, this chain), each for the registry burn:
+    /// a pool or an exchange registering its users. At most [`MAX_REGISTRATIONS`] with the
+    /// wallet's own.
+    pub others: Vec<Vec<u8>>,
 }
+
+impl SendOptions {
+    /// Whether the payment registers anything.
+    pub fn registers(&self) -> bool {
+        self.register || !self.others.is_empty()
+    }
+
+    fn registrations(&self) -> u64 {
+        u64::from(self.register) + self.others.len() as u64
+    }
+}
+
+/// Most registrations in one payment: the entries of one attachment, and the registrations of
+/// one block (`profile::rules`).
+pub const MAX_REGISTRATIONS: usize = 32;
 
 /// A payment ready to prove. Holds the private prover input: never log, print or store it.
 pub struct PreparedSend {
@@ -141,6 +173,8 @@ pub struct PreparedSend {
     pub recipient: Vec<u8>,
     pub recipient_commitment: String,
     pub recipient_opening: Zeroizing<Vec<u8>>,
+    /// The payment carries this wallet's address registration ([`SendOptions::register`]).
+    pub registration: bool,
 }
 
 impl std::fmt::Debug for PreparedSend {
@@ -161,6 +195,38 @@ pub struct Submitted {
     pub id: String,
     pub reference_height: u64,
     pub valid_until_height: u64,
+}
+
+/// What became of a proven payment handed to the node ([`submit_and_record`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    /// The node took the payment.
+    Accepted(Submitted),
+    /// The request went out and no answer came back (`reason`): the node may have taken the
+    /// payment. The id is computed here the way the node computes it.
+    Unconfirmed { submitted: Submitted, reason: String },
+}
+
+impl SubmitOutcome {
+    pub fn submitted(&self) -> &Submitted {
+        match self {
+            Self::Accepted(s) | Self::Unconfirmed { submitted: s, .. } => s,
+        }
+    }
+
+    pub fn into_submitted(self) -> Submitted {
+        match self {
+            Self::Accepted(s) | Self::Unconfirmed { submitted: s, .. } => s,
+        }
+    }
+
+    /// Why the node's answer is missing, when it is.
+    pub fn unconfirmed(&self) -> Option<&str> {
+        match self {
+            Self::Accepted(_) => None,
+            Self::Unconfirmed { reason, .. } => Some(reason),
+        }
+    }
 }
 
 /// Parse a Z0 amount ("1.5", "0.00000001", "12") into atoms.
@@ -218,8 +284,10 @@ pub fn resolve_short_address(rpc: &mut dyn NodeRpc, chain_id: [u8; 32], text: &s
     if v.get("found").and_then(Value::as_bool) != Some(true) {
         return Err(WalletError::Format(format!("short address {t}: not registered on this chain")));
     }
-    if v.get("final").and_then(Value::as_bool) != Some(true) {
-        return Err(WalletError::Node(format!("short address {t}: its registration is not final yet; try again in a few minutes")));
+    // Deep enough to be spent against, or final. A node without `settled` reports `final`.
+    let settled = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
+    if !settled("settled") && !settled("final") {
+        return Err(WalletError::Node(format!("short address {t}: its registration is not settled yet; try again in a few minutes")));
     }
     let capability = hex::decode(rstr(&v, "capability")?).map_err(|_| WalletError::Format("node: resolveaddress capability is not hex".into()))?;
     if !short.matches(&chain_id, &capability) {
@@ -229,19 +297,94 @@ pub fn resolve_short_address(rpc: &mut dyn NodeRpc, chain_id: [u8; 32], text: &s
     Ok((capability, short.tag.unwrap_or(NO_SUBADDRESS_TAG)))
 }
 
+/// The registry burn a network's profile fixes: main and test. A dev network sets its own in
+/// network.json, so the wallet has no value to hold the node to.
+pub fn profile_registry_burn(network: &str) -> Option<u64> {
+    profile_network(network).then_some(REGISTRY_BURN)
+}
+
+/// The fee floor a network's profile fixes, as (atoms per payment, atoms per input and per
+/// output): main and test. A dev network sets its own in network.json.
+pub fn profile_fee_floor(network: &str) -> Option<(u64, u64)> {
+    profile_network(network).then_some(FEE_FLOOR)
+}
+
+fn profile_network(network: &str) -> bool {
+    matches!(network, "z0" | "z0-main" | "z0-mainnet") || network.starts_with("z0-test")
+}
+
+/// The fee floor of a payment of this wallet with `inputs` inputs and [`OUTPUTS`] outputs. On
+/// main and test the numbers are the profile's ([`profile_fee_floor`]) and a node that reports
+/// others, or none, is refused; elsewhere the node's, bounded by [`crate::node::MAX_FEE_FLOOR`].
+pub fn fee_floor(wallet: &Wallet, info: &NodeInfo, inputs: usize) -> Result<u64, WalletError> {
+    if let Some(floor) = profile_fee_floor(wallet.network()) {
+        if info.fee_floor != Some(floor) {
+            let shown = |f: Option<(u64, u64)>| match f {
+                Some((base, per_item)) => format!("{} + {} per input and output", format_amount(base), format_amount(per_item)),
+                None => "none".into(),
+            };
+            return Err(WalletError::Node(format!(
+                "the fee floor on {} is {} and the node reports {}; nothing was sent, use another node",
+                wallet.network(),
+                shown(Some(floor)),
+                shown(info.fee_floor)
+            )));
+        }
+    }
+    info.fee_floor_of(inputs, OUTPUTS)
+}
+
+/// Spendable notes for `base` atoms plus the fee floor of the payment they make. The floor
+/// grows with the input count, so choose again until the notes cover it.
+fn select_inputs_with_floor(wallet: &Wallet, info: &NodeInfo, base: u64, max_inputs: usize) -> Result<Vec<Note>, WalletError> {
+    let mut notes = select_inputs(wallet.scan(), base.saturating_add(fee_floor(wallet, info, 1)?), max_inputs)?;
+    loop {
+        let need = base.saturating_add(fee_floor(wallet, info, notes.len())?);
+        if notes.iter().map(|n| n.amount).sum::<u64>() >= need {
+            return Ok(notes);
+        }
+        let next = select_inputs(wallet.scan(), need, max_inputs)?;
+        if next.len() <= notes.len() {
+            return Err(WalletError::Format("the spendable notes do not cover amount + fee with the fee floor".into()));
+        }
+        notes = next;
+    }
+}
+
+/// Atoms one registration burns on the wallet's chain; `None`: the chain has no address
+/// registry. On main and test the amount is the profile's ([`profile_registry_burn`]) and a
+/// node that reports another one is refused: the wallet never pays a burn a node chose.
+pub fn registry_burn(wallet: &Wallet, info: &NodeInfo) -> Result<Option<u64>, WalletError> {
+    let Some(reported) = info.registry_burn.filter(|_| info.note_version == TAGGED_NOTE_VERSION) else {
+        return Ok(None);
+    };
+    match profile_registry_burn(wallet.network()) {
+        Some(burn) if burn != reported => Err(WalletError::Node(format!(
+            "a registration costs {} on {} and the node reports {}; nothing was sent, use another node",
+            format_amount(burn),
+            wallet.network(),
+            format_amount(reported)
+        ))),
+        _ => Ok(Some(reported)),
+    }
+}
+
 /// The registry burn a payment with these options pays (0 without a registration).
 fn registration_burn(wallet: &Wallet, info: &NodeInfo, opts: &SendOptions) -> Result<u64, WalletError> {
-    if !opts.register {
+    if !opts.registers() {
         return Ok(0);
     }
-    let burn = info.registry_burn.filter(|_| info.note_version == TAGGED_NOTE_VERSION).ok_or_else(|| WalletError::Format("this network has no address registry".into()))?;
+    if opts.registrations() > MAX_REGISTRATIONS as u64 {
+        return Err(WalletError::Format(format!("at most {MAX_REGISTRATIONS} registrations in one payment")));
+    }
+    let burn = registry_burn(wallet, info)?.ok_or_else(|| WalletError::Format("this network has no address registry".into()))?;
     if !wallet.is_tagged() {
         return Err(WalletError::Format("only a note version 3 address can be registered".into()));
     }
     if info.height + 1 < info.registry_activation {
         return Err(WalletError::Format(format!("the address registry opens at height {}", info.registry_activation)));
     }
-    Ok(burn)
+    burn.checked_mul(opts.registrations()).ok_or_else(|| WalletError::Format("registry burn overflows".into()))
 }
 
 /// Whether this wallet's capability is in the node's address registry (`resolveaddress` on
@@ -256,21 +399,23 @@ pub fn is_registered(wallet: &Wallet, rpc: &mut dyn NodeRpc) -> Result<bool, Wal
 /// of this wallet should also register the wallet's capability ([`SendOptions::register`], the
 /// registry burn added to the fee). That is when the wallet has a version 3 address, the
 /// network's registry is open, the payment is not a burn, no payment of this wallet is waiting
-/// to be mined (it may be the registration), the spendable notes cover amount + fee + burn, and
+/// to be mined (it may be the registration), at most [`MAX_MULTI_INPUTS`] spendable notes cover
+/// amount + fee + burn and the fee floor of that payment ([`fee_floor`]), and
 /// the address is not registered yet. Otherwise `None`: the payment goes ahead without it and a
-/// later one tries again. Errors are the node's only.
+/// later one tries again. Errors are the node's only, a burn that is not the profile's among
+/// them ([`registry_burn`]).
 pub fn auto_register(wallet: &Wallet, rpc: &mut dyn NodeRpc, req: &SendRequest) -> Result<Option<u64>, WalletError> {
     if !wallet.is_tagged() {
         return Ok(None);
     }
     let info = node_info(rpc)?;
-    let Some(burn) = info.registry_burn.filter(|_| info.note_version == TAGGED_NOTE_VERSION) else {
-        return Ok(None);
-    };
     let chain = wallet.chain_id();
     if info.chain_id != chain || info.height + 1 < info.registry_activation {
         return Ok(None);
     }
+    let Some(burn) = registry_burn(wallet, &info)? else {
+        return Ok(None);
+    };
     if RecipientCapability::from_bytes(&req.recipient, chain).is_ok_and(|to| to == burn_capability(chain)) {
         return Ok(None);
     }
@@ -278,12 +423,100 @@ pub fn auto_register(wallet: &Wallet, rpc: &mut dyn NodeRpc, req: &SendRequest) 
     if scan.pending.iter().any(|p| p.mined_height.is_none()) {
         return Ok(None);
     }
-    let spendable = scan.notes.iter().filter(|n| scan.is_spendable(n)).try_fold(0u64, |s, n| s.checked_add(n.amount));
-    let need = req.amount.checked_add(req.fee).and_then(|n| n.checked_add(burn));
-    if !matches!((spendable, need), (Some(s), Some(n)) if s >= n) {
+    let Some(base) = req.amount.checked_add(req.fee).and_then(|n| n.checked_add(burn)) else {
         return Ok(None);
+    };
+    match select_inputs_with_floor(wallet, &info, base, MAX_MULTI_INPUTS) {
+        Ok(_) => {}
+        Err(WalletError::Format(_)) => return Ok(None),
+        Err(e) => return Err(e),
     }
     Ok((!is_registered(wallet, rpc)?).then_some(burn))
+}
+
+/// Where this wallet's short address stands in the node's registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortState {
+    /// No short address: a version 2 wallet, or a network without a registry.
+    Unsupported,
+    /// Not registered: senders refuse it.
+    NotRegistered,
+    /// Registered, not settled yet: senders still refuse it.
+    Confirming,
+    /// Registered and settled: payable.
+    Usable,
+}
+
+impl ShortState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::NotRegistered => "not_registered",
+            Self::Confirming => "confirming",
+            Self::Usable => "usable",
+        }
+    }
+
+    pub fn registered(self) -> bool {
+        matches!(self, Self::Confirming | Self::Usable)
+    }
+}
+
+/// The state of this wallet's short address as a sender's wallet finds it
+/// ([`resolve_short_address`]: registered to this capability, and settled or final).
+pub fn short_address_state(wallet: &Wallet, rpc: &mut dyn NodeRpc) -> Result<ShortState, WalletError> {
+    if !wallet.is_tagged() {
+        return Ok(ShortState::Unsupported);
+    }
+    let info = node_info(rpc)?;
+    if info.chain_id != wallet.chain_id() {
+        return Err(WalletError::WrongChain { wallet: wallet.network().into(), node: info.network });
+    }
+    if registry_burn(wallet, &info)?.is_none() {
+        return Ok(ShortState::Unsupported);
+    }
+    let handle = z0_relation::registry_handle(&wallet.chain_id(), wallet.capability());
+    let v = rpc.call("resolveaddress", json!({ "handle": hex::encode(handle) }))?;
+    let flag = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
+    if !flag("found") {
+        return Ok(ShortState::NotRegistered);
+    }
+    if v.get("capability").and_then(Value::as_str) != Some(wallet.capability_hex()) {
+        return Err(WalletError::Node("the node answered another address for this short address".into()));
+    }
+    Ok(if flag("settled") || flag("final") { ShortState::Usable } else { ShortState::Confirming })
+}
+
+/// Registration with the first incoming funds: the payment that registers this wallet's short
+/// address, and its burn, when it should be sent now. That is when the wallet has a version 3
+/// address, the network's registry is open, no payment of this wallet waits to be mined, one
+/// spendable note covers the burn and the fee floor, and the address is not registered. The
+/// payment sends 0 to this wallet, so both outputs return to it. Otherwise `None`, and a later
+/// call tries again.
+pub fn auto_register_when_funded(wallet: &Wallet, rpc: &mut dyn NodeRpc) -> Result<Option<(SendRequest, SendOptions, u64)>, WalletError> {
+    if !wallet.is_tagged() {
+        return Ok(None);
+    }
+    let info = node_info(rpc)?;
+    if info.chain_id != wallet.chain_id() || info.height + 1 < info.registry_activation {
+        return Ok(None);
+    }
+    let Some(burn) = registry_burn(wallet, &info)? else {
+        return Ok(None);
+    };
+    let scan = wallet.scan();
+    if scan.pending.iter().any(|p| p.mined_height.is_none()) {
+        return Ok(None);
+    }
+    let need = fee_floor(wallet, &info, 1)?.checked_add(burn).ok_or_else(|| WalletError::Format("registration cost overflows".into()))?;
+    if !scan.notes.iter().any(|n| scan.is_spendable(n) && n.amount >= need) {
+        return Ok(None);
+    }
+    if is_registered(wallet, rpc)? {
+        return Ok(None);
+    }
+    let req = SendRequest { recipient: wallet.capability().to_vec(), label: "self".into(), amount: 0, fee: 0 };
+    Ok(Some((req, SendOptions { tag: NO_SUBADDRESS_TAG, register: true, others: vec![] }, burn)))
 }
 
 /// The smallest spendable note that covers `need` atoms (one input per payment in this version).
@@ -296,7 +529,7 @@ pub fn select_input(scan: &ScanState, need: u64) -> Result<Note, WalletError> {
     let largest = spendable.iter().map(|n| n.amount).max().unwrap_or(0);
     Err(WalletError::Format(if total >= need {
         format!(
-            "no single spendable note covers {} (largest {}, total {}); payments with several inputs are not supported yet",
+            "no single spendable note covers {} (largest {}, total {}); allow several inputs (max_inputs, --max-inputs) or consolidate first",
             format_amount(need),
             format_amount(largest),
             format_amount(total)
@@ -435,6 +668,36 @@ fn rsiblings(v: &Value) -> Result<Vec<[u8; 64]>, WalletError> {
 }
 
 /// Parse a `context` object from the node.
+/// A note path from a node must lead from the wallet's own commitment to the anchor of the
+/// context the payment is proven in. A path that does not is refused before any proving.
+pub fn check_note_path(chain: &[u8; 32], commitment: &[u8; 64], path: &MerklePath, anchor: &[u8; 64]) -> Result<(), WalletError> {
+    if path.root(chain, commitment) != *anchor {
+        return Err(WalletError::Node("the node answered a note path that does not lead to the anchor; nothing was sent".into()));
+    }
+    Ok(())
+}
+
+/// With several public nodes: every other node that knows the anchor height must give the
+/// same context (note tree root, origin snapshot) as the node the witness came from. No
+/// header commits to these roots, so one node alone is taken at its word here; a false root
+/// costs a payment that honest nodes refuse, never funds. The other nodes learn the anchor
+/// and reference heights (public values) and that a payment is being prepared.
+fn agree_on_context(rpc: &mut dyn NodeRpc, anchor_height: u64, reference_height: u64, context: &TransportContext) -> Result<(), WalletError> {
+    let Some(v) = rpc.verified() else { return Ok(()) };
+    for s in v.servers {
+        // A node that is behind or ahead refuses the heights: no answer, no disagreement.
+        let Ok(a) = s.rpc.call("getpaymentcontext", json!({"anchor_height": anchor_height, "reference_height": reference_height})) else { continue };
+        let Some(theirs) = a.get("context").and_then(|c| parse_context(c).ok()) else { continue };
+        if theirs != *context {
+            return Err(WalletError::Node(format!(
+                "{} gives another note tree for height {anchor_height} than the node the witness came from; nothing was sent, sync and try again",
+                s.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_context(v: &Value) -> Result<TransportContext, WalletError> {
     Ok(TransportContext {
         chain_id: rhex(v, "chain_id")?,
@@ -488,12 +751,12 @@ pub fn prepare_send_with(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn NodeR
     if !info.payments {
         return Err(WalletError::Node("this node does not accept payments (no payment verifier configured)".into()));
     }
-    if req.amount == 0 && !opts.register {
+    if req.amount == 0 && !opts.registers() {
         return Err(WalletError::Format("amount must be above zero".into()));
     }
     let burn = registration_burn(wallet, &info, opts)?;
-    let need = req.amount.checked_add(req.fee).and_then(|n| n.checked_add(burn)).ok_or_else(|| WalletError::Format("amount + fee overflows".into()))?;
-    let notes = select_inputs(wallet.scan(), need, max_inputs)?;
+    let base = req.amount.checked_add(req.fee).and_then(|n| n.checked_add(burn)).ok_or_else(|| WalletError::Format("amount + fee overflows".into()))?;
+    let notes = select_inputs_with_floor(wallet, &info, base, max_inputs)?;
     prepare_send_notes_with(wallet, keys, rpc, req, notes, opts)
 }
 
@@ -520,11 +783,17 @@ pub fn prepare_send_notes_with(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn
     if !info.payments {
         return Err(WalletError::Node("this node does not accept payments (no payment verifier configured)".into()));
     }
-    if req.amount == 0 && !opts.register {
+    if req.amount == 0 && !opts.registers() {
         return Err(WalletError::Format("amount must be above zero".into()));
     }
-    // The statement's fee: the sender's fee and, with a registration, the registry burn.
-    let fee = req.fee.checked_add(registration_burn(wallet, &info, opts)?).ok_or_else(|| WalletError::Format("amount + fee overflows".into()))?;
+    // The statement's fee: the sender's fee, the chain's fee floor for this shape and, with a
+    // registration, the registry burn.
+    let floor = fee_floor(wallet, &info, notes.len())?;
+    let fee = req
+        .fee
+        .checked_add(registration_burn(wallet, &info, opts)?)
+        .and_then(|f| f.checked_add(floor))
+        .ok_or_else(|| WalletError::Format("amount + fee overflows".into()))?;
     let need = req.amount.checked_add(fee).ok_or_else(|| WalletError::Format("amount + fee overflows".into()))?;
     if notes.iter().try_fold(0u64, |s, n| s.checked_add(n.amount)).is_none_or(|t| t < need) {
         return Err(WalletError::Format("the chosen notes do not cover amount + fee".into()));
@@ -549,7 +818,7 @@ pub fn prepare_send_notes_with(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn
     }
     // A payment to the burn address is a burn: its output's opening is published.
     let burning = tagged_chain && to == burn_capability(chain);
-    if burning && (opts.tag != NO_SUBADDRESS_TAG || opts.register) {
+    if burning && (opts.tag != NO_SUBADDRESS_TAG || opts.registers()) {
         return Err(WalletError::Format("a burn carries no subaddress tag and no registration".into()));
     }
     // Per input: its opening, its owner keys (a staking claim note is owned by its own derived
@@ -580,11 +849,14 @@ pub fn prepare_send_notes_with(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn
     // public node gets the inputs hidden among decoys (`light`).
     let real: Vec<crate::light::RealInput> =
         openings.iter().zip(&notes).map(|(o, n)| crate::light::RealInput { commitment: o.commitment(), height: n.height, reward: n.is_reward() }).collect();
-    let w = crate::light::spend_witness(rpc, &real)?;
+    let w = crate::light::spend_witness_kept(rpc, &real, &wallet.scan().witness_sets)?;
     let context = parse_context(rfield(&w, "context")?)?;
     let reference_height = ru64(&w, "reference_height")?;
     if context.chain_id != chain || context.protocol_version != wallet.protocol_version() || context.parent_height != reference_height {
         return Err(WalletError::Format("node witness: context does not match this wallet's chain or the reference height".into()));
+    }
+    if rpc.third_party() {
+        agree_on_context(rpc, ru64(&w, "anchor_height")?, reference_height, &context)?;
     }
     let items = rfield(&w, "inputs")?.as_array().filter(|a| a.len() == notes.len()).ok_or_else(|| WalletError::Format("node witness: inputs".into()))?;
     let mut memberships = Vec::with_capacity(notes.len());
@@ -595,7 +867,9 @@ pub fn prepare_send_notes_with(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn
             return Err(WalletError::Format("node witness: answered a different commitment".into()));
         }
         let np = rfield(item, "note_path")?;
-        memberships.push(MerklePath::new(ru64(np, "leaf_index")?, rsiblings(np)?).map_err(|e| WalletError::Format(format!("note path: {e:?}")))?);
+        let path = MerklePath::new(ru64(np, "leaf_index")?, rsiblings(np)?).map_err(|e| WalletError::Format(format!("note path: {e:?}")))?;
+        check_note_path(&chain, &commitment, &path, &context.anchor)?;
+        memberships.push(path);
         let og = rfield(item, "origin")?;
         let reward = match rstr(og, "kind")? {
             "reward" => true,
@@ -634,6 +908,13 @@ pub fn prepare_send_notes_with(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn
     let mut entries = Vec::new();
     if opts.register {
         entries.push(AttachmentEntry::Registration(own.clone()));
+    }
+    for other in &opts.others {
+        let c = RecipientCapability::from_bytes(other, chain).map_err(|e| WalletError::Format(format!("an address to register is not one of this network: {e:?}")))?;
+        if c.version() != z0_relation::TAGGED_CAPABILITY_VERSION {
+            return Err(WalletError::Format("only version 3 addresses can be registered".into()));
+        }
+        entries.push(AttachmentEntry::Registration(c));
     }
     for (j, (cap, amount, subaddress)) in targets.iter().enumerate() {
         let (serial, blinding): ([u8; 32], [u8; 32]) = (random()?, random()?);
@@ -716,6 +997,7 @@ pub fn prepare_send_notes_with(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn
         recipient: req.recipient.clone(),
         recipient_commitment: recipient_output.0,
         recipient_opening: recipient_output.1,
+        registration: opts.register,
     })
 }
 
@@ -725,14 +1007,54 @@ pub fn submit(rpc: &mut dyn NodeRpc, prepared: &PreparedSend, proof: &[u8]) -> R
 }
 
 /// As [`submit`] for a proof of payment suite `suite` (1 = the OpenVM suite, sent
-/// without `proof_suite`; others add it).
+/// without `proof_suite`; others add it). A caller that records the payment uses
+/// [`submit_and_record`], which also covers an answer lost on the way.
 pub fn submit_suite(rpc: &mut dyn NodeRpc, prepared: &PreparedSend, proof: &[u8], suite: u16) -> Result<Submitted, WalletError> {
+    let v = rpc.call("submitpayment", submit_params(prepared, proof, suite))?;
+    submitted_from(&v)
+}
+
+fn submit_params(prepared: &PreparedSend, proof: &[u8], suite: u16) -> Value {
     let mut params = json!({"statement_hex": hex::encode(&prepared.statement), "proof_hex": hex::encode(proof), "reference_height": prepared.reference_height});
     if suite != z0_ledger::DEFAULT_PROOF_SUITE {
         params["proof_suite"] = json!(suite);
     }
-    let v = rpc.call("submitpayment", params)?;
-    Ok(Submitted { id: rstr(&v, "id")?.to_string(), reference_height: ru64(&v, "reference_height")?, valid_until_height: ru64(&v, "valid_until_height")? })
+    params
+}
+
+fn submitted_from(v: &Value) -> Result<Submitted, WalletError> {
+    Ok(Submitted { id: rstr(v, "id")?.to_string(), reference_height: ru64(v, "reference_height")?, valid_until_height: ru64(v, "valid_until_height")? })
+}
+
+/// Hand the proven payment to the node and record it as pending ([`record_pending`]). When the
+/// request went out and no answer came back, the payment is recorded all the same
+/// ([`SubmitOutcome::Unconfirmed`]): its inputs stay locked until it is seen mined or its
+/// window passes, so a retry can never pay a second time from other notes. An error means the
+/// node refused it or was never reached, and nothing is recorded. The caller saves the wallet.
+pub fn submit_and_record(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, prepared: &PreparedSend, proof: &[u8], suite: u16, now_unix: u64) -> Result<SubmitOutcome, WalletError> {
+    let outcome = submit_outcome(rpc, prepared, proof, suite)?;
+    record_pending(wallet, prepared, outcome.submitted(), now_unix);
+    Ok(outcome)
+}
+
+/// The id the node computes for this payment, with its window, before the node is asked.
+pub fn expected_submitted(prepared: &PreparedSend, proof: &[u8], suite: u16) -> Submitted {
+    let tx = z0_ledger::PaymentTx { statement: prepared.statement.clone(), proof: proof.to_vec(), reference_height: prepared.reference_height, proof_suite: suite };
+    Submitted { id: hex::encode(z0_ledger::payment_id(&tx)), reference_height: prepared.reference_height, valid_until_height: prepared.valid_until_height }
+}
+
+/// Hand the proven payment to the node and tell what became of it; nothing is recorded. An
+/// error means the node refused it or was never reached.
+pub fn submit_outcome(rpc: &mut dyn NodeRpc, prepared: &PreparedSend, proof: &[u8], suite: u16) -> Result<SubmitOutcome, WalletError> {
+    let lost = match rpc.request("submitpayment", submit_params(prepared, proof, suite)) {
+        Ok(v) => match submitted_from(&v) {
+            Ok(s) => return Ok(SubmitOutcome::Accepted(s)),
+            Err(e) => e.to_string(),
+        },
+        Err(CallFailure::Lost(why)) => why,
+        Err(f) => return Err(f.into_error()),
+    };
+    Ok(SubmitOutcome::Unconfirmed { submitted: expected_submitted(prepared, proof, suite), reason: lost })
 }
 
 /// Lock the input note until the payment is mined or expires, and remember its nullifier. The
@@ -755,6 +1077,7 @@ pub fn record_pending(wallet: &mut Wallet, prepared: &PreparedSend, submitted: &
         valid_until_height: submitted.valid_until_height,
         created_unix: now_unix,
         mined_height: None,
+        registration: prepared.registration,
     });
     if !prepared.recipient_commitment.is_empty() {
         scan.sent.push(crate::scan::SentPayment {
@@ -797,6 +1120,142 @@ mod tests {
         s
     }
 
+    fn v3_wallet(network: &str) -> Wallet {
+        let form = if crate::node::mainnet_rules(network) { crate::CapabilityForm::main_for_tests() } else { crate::CapabilityForm::V3(None) };
+        Wallet::create_with_phrase_as(network, b"correct horse battery", crate::KdfParams::insecure_for_tests(), form).unwrap().0
+    }
+
+    fn info_with_burn(wallet: &Wallet, burn: u64) -> NodeInfo {
+        NodeInfo {
+            network: wallet.network().to_string(),
+            chain_id: wallet.chain_id(),
+            protocol_version: wallet.protocol_version(),
+            height: 10,
+            payments: true,
+            finalized_height: 5,
+            anchor_height: 5,
+            payment_window: 0,
+            anchor_window: 0,
+            validation_tag: None,
+            note_version: TAGGED_NOTE_VERSION,
+            registry_burn: Some(burn),
+            registry_activation: 0,
+            fee_floor: None,
+        }
+    }
+
+    #[test]
+    fn registry_burn_is_the_profile_value_not_the_node_s() {
+        assert_eq!(REGISTRY_BURN, z0_node::profile::rules::REGISTRY_BURN);
+        let register = SendOptions { tag: NO_SUBADDRESS_TAG, register: true, others: vec![] };
+        for network in ["z0-main", "z0-test"] {
+            let w = v3_wallet(network);
+            assert_eq!(registration_burn(&w, &info_with_burn(&w, REGISTRY_BURN), &register).unwrap(), 1_000_000);
+            for lie in [REGISTRY_BURN + 1, 50 * crate::ATOMS_PER_COIN, 0] {
+                let e = registration_burn(&w, &info_with_burn(&w, lie), &register).unwrap_err().to_string();
+                assert!(e.contains("registration costs"), "{network} {lie}: {e}");
+            }
+            // Without a registration nothing is added, whatever the node says.
+            assert_eq!(registration_burn(&w, &info_with_burn(&w, 7), &SendOptions::default()).unwrap(), 0);
+        }
+        // A dev network sets its own burn in network.json: there the node's value is the chain's.
+        let dev = v3_wallet("z0-dev");
+        assert_eq!(registration_burn(&dev, &info_with_burn(&dev, 1_000), &register).unwrap(), 1_000);
+        // Each address registered for others burns the same again, up to one block's worth.
+        let others = SendOptions { others: vec![dev.capability().to_vec(); 3], ..register.clone() };
+        assert_eq!(registration_burn(&dev, &info_with_burn(&dev, 1_000), &others).unwrap(), 4_000);
+        let only = SendOptions { register: false, ..others };
+        assert!(only.registers());
+        assert_eq!(registration_burn(&dev, &info_with_burn(&dev, 1_000), &only).unwrap(), 3_000);
+        let many = SendOptions { others: vec![dev.capability().to_vec(); MAX_REGISTRATIONS], ..register };
+        assert!(registration_burn(&dev, &info_with_burn(&dev, 1_000), &many).unwrap_err().to_string().contains("at most 32"));
+    }
+
+    /// A node whose answer to a submission never arrives (`lost`), or that refuses it.
+    struct Submits {
+        lost: bool,
+        calls: usize,
+    }
+
+    impl NodeRpc for Submits {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
+            self.request(method, params).map_err(CallFailure::into_error)
+        }
+
+        fn request(&mut self, method: &str, _: Value) -> Result<Value, CallFailure> {
+            assert_eq!(method, "submitpayment");
+            self.calls += 1;
+            Err(match self.lost {
+                true => CallFailure::Lost("cannot reach node: timed out".into()),
+                false => CallFailure::Answer(WalletError::Node("refused: bad proof".into())),
+            })
+        }
+    }
+
+    fn prepared_spending(wallet: &Wallet, note: &Note) -> PreparedSend {
+        PreparedSend {
+            statement: vec![1, 2, 3],
+            prover_input: Zeroizing::new(Vec::new()),
+            context: TransportContext { chain_id: wallet.chain_id(), protocol_version: 1, validation_tag: [0; 32], anchor: [0; 64], origin_count: 0, origin_root: [0; 64], parent_height: 100 },
+            reference_height: 100,
+            valid_until_height: 341,
+            anchor_height: 90,
+            inputs: vec![note.commitment.clone()],
+            nullifiers: vec!["ab".repeat(64)],
+            outputs: vec!["01".repeat(64), "02".repeat(64)],
+            amount: 20,
+            fee: 0,
+            change: 10,
+            to: "someone".into(),
+            recipient: vec![],
+            recipient_commitment: "01".repeat(64),
+            recipient_opening: Zeroizing::new(vec![9]),
+            registration: false,
+        }
+    }
+
+    #[test]
+    fn a_lost_submit_answer_keeps_the_payment_pending() {
+        let mut w = Wallet::create("z0-dev", b"correct horse battery", crate::KdfParams::insecure_for_tests()).unwrap();
+        *w.scan_mut() = final_payment_notes(&[30, 40]);
+        let note = select_input(w.scan(), 20).unwrap();
+        assert_eq!(note.amount, 30);
+        let prepared = prepared_spending(&w, &note);
+        let proof = [7u8; 16];
+
+        // A refusal is the node's answer: nothing is recorded and the note is free again.
+        let mut node = Submits { lost: false, calls: 0 };
+        let e = submit_and_record(&mut w, &mut node, &prepared, &proof, 2, 5).unwrap_err();
+        assert!(e.to_string().contains("refused"), "{e}");
+        assert!(w.scan().pending.is_empty() && w.scan().sent.is_empty());
+
+        // No answer after the request went out: the node may hold the payment.
+        let mut node = Submits { lost: true, calls: 0 };
+        let outcome = submit_and_record(&mut w, &mut node, &prepared, &proof, 2, 5).unwrap();
+        assert_eq!(node.calls, 1);
+        assert!(outcome.unconfirmed().unwrap().contains("timed out"));
+        let tx = z0_ledger::PaymentTx { statement: prepared.statement.clone(), proof: proof.to_vec(), reference_height: 100, proof_suite: 2 };
+        let s = outcome.submitted();
+        assert_eq!((s.id.as_str(), s.reference_height, s.valid_until_height), (hex::encode(z0_ledger::payment_id(&tx)).as_str(), 100, 341));
+        assert_eq!(w.scan().pending.len(), 1);
+        assert_eq!((w.scan().pending[0].id.as_str(), w.scan().pending[0].inputs.as_slice()), (s.id.as_str(), &[note.commitment.clone()][..]));
+        // A retry cannot spend the same note, and picks no other note for the same payment
+        // unless the caller asks again: the first one stays locked.
+        assert_eq!(select_input(w.scan(), 20).unwrap().amount, 40);
+        assert!(w.scan().is_pending(&note));
+
+        // Seen in a block: mined, the note is spent for good. Otherwise the window passes and
+        // the note is free again.
+        let mut mined = w.scan().clone();
+        mined.pending[0].mined_height = Some(120);
+        mined.finalized = 130;
+        assert_eq!(mined.settle_pending(131), (0, 1));
+        let scan = w.scan_mut();
+        assert_eq!(scan.settle_pending(340), (0, 0));
+        assert_eq!(scan.settle_pending(341), (1, 0));
+        assert_eq!(select_input(scan, 20).unwrap().amount, 30);
+    }
+
     #[test]
     fn several_inputs_only_when_asked_and_needed() {
         let s = final_payment_notes(&[10, 30, 20, 0, 5]);
@@ -830,6 +1289,23 @@ mod tests {
     }
 
     #[test]
+    fn a_note_path_must_lead_to_the_anchor() {
+        let chain = [7u8; 32];
+        let notes: Vec<[u8; 64]> = (0..11u8).map(|i| [i + 1; 64]).collect();
+        let (anchor, siblings) = z0_ledger::paths::note_path(&chain, &notes, 4).unwrap();
+        let path = MerklePath::new(4, siblings.clone()).unwrap();
+        check_note_path(&chain, &notes[4], &path, &anchor).unwrap();
+        // A sibling changed, the path of another leaf, another note, another anchor.
+        let mut wrong = siblings.clone();
+        wrong[1][0] ^= 1;
+        let refused = |r: Result<(), WalletError>| assert!(matches!(r, Err(WalletError::Node(m)) if m.contains("does not lead to the anchor")));
+        refused(check_note_path(&chain, &notes[4], &MerklePath::new(4, wrong).unwrap(), &anchor));
+        refused(check_note_path(&chain, &notes[4], &MerklePath::new(5, siblings).unwrap(), &anchor));
+        refused(check_note_path(&chain, &notes[3], &path, &anchor));
+        refused(check_note_path(&chain, &notes[4], &path, &[0; 64]));
+    }
+
+    #[test]
     fn amounts_parse() {
         assert_eq!(parse_amount("1").unwrap(), 100_000_000);
         assert_eq!(parse_amount("1.5").unwrap(), 150_000_000);
@@ -838,6 +1314,179 @@ mod tests {
         for bad in ["", ".", "1.000000001", "-1", "1e3", "1,5", "184467440737.09551616"] {
             assert!(parse_amount(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn fee_floor_follows_the_shape_and_is_bounded() {
+        let w = v3_wallet("z0-dev");
+        let mut info = info_with_burn(&w, 1_000);
+        assert_eq!(info.fee_floor_of(8, 2).unwrap(), 0);
+        info.fee_floor = Some((100_000, 100_000));
+        assert_eq!(info.fee_floor_of(1, 2).unwrap(), 400_000);
+        assert_eq!(info.fee_floor_of(8, 2).unwrap(), 1_100_000);
+        info.fee_floor = Some((crate::node::MAX_FEE_FLOOR, 1));
+        assert!(info.fee_floor_of(1, 2).is_err());
+        info.fee_floor = Some((0, u64::MAX));
+        assert!(info.fee_floor_of(1, 2).is_err());
+    }
+
+    #[test]
+    fn fee_floor_is_the_profile_value_not_the_node_s() {
+        let rules = z0_node::profile::rules::FEE_FLOOR;
+        assert_eq!(FEE_FLOOR, (rules.base, rules.per_item));
+        for network in ["z0-main", "z0-test"] {
+            let w = v3_wallet(network);
+            let mut info = info_with_burn(&w, REGISTRY_BURN);
+            info.fee_floor = Some(FEE_FLOOR);
+            assert_eq!(fee_floor(&w, &info, 1).unwrap(), 400_000);
+            assert_eq!(fee_floor(&w, &info, 8).unwrap(), 1_100_000);
+            for lie in [None, Some((0, 0)), Some((FEE_FLOOR.0 + 1, FEE_FLOOR.1)), Some((FEE_FLOOR.0, 1))] {
+                info.fee_floor = lie;
+                let e = fee_floor(&w, &info, 1).unwrap_err().to_string();
+                assert!(e.contains("fee floor on"), "{network} {lie:?}: {e}");
+            }
+        }
+        // A dev network sets its own floor, or none.
+        let dev = v3_wallet("z0-dev");
+        let mut info = info_with_burn(&dev, 1_000);
+        assert_eq!(fee_floor(&dev, &info, 2).unwrap(), 0);
+        info.fee_floor = Some((10, 1));
+        assert_eq!(fee_floor(&dev, &info, 2).unwrap(), 14);
+    }
+
+    /// A node that answers `getinfo` with `info` and knows no registered address.
+    struct Unregistered(Value);
+
+    impl NodeRpc for Unregistered {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
+            self.request(method, params).map_err(CallFailure::into_error)
+        }
+
+        fn request(&mut self, method: &str, _: Value) -> Result<Value, CallFailure> {
+            match method {
+                "getinfo" => Ok(self.0.clone()),
+                "resolveaddress" => Ok(json!({"found": false})),
+                m => panic!("{m}"),
+            }
+        }
+    }
+
+    fn getinfo(info: &NodeInfo) -> Value {
+        json!({
+            "network": info.network,
+            "chain_id": hex::encode(info.chain_id),
+            "protocol_version": info.protocol_version,
+            "height": info.height,
+            "payments": true,
+            "note_version": info.note_version,
+            "registry": {"activation_height": 0, "burn": info.registry_burn},
+            "fee_floor": info.fee_floor.map(|(base, per_item)| json!({"base": base, "per_item": per_item})),
+        })
+    }
+
+    #[test]
+    fn auto_register_counts_the_fee_floor() {
+        let mut w = v3_wallet("z0-test");
+        let mut info = info_with_burn(&w, REGISTRY_BURN);
+        info.fee_floor = Some(FEE_FLOOR);
+        let one_input = 400_000;
+        let req = SendRequest { recipient: w.capability().to_vec(), label: "self".into(), amount: 5_000_000, fee: 10_000 };
+        let need = req.amount + req.fee + REGISTRY_BURN + one_input;
+        let mut node = Unregistered(getinfo(&info));
+        *w.scan_mut() = final_payment_notes(&[need]);
+        assert_eq!(auto_register(&w, &mut node, &req).unwrap(), Some(REGISTRY_BURN));
+        // One atom short of the floor: the payment goes ahead without the registration.
+        *w.scan_mut() = final_payment_notes(&[need - 1]);
+        assert_eq!(auto_register(&w, &mut node, &req).unwrap(), None);
+        // Two notes make a 2-input payment, whose floor is one item more.
+        *w.scan_mut() = final_payment_notes(&[need - 1, 1]);
+        assert_eq!(auto_register(&w, &mut node, &req).unwrap(), None);
+        *w.scan_mut() = final_payment_notes(&[need - 1, 100_001]);
+        assert_eq!(auto_register(&w, &mut node, &req).unwrap(), Some(REGISTRY_BURN));
+        // A node that reports another floor is refused, not trusted.
+        info.fee_floor = Some((0, 0));
+        assert!(auto_register(&w, &mut Unregistered(getinfo(&info)), &req).unwrap_err().to_string().contains("fee floor on"));
+    }
+
+    /// A node that answers `getinfo` with `.0` and `resolveaddress` with `.1`.
+    struct Resolving(Value, Value);
+
+    impl NodeRpc for Resolving {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
+            self.request(method, params).map_err(CallFailure::into_error)
+        }
+
+        fn request(&mut self, method: &str, _: Value) -> Result<Value, CallFailure> {
+            match method {
+                "getinfo" => Ok(self.0.clone()),
+                "resolveaddress" => Ok(self.1.clone()),
+                m => panic!("{m}"),
+            }
+        }
+    }
+
+    #[test]
+    fn registration_with_the_first_funds() {
+        let mut w = v3_wallet("z0-test");
+        let mut info = info_with_burn(&w, REGISTRY_BURN);
+        info.fee_floor = Some(FEE_FLOOR);
+        let need = REGISTRY_BURN + 400_000;
+        let mut node = Resolving(getinfo(&info), json!({"found": false}));
+        // A new wallet: its short address exists and is not usable, and there is nothing to pay with.
+        assert_eq!(short_address_state(&w, &mut node).unwrap(), ShortState::NotRegistered);
+        assert_eq!(auto_register_when_funded(&w, &mut node).unwrap(), None);
+        *w.scan_mut() = final_payment_notes(&[need - 1, need - 1]);
+        assert_eq!(auto_register_when_funded(&w, &mut node).unwrap(), None);
+        // The first receipt that covers burn and floor in one note.
+        *w.scan_mut() = final_payment_notes(&[need - 1, need]);
+        let (req, opts, burn) = auto_register_when_funded(&w, &mut node).unwrap().unwrap();
+        assert_eq!((req.recipient, req.amount, req.fee, opts, burn), (w.capability().to_vec(), 0, 0, SendOptions { tag: NO_SUBADDRESS_TAG, register: true, others: vec![] }, REGISTRY_BURN));
+        // Not while a payment of the wallet waits to be mined (it may be the registration).
+        let mut scan = final_payment_notes(&[need]);
+        scan.pending.push(PendingSpend {
+            id: "p".into(),
+            inputs: vec![],
+            nullifiers: vec![],
+            outputs: vec![],
+            amount: 0,
+            fee: 0,
+            change: 0,
+            to: "self".into(),
+            reference_height: 0,
+            valid_until_height: 99,
+            created_unix: 0,
+            mined_height: None,
+            registration: true,
+        });
+        *w.scan_mut() = scan;
+        assert_eq!(auto_register_when_funded(&w, &mut node).unwrap(), None);
+        *w.scan_mut() = final_payment_notes(&[need]);
+
+        // Registered: nothing to send. Usable once settled or final.
+        for (answer, state) in [
+            (json!({"found": true, "final": false, "capability": w.capability_hex()}), ShortState::Confirming),
+            (json!({"found": true, "settled": true, "final": false, "capability": w.capability_hex()}), ShortState::Usable),
+            (json!({"found": true, "final": true, "capability": w.capability_hex()}), ShortState::Usable),
+        ] {
+            let mut node = Resolving(getinfo(&info), answer);
+            assert_eq!(auto_register_when_funded(&w, &mut node).unwrap(), None);
+            assert_eq!(short_address_state(&w, &mut node).unwrap(), state);
+            assert!(state.registered());
+        }
+        // Another address under the handle is the node's error, not a state.
+        let mut node = Resolving(getinfo(&info), json!({"found": true, "final": true, "capability": "00"}));
+        assert!(short_address_state(&w, &mut node).is_err());
+        // A node with another burn than the profile's is refused.
+        let mut node = Resolving(getinfo(&info_with_burn(&w, REGISTRY_BURN * 2)), json!({"found": false}));
+        assert!(auto_register_when_funded(&w, &mut node).is_err());
+        // A network without a registry has no short address.
+        let mut dev = v3_wallet("z0-dev");
+        *dev.scan_mut() = final_payment_notes(&[need]);
+        let mut plain = info_with_burn(&dev, 0);
+        plain.registry_burn = None;
+        let mut node = Resolving(getinfo(&plain), json!({"found": false}));
+        assert_eq!(short_address_state(&dev, &mut node).unwrap(), ShortState::Unsupported);
+        assert_eq!(auto_register_when_funded(&dev, &mut node).unwrap(), None);
     }
 
     #[test]

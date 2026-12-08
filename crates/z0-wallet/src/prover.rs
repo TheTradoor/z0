@@ -78,6 +78,11 @@ pub struct ProverConfig {
     /// (older settings files): the OpenVM prover, suite 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pa2: Option<Pa2Config>,
+    /// Bytes of memory the payment-air prover may use. Absent: what the system reports
+    /// available when a payment is planned (Linux), else no limit. A payment or merge whose
+    /// shape needs more is made in steps with smaller shapes ([`ProverConfig::max_inputs`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit: Option<u64>,
 }
 
 /// The payment-air prover (`pa2-prover`) and the suite it proves for.
@@ -118,6 +123,7 @@ impl ProverConfig {
             work_dir: None,
             device: None,
             pa2: None,
+            memory_limit: None,
         }
     }
 
@@ -134,6 +140,15 @@ impl ProverConfig {
         !self.prover.as_os_str().is_empty() && !self.openvm_toml.as_os_str().is_empty() && !self.vmexe.as_os_str().is_empty()
     }
 
+    /// The most input notes one proof of this prover may spend: the largest pinned input count
+    /// whose proof fits the memory limit ([`PA2_PEAK_BYTES`]). Always at least 1.
+    pub fn max_inputs(&self) -> usize {
+        match (&self.pa2, self.memory_limit.or_else(available_memory)) {
+            (Some(_), Some(limit)) => inputs_within(limit),
+            _ => crate::send::MAX_MULTI_INPUTS,
+        }
+    }
+
     /// The payment suite this configuration proves for.
     pub fn proof_suite(&self) -> u16 {
         self.pa2.as_ref().map_or(z0_ledger::DEFAULT_PROOF_SUITE, |p| p.suite)
@@ -146,7 +161,10 @@ impl ProverConfig {
                 return Err(WalletError::Format(format!("pa2-prover not found: {}", p.exe.display())));
             }
             if !p.keys.join("manifest.txt").is_file() {
-                return Err(WalletError::Format(format!("no manifest.txt in the suite key directory {}", p.keys.display())));
+                return Err(WalletError::Format(format!(
+                    "the payment key package is missing: no manifest.txt in {} (extract the whole wallet archive again, or set the payment keys in Settings)",
+                    p.keys.display()
+                )));
             }
             if !is_pa2_kind(&p.kind) || p.suite < 2 {
                 return Err(WalletError::Format(format!("bad payment-air suite {} ({})", p.suite, p.kind)));
@@ -172,6 +190,30 @@ impl ProverConfig {
     }
 }
 
+/// Peak memory in bytes of the CPU payment-air prover (`pa2-prover`, mainnet suite) for a
+/// payment of n inputs (n -> 2): the measured peak plus about a tenth.
+pub const PA2_PEAK_BYTES: [(usize, u64); 6] = [
+    (1, 2_000 << 20),
+    (2, 2_850 << 20),
+    (3, 2_950 << 20),
+    (4, 3_350 << 20),
+    (6, 3_800 << 20),
+    (8, 6_050 << 20),
+];
+
+/// The largest input count whose proof fits in `limit` bytes; 1 when none does (a payment
+/// always has at least one input, and the prover reports a failure itself).
+pub fn inputs_within(limit: u64) -> usize {
+    PA2_PEAK_BYTES.iter().filter(|(_, peak)| *peak <= limit).map(|(n, _)| *n).max().unwrap_or(1)
+}
+
+/// Memory the system can give a new process now (Linux `MemAvailable`); `None` elsewhere.
+pub fn available_memory() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    kb.checked_mul(1024)
+}
+
 /// A progress report while the prover runs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProveProgress {
@@ -191,6 +233,18 @@ pub struct ProofOutput {
     pub proof_suite: u16,
 }
 
+/// A child process with no console window of its own (the desktop wallet on Windows).
+#[cfg_attr(not(windows), allow(unused_mut))]
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut c = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    c
+}
+
 /// The owner key binding a payment-air suite kind proves for an ML-DSA-87 public key
 /// (`<exe> binding --kind <kind> --public-key <hex>`, which prints `{"binding":"<128 hex>"}`).
 /// A wallet for a note version 3 chain with a `pa2-d2...` suite puts it in its capability
@@ -199,7 +253,7 @@ pub fn owner_binding(exe: &Path, kind: &str, public_key: &[u8]) -> Result<[u8; 6
     if !is_pa2_kind(kind) {
         return Err(WalletError::Format(format!("bad payment-air suite kind {kind}")));
     }
-    let out = Command::new(exe)
+    let out = command(exe)
         .args(["binding", "--kind", kind, "--public-key", &hex::encode(public_key)])
         .output()
         .map_err(|e| WalletError::Format(format!("{}: {e}", exe.display())))?;
@@ -211,6 +265,18 @@ pub fn owner_binding(exe: &Path, kind: &str, public_key: &[u8]) -> Result<[u8; 6
         .and_then(|v| v.get("binding").and_then(|b| b.as_str()).and_then(|h| hex::decode(h).ok()))
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| WalletError::Format(format!("{} binding: expected {{\"binding\": 64-byte hex}}", exe.display())))
+}
+
+/// The payment-air prover of this machine: `Z0_PA2_PROVER`, else `pa2-prover` beside the
+/// running executable (the release layout), else on `PATH`.
+pub fn find_pa2_prover() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("Z0_PA2_PROVER") {
+        return Some(PathBuf::from(p));
+    }
+    let name = format!("pa2-prover{}", std::env::consts::EXE_SUFFIX);
+    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(&name)));
+    let on_path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).map(|d| d.join(&name)).collect()).unwrap_or_default();
+    beside.into_iter().chain(on_path).find(|p| p.is_file())
 }
 
 /// A payment-air suite kind: `pa2-` and a name of lower-case letters, digits and dashes. Which
@@ -320,7 +386,7 @@ pub struct Pa2Info {
 /// zero freed device memory (`zeroize_on_free`; the CUDA prover reports it only if
 /// the feature is compiled in and its runtime probe passes).
 pub fn prover_info(p: &Pa2Config) -> Result<Pa2Info, WalletError> {
-    let out = Command::new(&p.exe)
+    let out = command(&p.exe)
         .arg("info")
         .stdin(Stdio::null())
         .output()
@@ -380,23 +446,90 @@ static PA2_SERVER: std::sync::Mutex<Option<Pa2Server>> = std::sync::Mutex::new(N
 struct Pa2Server {
     /// The configuration it was started with (a different one restarts it).
     key: (Pa2Config, Option<i32>, Option<String>),
-    child: std::process::Child,
-    stdin: std::process::ChildStdin,
-    /// Its stdout, line by line (progress, `ready`, `proof`, `error`; no secrets).
+    /// The local process; `None` for a server behind a TCP address.
+    child: Option<std::process::Child>,
+    /// Its stdin pipe, or the socket.
+    input: Box<dyn Write + Send>,
+    /// Its stdout (or the socket), line by line (progress, `ready`, `proof`, `error`; no secrets).
     lines: mpsc::Receiver<String>,
+    /// `params_id` of its ready line.
+    params_id: String,
 }
 
 impl Drop for Pa2Server {
     fn drop(&mut self) {
-        // stdin closes with the struct, which ends an idle server; a proof in progress is killed
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // The input closes with the struct, which ends an idle server; a local proof in
+        // progress is killed.
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Pa2Server {
+    fn is_running(&mut self) -> bool {
+        self.child.as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(None)))
     }
 }
 
 /// Stop the payment-air prover server, if one runs (wallet shutdown, settings change).
 pub fn stop_pa2_server() {
     *PA2_SERVER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn line_reader(from: impl std::io::Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (tx, lines) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(from).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    lines
+}
+
+/// Wait for the server's ready line and check its build before any witness byte is sent: a
+/// CUDA build must zero freed device memory (zeroize-on-free).
+fn wait_ready(server: &mut Pa2Server, what: &str, within: Duration, progress: &mut dyn FnMut(&ProveProgress), cancel: &AtomicBool, started: Instant) -> Result<(), WalletError> {
+    let deadline = Instant::now() + within;
+    loop {
+        match server.lines.recv_timeout(Duration::from_millis(250)) {
+            Ok(line) => {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
+                    return Err(WalletError::Format(format!("{what}: {e}")));
+                }
+                if v.get("ready").and_then(|r| r.as_bool()) != Some(true) {
+                    continue;
+                }
+                server.params_id = v.get("params_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                return match v.get("backend").and_then(|b| b.as_str()) {
+                    Some("cpu") => Ok(()),
+                    Some("cuda") if v.get("zeroize_on_free").and_then(|z| z.as_bool()) == Some(true) => Ok(()),
+                    Some("cuda") => Err(WalletError::Format(
+                        "pa2-prover is a CUDA build that does not zero freed device memory; refusing to give it the payment witness".into(),
+                    )),
+                    b => Err(WalletError::Format(format!("pa2-prover reports an unknown backend {b:?}"))),
+                };
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(WalletError::Format("proving cancelled".into()));
+                }
+                if Instant::now() > deadline {
+                    return Err(WalletError::Format(format!("{what} did not become ready within {} s", within.as_secs())));
+                }
+                let elapsed = started.elapsed();
+                let estimate = (elapsed.as_secs_f64() / PA2_EXPECTED_PROVE_SECS as f64).min(0.99);
+                progress(&ProveProgress { elapsed, estimate, last_line: "pa2-prover: starting".into() });
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(WalletError::Format(format!("{what} exited before it was ready")));
+            }
+        }
+    }
 }
 
 fn start_pa2_server(
@@ -408,11 +541,11 @@ fn start_pa2_server(
 ) -> Result<Pa2Server, WalletError> {
     let mut cmd = match cfg.nice {
         Some(n) if cfg!(unix) => {
-            let mut c = Command::new("nice");
+            let mut c = command("nice");
             c.arg("-n").arg(n.to_string()).arg(&p.exe);
             c
         }
-        _ => Command::new(&p.exe),
+        _ => command(&p.exe),
     };
     cmd.arg("serve")
         .arg("--kind")
@@ -436,71 +569,43 @@ fn start_pa2_server(
             return Err(WalletError::Format("pa2-prover: no pipes".into()));
         }
     };
-    let (tx, lines) = mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    let server = Pa2Server { key: (p.clone(), cfg.nice, cfg.device.clone()), child, stdin, lines };
-    let deadline = Instant::now() + Duration::from_secs(PA2_READY_SECS);
-    loop {
-        match server.lines.recv_timeout(Duration::from_millis(250)) {
-            Ok(line) => {
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-                if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
-                    return Err(WalletError::Format(format!("pa2-prover serve: {e}")));
-                }
-                if v.get("ready").and_then(|r| r.as_bool()) != Some(true) {
-                    continue;
-                }
-                // checked before any witness byte is sent: a CUDA build must zero freed device
-                // memory (zeroize-on-free)
-                return match v.get("backend").and_then(|b| b.as_str()) {
-                    Some("cpu") => Ok(server),
-                    Some("cuda") if v.get("zeroize_on_free").and_then(|z| z.as_bool()) == Some(true) => Ok(server),
-                    Some("cuda") => Err(WalletError::Format(
-                        "pa2-prover is a CUDA build that does not zero freed device memory; refusing to give it the payment witness".into(),
-                    )),
-                    b => Err(WalletError::Format(format!("pa2-prover reports an unknown backend {b:?}"))),
-                };
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(WalletError::Format("proving cancelled".into()));
-                }
-                if Instant::now() > deadline {
-                    return Err(WalletError::Format(format!("pa2-prover serve did not become ready within {PA2_READY_SECS} s")));
-                }
-                let elapsed = started.elapsed();
-                let estimate = (elapsed.as_secs_f64() / PA2_EXPECTED_PROVE_SECS as f64).min(0.99);
-                progress(&ProveProgress { elapsed, estimate, last_line: "pa2-prover: starting".into() });
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(WalletError::Format("pa2-prover serve exited before it was ready".into()));
-            }
-        }
-    }
+    let mut server = Pa2Server { key: (p.clone(), cfg.nice, cfg.device.clone()), child: Some(child), input: Box::new(stdin), lines: line_reader(stdout), params_id: String::new() };
+    wait_ready(&mut server, "pa2-prover serve", Duration::from_secs(PA2_READY_SECS), progress, cancel, started)?;
+    Ok(server)
 }
 
-/// Payment-air proof through this process's `pa2-prover serve` (started on first use). The
-/// input goes to the server over its stdin pipe and never touches the disk; the
-/// request buffer is zeroed after sending, and the server zeroes its copy after the proof.
-fn prove_pa2(cfg: &ProverConfig, p: &Pa2Config, input: &[u8], progress: &mut dyn FnMut(&ProveProgress), cancel: &AtomicBool) -> Result<ProofOutput, WalletError> {
-    cfg.check()?;
-    let dev_net = transport_bytes(input)?;
-    let started = Instant::now();
-    let mut guard = PA2_SERVER.lock().unwrap_or_else(|e| e.into_inner());
-    let key = (p.clone(), cfg.nice, cfg.device.clone());
-    if guard.as_mut().is_some_and(|s| s.key != key || !matches!(s.child.try_wait(), Ok(None))) {
-        *guard = None;
+/// How long a remote prover may take to accept the connection and report ready.
+const REMOTE_READY_SECS: u64 = 20;
+
+/// Connect to a `pa2-prover serve` behind a TCP address (`host:port`): the same lines as over
+/// the pipes of a local one, in the clear. The far side starts or holds its prover with its own
+/// key directory; its ready line is checked like a local one.
+fn connect_pa2_server(cfg: &ProverConfig, p: &Pa2Config, address: &str, progress: &mut dyn FnMut(&ProveProgress), cancel: &AtomicBool, started: Instant) -> Result<Pa2Server, WalletError> {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let bad = |e: String| WalletError::Format(format!("remote prover {address}: {e}"));
+    let within = Duration::from_secs(REMOTE_READY_SECS);
+    let mut last = "no address".to_string();
+    let mut stream = None;
+    for a in address.to_socket_addrs().map_err(|e| bad(e.to_string()))? {
+        match TcpStream::connect_timeout(&a, within) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last = e.to_string(),
+        }
     }
-    if guard.is_none() {
-        *guard = Some(start_pa2_server(cfg, p, progress, cancel, started)?);
-    }
-    let Some(server) = guard.as_mut() else { unreachable!("started above") };
+    let stream = stream.ok_or_else(|| bad(last))?;
+    let _ = stream.set_nodelay(true);
+    let reader = stream.try_clone().map_err(|e| bad(e.to_string()))?;
+    let mut server = Pa2Server { key: (p.clone(), cfg.nice, cfg.device.clone()), child: None, input: Box::new(stream), lines: line_reader(reader), params_id: String::new() };
+    wait_ready(&mut server, &format!("remote prover {address}"), within, progress, cancel, started)?;
+    Ok(server)
+}
+
+/// One proof on a running server. `Err((e, gone))`: `gone` when the server must not be used
+/// again (it stopped answering, the proof was cancelled or took longer than `limit`).
+fn request_proof(server: &mut Pa2Server, dev_net: Zeroizing<Vec<u8>>, limit: Option<Duration>, progress: &mut dyn FnMut(&ProveProgress), cancel: &AtomicBool, started: Instant) -> Result<Vec<u8>, (WalletError, bool)> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut request = Zeroizing::new(String::with_capacity(6 + 2 * dev_net.len() + 1));
     request.push_str("prove ");
@@ -510,23 +615,22 @@ fn prove_pa2(cfg: &ProverConfig, p: &Pa2Config, input: &[u8], progress: &mut dyn
     }
     request.push('\n');
     drop(dev_net);
-    let sent = server.stdin.write_all(request.as_bytes()).and_then(|_| server.stdin.flush());
+    let sent = server.input.write_all(request.as_bytes()).and_then(|_| server.input.flush());
     drop(request);
     if let Err(e) = sent {
-        *guard = None;
-        return Err(WalletError::Format(format!("pa2-prover serve: {e}")));
+        return Err((WalletError::Format(format!("pa2-prover serve: {e}")), true));
     }
+    let asked = Instant::now();
     let mut last_line = String::from("pa2-prover: witness");
     loop {
         match server.lines.recv_timeout(Duration::from_millis(250)) {
             Ok(line) => {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
                 if let Some(h) = v.get("proof").and_then(|x| x.as_str()) {
-                    let proof = hex::decode(h).map_err(|_| WalletError::Format("pa2-prover: proof is not hex".into()))?;
-                    return Ok(ProofOutput { proof, elapsed: started.elapsed(), proof_suite: p.suite });
+                    return hex::decode(h).map_err(|_| (WalletError::Format("pa2-prover: proof is not hex".into()), false));
                 }
                 if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
-                    return Err(WalletError::Format(format!("pa2-prover failed: {e}")));
+                    return Err((WalletError::Format(format!("pa2-prover failed: {e}")), false));
                 }
                 if let Some(ph) = v.get("phase").and_then(|e| e.as_str()) {
                     last_line = match ph {
@@ -537,18 +641,130 @@ fn prove_pa2(cfg: &ProverConfig, p: &Pa2Config, input: &[u8], progress: &mut dyn
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if cancel.load(Ordering::Relaxed) {
-                    *guard = None;
-                    return Err(WalletError::Format("proving cancelled".into()));
+                    return Err((WalletError::Format("proving cancelled".into()), true));
+                }
+                if limit.is_some_and(|l| asked.elapsed() > l) {
+                    return Err((WalletError::Format(format!("no proof within {} s ({last_line})", limit.map_or(0, |l| l.as_secs()))), true));
                 }
                 let elapsed = started.elapsed();
                 let estimate = (elapsed.as_secs_f64() / PA2_EXPECTED_PROVE_SECS as f64).min(0.99);
                 progress(&ProveProgress { elapsed, estimate, last_line: last_line.clone() });
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                *guard = None;
-                return Err(WalletError::Format(format!("pa2-prover exited during the proof ({last_line})")));
+                return Err((WalletError::Format(format!("pa2-prover exited during the proof ({last_line})")), true));
             }
         }
+    }
+}
+
+/// One proof on the local server kept in `held` (started on first use, restarted when the
+/// configuration changed or it died).
+fn prove_local(held: &mut Option<Pa2Server>, cfg: &ProverConfig, p: &Pa2Config, dev_net: Zeroizing<Vec<u8>>, progress: &mut dyn FnMut(&ProveProgress), cancel: &AtomicBool, started: Instant) -> Result<Vec<u8>, WalletError> {
+    let key = (p.clone(), cfg.nice, cfg.device.clone());
+    if held.as_mut().is_some_and(|s| s.key != key || !s.is_running()) {
+        *held = None;
+    }
+    if held.is_none() {
+        *held = Some(start_pa2_server(cfg, p, progress, cancel, started)?);
+    }
+    let Some(server) = held.as_mut() else { unreachable!("started above") };
+    request_proof(server, dev_net, None, progress, cancel, started).map_err(|(e, gone)| {
+        if gone {
+            *held = None;
+        }
+        e
+    })
+}
+
+/// Payment-air proof through this process's `pa2-prover serve` (started on first use). The
+/// input goes to the server over its stdin pipe and never touches the disk; the
+/// request buffer is zeroed after sending, and the server zeroes its copy after the proof.
+fn prove_pa2(cfg: &ProverConfig, p: &Pa2Config, input: &[u8], progress: &mut dyn FnMut(&ProveProgress), cancel: &AtomicBool) -> Result<ProofOutput, WalletError> {
+    cfg.check()?;
+    let dev_net = transport_bytes(input)?;
+    let started = Instant::now();
+    let mut guard = PA2_SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    let proof = prove_local(&mut guard, cfg, p, dev_net, progress, cancel, started)?;
+    Ok(ProofOutput { proof, elapsed: started.elapsed(), proof_suite: p.suite })
+}
+
+/// One prover of the wallet server (`z0-wallet-rpc --provers`): its own `pa2-prover serve`,
+/// local or behind a TCP address, kept between proofs. Several seats prove at the same time.
+pub struct Pa2Seat {
+    cfg: ProverConfig,
+    /// `host:port` of a remote prover; `None`: this seat proves on this machine.
+    remote: Option<String>,
+    /// Longest a remote prover may take for one proof before the local one takes over.
+    remote_limit: Duration,
+    own: std::sync::Mutex<Option<Pa2Server>>,
+    /// The local prover the remote seats share when their remote fails (one proof at a time).
+    fallback: std::sync::Arc<std::sync::Mutex<Option<Pa2Server>>>,
+    /// This machine's prover slot, taken for a local proof that follows a remote failure.
+    slot: crate::prover_slot::ProverSlot,
+}
+
+impl Pa2Seat {
+    /// `n` seats (at least one, and one per remote address) for the payment-air prover of
+    /// `cfg`: seat `i` proves at `remotes[i]` when there is one, else on this machine.
+    pub fn seats(cfg: &ProverConfig, n: usize, remotes: &[String], remote_limit: Duration, slot: &crate::prover_slot::ProverSlot) -> Result<Vec<std::sync::Arc<Self>>, WalletError> {
+        if cfg.pa2.is_none() {
+            return Err(WalletError::Format("several provers and remote provers need the payment-air prover (--prover-kind pa2)".into()));
+        }
+        for r in remotes {
+            if r.rsplit_once(':').is_none_or(|(host, port)| host.is_empty() || port.parse::<u16>().is_err()) {
+                return Err(WalletError::Format(format!("remote prover `{r}`: expected host:port")));
+            }
+        }
+        let fallback = std::sync::Arc::new(std::sync::Mutex::new(None));
+        Ok((0..n.max(remotes.len()).max(1))
+            .map(|i| std::sync::Arc::new(Self { cfg: cfg.clone(), remote: remotes.get(i).cloned(), remote_limit, own: std::sync::Mutex::new(None), fallback: fallback.clone(), slot: slot.clone() }))
+            .collect())
+    }
+
+    /// Whether this seat proves on this machine.
+    pub fn is_local(&self) -> bool {
+        self.remote.is_none()
+    }
+
+    /// As [`prove`] on this seat. A remote prover that cannot be reached, answers with an error
+    /// or exceeds its time is left for this proof: the local prover proves it instead.
+    pub fn prove(&self, input: &[u8], progress: &mut dyn FnMut(&ProveProgress), cancel: &AtomicBool) -> Result<ProofOutput, WalletError> {
+        self.cfg.check()?;
+        let Some(p) = &self.cfg.pa2 else { return Err(WalletError::Format("not a payment-air prover".into())) };
+        let started = Instant::now();
+        let done = |proof| ProofOutput { proof, elapsed: started.elapsed(), proof_suite: p.suite };
+        let Some(address) = &self.remote else {
+            let mut own = self.own.lock().unwrap_or_else(|e| e.into_inner());
+            return prove_local(&mut own, &self.cfg, p, transport_bytes(input)?, progress, cancel, started).map(done);
+        };
+        match self.prove_remote(p, address, input, progress, cancel, started) {
+            Ok(proof) => return Ok(done(proof)),
+            Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
+            Err(e) => eprintln!("z0-wallet: {e}; proving on this machine"),
+        }
+        let _slot = self.slot.acquire(&mut || {})?;
+        let mut local = self.fallback.lock().unwrap_or_else(|e| e.into_inner());
+        prove_local(&mut local, &self.cfg, p, transport_bytes(input)?, progress, cancel, started).map(done)
+    }
+
+    fn prove_remote(&self, p: &Pa2Config, address: &str, input: &[u8], progress: &mut dyn FnMut(&ProveProgress), cancel: &AtomicBool, started: Instant) -> Result<Vec<u8>, WalletError> {
+        let mut own = self.own.lock().unwrap_or_else(|e| e.into_inner());
+        if own.is_none() {
+            let server = connect_pa2_server(&self.cfg, p, address, progress, cancel, started)?;
+            // The witness goes only to a prover of the parameter set the local one has, which
+            // is the one compared with the node.
+            let local = prover_info(p)?.params_id;
+            if server.params_id != local {
+                return Err(WalletError::Format(format!("remote prover {address} proves params {} and the local pa2-prover {local}", server.params_id)));
+            }
+            *own = Some(server);
+        }
+        let Some(server) = own.as_mut() else { unreachable!("connected above") };
+        request_proof(server, transport_bytes(input)?, Some(self.remote_limit), progress, cancel, started).map_err(|(e, _)| {
+            // Whatever failed, the next proof starts with a new connection.
+            *own = None;
+            WalletError::Format(format!("remote prover {address}: {e}"))
+        })
     }
 }
 
@@ -650,11 +866,11 @@ pub fn prove(cfg: &ProverConfig, input: &[u8], progress: &mut dyn FnMut(&ProvePr
     ];
     let mut cmd = match cfg.nice {
         Some(n) if cfg!(unix) => {
-            let mut c = Command::new("nice");
+            let mut c = command("nice");
             c.arg("-n").arg(n.to_string()).arg(&cfg.prover);
             c
         }
-        _ => Command::new(&cfg.prover),
+        _ => command(&cfg.prover),
     };
     cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let started = Instant::now();
@@ -716,6 +932,35 @@ pub fn prove(cfg: &ProverConfig, input: &[u8], progress: &mut dyn FnMut(&ProvePr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_memory_limit_picks_the_largest_shape_that_fits() {
+        let peak = |n: usize| PA2_PEAK_BYTES.iter().find(|(k, _)| *k == n).unwrap().1;
+        assert_eq!(inputs_within(0), 1);
+        assert_eq!(inputs_within(peak(1)), 1);
+        assert_eq!(inputs_within(peak(2)), 2);
+        assert_eq!(inputs_within(peak(3) - 1), 2);
+        assert_eq!(inputs_within(peak(4) - 1), 3);
+        assert_eq!(inputs_within(peak(4)), 4);
+        assert_eq!(inputs_within(peak(8)), 8);
+        assert_eq!(inputs_within(u64::MAX), 8);
+        assert!(PA2_PEAK_BYTES.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1));
+        assert_eq!(PA2_PEAK_BYTES.map(|(n, _)| n), crate::send::INPUT_SHAPES);
+        let mut cfg = ProverConfig::default();
+        cfg.memory_limit = Some(peak(2));
+        assert_eq!(cfg.max_inputs(), crate::send::MAX_MULTI_INPUTS, "no limit for the OpenVM prover");
+        cfg.pa2 = Some(Pa2Config {
+            exe: "pa2-prover".into(),
+            suite: 2,
+            kind: "pa2-d2-pqzk".into(),
+            keys: "keys".into(),
+            manifest_sha3_512: "ab".repeat(64),
+            cache: "cache".into(),
+        });
+        assert_eq!(cfg.max_inputs(), 2);
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert_eq!(serde_json::from_str::<ProverConfig>(&json).unwrap(), cfg);
+    }
 
     #[test]
     fn log_lines_lose_colours() {
@@ -967,6 +1212,114 @@ mod tests {
         assert!(check_suite(&cfg(&ok), &mut node(None)).unwrap_err().to_string().contains("params_id"));
         assert!(check_suite(&cfg(&unsafe_gpu), &mut node(Some("p1"))).unwrap_err().to_string().contains("does not zero freed device memory"));
         assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0, "work directories removed");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Seats of the wallet server: a remote prover over TCP speaks the lines of the local one;
+    /// when it fails, is too slow, cannot be reached or proves other parameters, the local
+    /// prover proves instead. Local seats have a server each.
+    #[cfg(unix)]
+    #[test]
+    fn seats_prove_remotely_and_fall_back() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        let d = std::env::temp_dir().join(format!("z0-pa2-seats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("keys")).unwrap();
+        std::fs::write(d.join("keys/manifest.txt"), "").unwrap();
+        let exe = d.join("ok.sh");
+        let j = "\"backend\":\"cpu\",\"zeroize_on_free\":false,\"params_id\":\"p1\"";
+        std::fs::write(&exe, format!("#!/bin/sh\nif [ \"$1\" = info ]; then echo '{{{j}}}'; exit 0; fi\necho $$ >> \"$0.starts\"\necho '{{\"ready\":true,{j}}}'\nwhile read -r cmd hex; do echo \"{{\\\"proof\\\":\\\"$hex\\\"}}\"; done\n")).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let starts = || std::fs::read_to_string(exe.with_extension("sh.starts")).map_or(0, |s| s.lines().count());
+        let cfg = ProverConfig {
+            work_dir: Some(d.join("work")),
+            nice: None,
+            ..ProverConfig::pa2(Pa2Config { exe: exe.clone(), suite: 2, kind: "pa2-v1".into(), keys: d.join("keys"), manifest_sha3_512: "ab".repeat(64), cache: d.join("cache") })
+        };
+        // A remote prover: its proof is `ee` and the input. `mode` 1: it answers with an error,
+        // 2: it does not answer.
+        let remote = |params: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let (mode, connections, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let (m, c, a) = (mode.clone(), connections.clone(), asked.clone());
+            std::thread::spawn(move || {
+                for stream in listener.incoming().map_while(Result::ok) {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let (m, a) = (m.clone(), a.clone());
+                    std::thread::spawn(move || {
+                        let mut out = stream.try_clone().unwrap();
+                        writeln!(out, "{{\"ready\":true,\"backend\":\"cpu\",\"zeroize_on_free\":false,\"params_id\":\"{params}\"}}").unwrap();
+                        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                            a.fetch_add(1, Ordering::SeqCst);
+                            let hex = line.strip_prefix("prove ").unwrap();
+                            let _ = match m.load(Ordering::SeqCst) {
+                                0 => writeln!(out, "{{\"phase\":\"prove\"}}\n{{\"proof\":\"ee{hex}\"}}"),
+                                1 => writeln!(out, "{{\"error\":\"no such shape\"}}"),
+                                _ => Ok(()),
+                            };
+                        }
+                    });
+                }
+            });
+            (address, mode, connections, asked)
+        };
+        let no = AtomicBool::new(false);
+        let slot = crate::prover_slot::ProverSlot::none();
+        let limit = Duration::from_secs(1);
+        let input = b"{\"input\":[\"0x01abcd\"]}";
+        let (address, mode, connections, asked) = remote("p1");
+        let seats = Pa2Seat::seats(&cfg, 1, std::slice::from_ref(&address), limit, &slot).unwrap();
+        assert_eq!(seats.len(), 1);
+        assert!(!seats[0].is_local());
+        for _ in 0..2 {
+            let out = seats[0].prove(input, &mut |_| {}, &no).unwrap();
+            assert_eq!((out.proof, out.proof_suite), (vec![0xee, 0xab, 0xcd], 2), "the remote prover's proof");
+        }
+        assert_eq!((connections.load(Ordering::SeqCst), starts()), (1, 0), "one connection for both, no local server");
+        // An error from the remote prover: the local one proves, and the next proof asks the
+        // remote one again over a new connection.
+        mode.store(1, Ordering::SeqCst);
+        assert_eq!(seats[0].prove(input, &mut |_| {}, &no).unwrap().proof, vec![0xab, 0xcd]);
+        assert_eq!(starts(), 1);
+        mode.store(0, Ordering::SeqCst);
+        assert_eq!(seats[0].prove(input, &mut |_| {}, &no).unwrap().proof, vec![0xee, 0xab, 0xcd]);
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+        // No answer within the limit.
+        mode.store(2, Ordering::SeqCst);
+        let t = Instant::now();
+        assert_eq!(seats[0].prove(input, &mut |_| {}, &no).unwrap().proof, vec![0xab, 0xcd]);
+        assert!(t.elapsed() >= limit && t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+        assert_eq!(starts(), 1, "the local server is kept between fallbacks");
+        // A remote prover of other parameters gets no witness.
+        let (other, _, _, other_asked) = remote("p2");
+        let seats = Pa2Seat::seats(&cfg, 1, &[other], limit, &slot).unwrap();
+        assert_eq!(seats[0].prove(input, &mut |_| {}, &no).unwrap().proof, vec![0xab, 0xcd]);
+        assert_eq!(other_asked.load(Ordering::SeqCst), 0);
+        // Nobody listens.
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let seats = Pa2Seat::seats(&cfg, 1, &[gone], limit, &slot).unwrap();
+        assert_eq!(seats[0].prove(input, &mut |_| {}, &no).unwrap().proof, vec![0xab, 0xcd]);
+        // A cancelled proof does not fall back.
+        mode.store(2, Ordering::SeqCst);
+        let seats = Pa2Seat::seats(&cfg, 1, std::slice::from_ref(&address), Duration::from_secs(60), &slot).unwrap();
+        let before = asked.load(Ordering::SeqCst);
+        let yes = AtomicBool::new(true);
+        assert!(seats[0].prove(input, &mut |_| {}, &yes).unwrap_err().to_string().contains("cancelled"));
+        assert!(asked.load(Ordering::SeqCst) <= before + 1);
+        // Local seats: a server each; more seats than addresses are local.
+        let before = starts();
+        let seats = Pa2Seat::seats(&cfg, 3, std::slice::from_ref(&address), limit, &slot).unwrap();
+        assert_eq!(seats.iter().map(|s| s.is_local()).collect::<Vec<_>>(), [false, true, true]);
+        for seat in &seats[1..] {
+            assert_eq!(seat.prove(input, &mut |_| {}, &no).unwrap().proof, vec![0xab, 0xcd]);
+            assert_eq!(seat.prove(input, &mut |_| {}, &no).unwrap().proof, vec![0xab, 0xcd]);
+        }
+        assert_eq!(starts(), before + 2);
+        assert!(Pa2Seat::seats(&cfg, 1, &["nohost".into()], limit, &slot).is_err());
+        assert!(Pa2Seat::seats(&ProverConfig::default(), 2, &[], limit, &slot).is_err(), "the OpenVM prover has no seats");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

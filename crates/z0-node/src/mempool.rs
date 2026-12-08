@@ -37,8 +37,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use sha3::{Digest, Sha3_512};
 use z0_ledger::{Ledger, PaymentTx, MAX_BLOCK_PAYMENTS, MAX_PROOF_BYTES};
+use z0_mining::header::TxDigests;
 use z0_relation::{Digest64, PaymentAttachment, PaymentStatement, RegistryHandle, TransportContext, MAX_STATEMENT_BYTES};
 
 pub type PaymentId = Digest64;
@@ -63,12 +63,13 @@ impl Default for MempoolLimits {
     }
 }
 
-/// Blocks' worth of payments the mempool holds on a chain with a block byte limit.
-pub const MEMPOOL_BLOCKS: usize = 16;
+/// Blocks' worth of payments the mempool holds on a chain with a block byte limit: 128 MiB
+/// at 32 MiB blocks, about four minutes of full blocks. Beyond, fee rate decides.
+pub const MEMPOOL_BLOCKS: usize = 4;
 
 impl MempoolLimits {
     /// The limits for a chain: with a consensus block byte limit (main, test) the pool holds
-    /// [`MEMPOOL_BLOCKS`] full blocks (512 MiB at 32 MiB blocks) and a template one block;
+    /// [`MEMPOOL_BLOCKS`] full blocks (128 MiB at 32 MiB blocks) and a template one block;
     /// without (dev rules) the defaults.
     pub fn for_block_limits(limits: &z0_ledger::BlockLimits) -> Self {
         match limits.max_block_bytes {
@@ -162,6 +163,7 @@ pub struct Checked {
     pub id: PaymentId,
     pub tx: PaymentTx,
     pub context: TransportContext,
+    digests: TxDigests,
     nullifiers: Vec<Digest64>,
     handles: Vec<RegistryHandle>,
     fee: u64,
@@ -169,6 +171,8 @@ pub struct Checked {
 
 struct Entry {
     tx: PaymentTx,
+    /// Statement and proof digests, hashed once at admission (block relay reuses them).
+    digests: TxDigests,
     context: TransportContext,
     nullifiers: Vec<Digest64>,
     /// Address handles the payment registers.
@@ -295,6 +299,11 @@ impl Mempool {
         self.entries.get(id).map(|e| &e.tx)
     }
 
+    /// Every admitted payment with its statement and proof digests, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = (&PaymentTx, &TxDigests)> {
+        self.entries.values().map(|e| (&e.tx, &e.digests))
+    }
+
     pub fn limits(&self) -> &MempoolLimits {
         &self.limits
     }
@@ -353,7 +362,8 @@ impl Mempool {
         if size > self.limits.max_bytes {
             return Err(PaymentRefusal::MempoolFull);
         }
-        let id = payment_id(&tx);
+        let digests = TxDigests::of(&tx.statement, &tx.proof);
+        let id = z0_ledger::payment_id_from_digests(&digests.statement, &digests.proof, tx.reference_height, tx.proof_suite);
         if self.entries.contains_key(&id) {
             return Err(PaymentRefusal::Duplicate);
         }
@@ -364,10 +374,10 @@ impl Mempool {
         if handles.iter().any(|h| self.registering.contains_key(h)) {
             return Err(PaymentRefusal::RegistrationPending);
         }
-        Ok(Checked { id, tx, context, nullifiers: parsed.input_nullifiers, handles, fee: parsed.native_fee.atomic() })
+        Ok(Checked { id, tx, context, digests, nullifiers: parsed.input_nullifiers, handles, fee: parsed.native_fee.atomic() })
     }
 
-    /// Step 9: insert a payment whose proof the caller verified against `checked.context`.
+    /// Inserts a payment whose proof the caller verified against `checked.context`.
     /// Re-checks against the current tip; evicts lower-fee entries if full.
     pub fn insert(&mut self, ledger: &Ledger, checked: Checked) -> Result<PaymentId, PaymentRefusal> {
         let context = match check_against_tip(ledger, &checked.tx, self.limits.max_proof_bytes) {
@@ -415,7 +425,7 @@ impl Mempool {
             self.remove(&id);
         }
         self.seq += 1;
-        let entry = Entry { tx: checked.tx, context: checked.context, nullifiers: checked.nullifiers, handles: checked.handles, fee: checked.fee, seq: self.seq };
+        let entry = Entry { tx: checked.tx, digests: checked.digests, context: checked.context, nullifiers: checked.nullifiers, handles: checked.handles, fee: checked.fee, seq: self.seq };
         for n in &entry.nullifiers {
             self.pending.insert(*n, checked.id);
         }
@@ -493,6 +503,7 @@ impl Mempool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha3::{Digest, Sha3_512};
     use std::sync::OnceLock;
     use z0_ledger::{BlockBody, ChainParams, PaymentProofVerifier, RewardPolicy};
     use z0_relation::{output_encryption_context, PaymentOutput, WalletKeys};

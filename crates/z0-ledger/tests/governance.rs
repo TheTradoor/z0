@@ -1,4 +1,4 @@
-//! Owner-signed registry updates (mainnet-plan phase 5, item (d)): signatures, threshold, delay,
+//! Signed registry updates: signatures, threshold, delay,
 //! cancel, key rotation, sequence, reorg and the state digest.
 
 #[path = "suite_fixture/mod.rs"]

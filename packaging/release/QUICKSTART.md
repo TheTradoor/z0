@@ -1,6 +1,6 @@
 # z0 @VERSION@ (@TARGET@)
 
-Binaries for node operators and exchanges. Check the archive first:
+Binaries for node operators, exchanges, pools and miners. Check the archive first:
 `sha256sum -c SHA256SUMS` (Windows: `Get-FileHash -Algorithm SHA256 <file>` against the list).
 Compare the archive itself with the `SHA256SUMS` published next to it.
 
@@ -11,11 +11,16 @@ Compare the archive itself with the `SHA256SUMS` published next to it.
 | `z0-wallet-rpc` | wallet server for exchanges and payment processors (JSON RPC) |
 | `pa2-prover` | payment prover that `z0-wallet-rpc` starts for withdrawals |
 | `z0-explorer` | optional read-only block explorer over your own node |
+| `z0-poold`, `z0-pool`, `z0-sha-pool` | pool daemon and its lanes (Linux) |
+| `z0-miner` | QPoW miner (CPU; GPU builds are separate) |
+| `z0-stratum-cpu` | small CPU Stratum miner for testing a pool |
 
 Ports on main: node RPC 9930 (localhost), P2P 9931 (open this one), wallet RPC 9940
 (localhost), explorer 9950 (localhost).
 
 ## 1. Run a node
+
+A node needs 2 GB of RAM and 2 cores at the least; it holds about 0.3 GB when warm.
 
 The node needs the network bundle in its data directory: `genesis.json`, `payment-suites/` and
 `stake-suites/` (see `network/README.txt`).
@@ -64,18 +69,27 @@ curl -s -H "Authorization: Bearer $T" -d '{"method":"transfer","params":{"addres
 1. One subaddress per customer (`new_address`). Credit each incoming transfer once, keyed by its
    `commitment`, when `final` is true.
 2. Withdrawals: `transfer` returns a job; poll `get_transfer_status`. A CPU proof takes about
-   1 to 3 minutes and 5 to 12 GB of memory.
+   1 to 3 minutes and about 1.7 GiB (one input) to 5.4 GiB (eight inputs) of memory.
 3. Cold storage: keep the spending wallet offline and run a watch-only file
    (`z0-wallet export-view-key`, `create-watch`).
 4. Supply: `getsupply` on the node.
+
+Full reference: docs/exchanges.md.
 
 ## 3. Mining
 
 Three proof families share the chain: SHA256d and Scrypt (merged mined with DigiByte and
 Dogecoin through a pool) and QPoW (merged with Quantus, GPU or CPU).
 
-1. SHA256d and Scrypt: point the hardware at a z0 pool's Stratum port.
-2. QPoW: `z0-miner --address <your z01 address>` from https://github.com/z0-Network/z0-Miner
-   (CUDA and non-CUDA builds for Windows and Linux).
+1. Miners: point SHA256d or Scrypt hardware at a z0 pool's Stratum port. For QPoW:
+   `bin/z0-miner --pool <pool host:port> --pool-cert-sha256-file <pool cert hash> --token-file <miner token> --account <z0 address>.<worker> --engine cpu --cpu-workers <n>`
+2. Pools: run z0d, the parent chain nodes, and `z0-poold` with one config
+   (`examples/poold.example.json`, `systemd/z0-poold.service`). Payouts go through
+   `z0-wallet-rpc`. Every payout is a `z01...` address.
+3. Test a pool lane: `bin/z0-stratum-cpu 127.0.0.1:3333 <worker> 1 sha256d`.
 
 Mined rewards mature after 20,160 blocks (one week).
+
+Proofs are zero-knowledge and use the launch parameter set `fork-pq128-zk-m5pre-k2-list4`:
+128-bit target under the list-decoding bound of BCHKS25 (Johnson regime, rate 1/4), which is not
+yet refereed. z0d and the wallets state this at start.

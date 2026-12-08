@@ -18,10 +18,7 @@
 use std::collections::BTreeSet;
 
 use z0_ledger::Ledger;
-use z0_stake::{
-    checkpoint_duty_id, AttestationContext, AttestationStatement, AttestationWitness,
-    ACTIVATION_DELAY_EPOCHS,
-};
+use z0_stake::{checkpoint_duty_id, AttestationContext, AttestationStatement, AttestationWitness};
 
 use crate::stake_signer::{AuthorizedAttestation, RestrictedStakeSigner, SigningError};
 
@@ -74,7 +71,7 @@ pub fn sign_from_ledger(
     let bond = &witness.bond;
     let commitment = bond.commitment();
     let record = ledger.bond(&commitment).ok_or(LedgerSigningError::BondNotRegistered)?;
-    let creation_epoch = bond.activation_epoch().checked_sub(ACTIVATION_DELAY_EPOCHS)
+    let creation_epoch = bond.activation_epoch().checked_sub(ledger.stake_params().activation_delay_epochs())
         .ok_or(LedgerSigningError::BondRegistryMismatch)?;
     let term = bond.unlock_epoch().checked_sub(bond.activation_epoch())
         .ok_or(LedgerSigningError::BondRegistryMismatch)?;

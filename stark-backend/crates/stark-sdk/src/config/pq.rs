@@ -1,6 +1,6 @@
 //! z0 fork, feature `pq128`: post-quantum configurations (ZK milestone 2).
 //!
-//! See `docs/zk-engine-plan.md` in the z0 project, sections 4.3 and 4.4. Two configuration
+//! Two configuration
 //! families, both over the BabyBear base field and generic in the extension field:
 //!
 //! * [`BabyBearPoseidon2W24Config`] (inner layers: app, leaf, internal). Merkle hash and transcript
@@ -25,6 +25,11 @@ use std::{
     marker::PhantomData,
 };
 
+#[cfg(feature = "packed-proof")]
+use openvm_stark_backend::{
+    codec::{decode_packed31, encode_packed31, WIRE_FLAG_PACKED31},
+    p3_field::BasedVectorSpace,
+};
 use openvm_stark_backend::{
     codec::{
         decode_extension_field32, decode_prime_field32, encode_extension_field32,
@@ -102,12 +107,11 @@ pub fn p24_hash_spec() -> PqHashSpec {
 
 /// Number of base-field salt coefficients in each experimental PQ hiding Merkle query group.
 ///
-/// Sixteen BabyBear coefficients provide roughly 494 bits of representation capacity. This is
-/// not a claim of 494 bits of entropy: salts currently expand from a master `StdRng` with a
-/// 256-bit seed. Computational hiding, multi-target losses, and joint proof privacy still require
-/// their own security argument; changing the salt width does not establish PQ128 or ZK.
+/// Ten BabyBear coefficients hold about 309 bits. Every salt of a proof expands from one 256-bit
+/// seed (ChaCha12), so the salts carry at most 256 bits of entropy whatever their width; ten keep
+/// all of it per query group. See design-compress.md, salts.
 #[cfg(feature = "hiding-merkle")]
-pub const PQ_MERKLE_SALT_ELEMS: usize = 16;
+pub const PQ_MERKLE_SALT_ELEMS: usize = 10;
 
 /// Inner-layer PQ configuration: BabyBear, extension `EF`, Poseidon2-BabyBear-24 hashes.
 #[derive(Clone, Debug)]
@@ -166,6 +170,46 @@ where
         }
         Ok(())
     }
+
+    #[cfg(feature = "packed-proof")]
+    const ENCODE_WIRE_FLAGS: u32 = WIRE_FLAG_PACKED31;
+
+    #[cfg(feature = "packed-proof")]
+    fn encode_base_field_iter<'a, W: Write>(
+        iter: impl Iterator<Item = &'a F>,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        encode_packed31(iter.map(|v| v.as_canonical_u32()), writer)
+    }
+
+    #[cfg(feature = "packed-proof")]
+    fn encode_extension_field_iter<'a, W: Write>(
+        iter: impl Iterator<Item = &'a EF>,
+        writer: &mut W,
+    ) -> io::Result<()>
+    where
+        EF: 'a,
+    {
+        let coeffs = iter.flat_map(|v| {
+            let c: &[F] = v.as_basis_coefficients_slice();
+            c.iter().map(|x| x.as_canonical_u32())
+        });
+        encode_packed31(coeffs, writer)
+    }
+
+    #[cfg(feature = "packed-proof")]
+    fn encode_digest_iter<'a, W: Write>(
+        iter: impl Iterator<Item = &'a P24Digest>,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        encode_packed31(iter.flat_map(|d| d.iter().map(|x| x.as_canonical_u32())), writer)
+    }
+}
+
+#[cfg(feature = "packed-proof")]
+fn decode_packed_elems<R: Read>(reader: &mut R, n: usize, per: usize) -> io::Result<Vec<F>> {
+    let len = n.checked_mul(per).ok_or_else(|| io::Error::other("packed length overflow"))?;
+    Ok(decode_packed31(reader, len, F::ORDER_U32)?.into_iter().map(F::from_u32).collect())
 }
 
 impl<EF> DecodableConfig for BabyBearPoseidon2W24Config<EF>
@@ -186,6 +230,33 @@ where
             *val = decode_prime_field32(reader)?;
         }
         Ok(result)
+    }
+
+    #[cfg(feature = "packed-proof")]
+    const DECODE_WIRE_FLAGS: u32 = WIRE_FLAG_PACKED31;
+
+    #[cfg(feature = "packed-proof")]
+    fn decode_base_field_n<R: Read>(reader: &mut R, n: usize) -> io::Result<Vec<F>> {
+        decode_packed_elems(reader, n, 1)
+    }
+
+    #[cfg(feature = "packed-proof")]
+    fn decode_extension_field_n<R: Read>(reader: &mut R, n: usize) -> io::Result<Vec<EF>> {
+        let d = <EF as BasedVectorSpace<F>>::DIMENSION;
+        decode_packed_elems(reader, n, d)?
+            .chunks_exact(d)
+            .map(|c| {
+                EF::from_basis_coefficients_slice(c)
+                    .ok_or_else(|| io::Error::other("from_basis_coefficients_slice failed"))
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "packed-proof")]
+    fn decode_digest_n<R: Read>(reader: &mut R, n: usize) -> io::Result<Vec<P24Digest>> {
+        let width = P24Digest::default().len();
+        let elems = decode_packed_elems(reader, n, width)?;
+        Ok(elems.chunks_exact(width).map(|c| c.try_into().expect("chunk length")).collect())
     }
 }
 
@@ -605,7 +676,7 @@ pub trait PqConfig: StarkProtocolConfig<F = F, EF: Ord> + EncodableConfig + Deco
     /// Default Fiat-Shamir transcript of the configuration.
     type Transcript: FiatShamirTranscript<Self>;
     /// Stable identifier of the configuration (pinned together with the parameters). Hiding
-    /// builds have a distinct versioned identity that includes the 16-coefficient salt profile.
+    /// builds have a distinct versioned identity that includes the salt width.
     const CONFIG_ID: &'static str;
 
     fn from_params(params: SystemParams) -> Self;
@@ -618,7 +689,7 @@ impl PqConfig for BabyBearPoseidon2W24Config<Ef10> {
     #[cfg(not(feature = "hiding-merkle"))]
     const CONFIG_ID: &'static str = "babybear^10(x^10-11)/poseidon2-bb24-r8c16-d16";
     #[cfg(feature = "hiding-merkle")]
-    const CONFIG_ID: &'static str = "babybear^10(x^10-11)/poseidon2-bb24-r8c16-d16/hiding-v2-salt16";
+    const CONFIG_ID: &'static str = "babybear^10(x^10-11)/poseidon2-bb24-r8c16-d16/hiding-v2-salt10";
 
     fn from_params(params: SystemParams) -> Self {
         Self::default_from_params(params)
@@ -636,7 +707,7 @@ impl PqConfig for BabyBearPoseidon2W24Config<Ef6> {
     #[cfg(not(feature = "hiding-merkle"))]
     const CONFIG_ID: &'static str = "babybear^6(x^6-22)/poseidon2-bb24-r8c16-d16";
     #[cfg(feature = "hiding-merkle")]
-    const CONFIG_ID: &'static str = "babybear^6(x^6-22)/poseidon2-bb24-r8c16-d16/hiding-v2-salt16";
+    const CONFIG_ID: &'static str = "babybear^6(x^6-22)/poseidon2-bb24-r8c16-d16/hiding-v2-salt10";
 
     fn from_params(params: SystemParams) -> Self {
         Self::default_from_params(params)
@@ -654,7 +725,7 @@ impl PqConfig for BabyBearSha3Config<Ef10> {
     #[cfg(not(feature = "hiding-merkle"))]
     const CONFIG_ID: &'static str = "babybear^10(x^10-11)/sha3-512-merkle/shake256-transcript";
     #[cfg(feature = "hiding-merkle")]
-    const CONFIG_ID: &'static str = "babybear^10(x^10-11)/sha3-512-merkle/shake256-transcript/hiding-v2-salt16";
+    const CONFIG_ID: &'static str = "babybear^10(x^10-11)/sha3-512-merkle/shake256-transcript/hiding-v2-salt10";
 
     fn from_params(params: SystemParams) -> Self {
         Self::default_from_params(params)
@@ -672,7 +743,7 @@ impl PqConfig for BabyBearSha3Config<Ef6> {
     #[cfg(not(feature = "hiding-merkle"))]
     const CONFIG_ID: &'static str = "babybear^6(x^6-22)/sha3-512-merkle/shake256-transcript";
     #[cfg(feature = "hiding-merkle")]
-    const CONFIG_ID: &'static str = "babybear^6(x^6-22)/sha3-512-merkle/shake256-transcript/hiding-v2-salt16";
+    const CONFIG_ID: &'static str = "babybear^6(x^6-22)/sha3-512-merkle/shake256-transcript/hiding-v2-salt10";
 
     fn from_params(params: SystemParams) -> Self {
         Self::default_from_params(params)
@@ -702,7 +773,7 @@ impl PqConfig for BabyBearShake52Config<Ef10> {
         "babybear^10(x^10-11)/shake256-d52-merkle/shake256-d52-transcript/EXPERIMENTAL";
     #[cfg(feature = "hiding-merkle")]
     const CONFIG_ID: &'static str =
-        "babybear^10(x^10-11)/shake256-d52-merkle/shake256-d52-transcript/hiding-v2-salt16/EXPERIMENTAL";
+        "babybear^10(x^10-11)/shake256-d52-merkle/shake256-d52-transcript/hiding-v2-salt10/EXPERIMENTAL";
 
     fn from_params(params: SystemParams) -> Self {
         Self::default_from_params(params)
@@ -934,6 +1005,148 @@ pub fn pq_app_params_compact(log_stacked_height: usize) -> Result<SystemParams, 
     checked_params::<Pq128InnerConfig>(p, w, target)
 }
 
+/// z0 fork: WHIR folding factor of the narrow-opening app preset.
+pub const PQ_FOLD2_K_WHIR: usize = 2;
+/// z0 fork: final polynomial length bound of the fold2 presets.
+pub const PQ_FOLD2_MAX_LOG_FINAL_POLY_LEN: usize = 12;
+
+fn fold2_log_final_poly_len(log_stacked_height: usize) -> usize {
+    PQ_FOLD2_MAX_LOG_FINAL_POLY_LEN.min(log_stacked_height.saturating_sub(2 * PQ_FOLD2_K_WHIR))
+}
+
+/// z0 fork: app preset with folding factor 2 instead of 4, otherwise [`pq_app_params`]: rate 1/4,
+/// unique decoding, zero grinding, M-QROM 128. A WHIR query opens `2^k` rows of every stacked
+/// column, so the opened rows of the initial round are a quarter of the speed preset's; the
+/// price is more WHIR rounds (five instead of three at stacked height 2^20).
+///
+/// The upstream query rule gives each round the fewest queries that reach the target, so a round
+/// at another rate can land closer to the target than round 0 does. Here every later round gets
+/// at least the bits of round 0, which is the binding round of [`pq_app_params`]: the WHIR query
+/// term of this preset is never below that of the speed preset.
+///
+/// The final polynomial is up to `2^12` values (at least two WHIR rounds): at stacked height
+/// 2^20 four rounds instead of five, 52 KB less per payment proof than `2^10`.
+pub fn pq_app_params_fold2(log_stacked_height: usize) -> Result<SystemParams, PqBelowTarget> {
+    let l_skip = 4;
+    let target = PqTarget::QROM_128;
+    let mut p = SystemParams::new(
+        PQ_INNER_LOG_BLOWUP,
+        l_skip,
+        log_stacked_height.saturating_sub(l_skip),
+        2048,
+        fold2_log_final_poly_len(log_stacked_height),
+        0, // folding pow
+        0, // mu pow
+        WhirProximityStrategy::UniqueDecoding,
+        target.required_rbr_bits().ceil() as usize,
+        pq_logup(),
+        3,
+        0, // query pow
+        PQ_FOLD2_K_WHIR,
+    );
+    raise_later_rounds_to_round0(&mut p);
+    let w = PqWorkload::app_family(&p);
+    checked_params::<Pq128InnerConfig>(p, w, target)
+}
+
+/// Name of the experimental app profile with Johnson-regime queries.
+pub const PQ_APP_FOLD2_JOHNSON_M2: &str = "pq-app-fold2-johnson-m2";
+
+/// z0 fork, **EXPERIMENTAL** app preset: [`pq_app_params_fold2`] with the WHIR rounds after the
+/// first in the list-decoding regime at multiplicity `m = 2` (round 0 stays in unique decoding;
+/// at rate 1/4 the Johnson bound at `m = 2` gives it nothing). The estimator's bits for the
+/// later rounds are those of the engine's list-decoding mode, which uses the O(n) bound for
+/// mutual correlated agreement up to the Johnson radius. That bound has no refereed proof;
+/// the refereed O(n^2) bound does not reach the target over BabyBear^10. A proof under this
+/// preset is sound at the stated level only if that bound holds.
+pub fn pq_app_params_fold2_johnson_m2(log_stacked_height: usize) -> Result<SystemParams, PqBelowTarget> {
+    let l_skip = 4;
+    let target = PqTarget::QROM_128;
+    let mut p = SystemParams::new(
+        PQ_INNER_LOG_BLOWUP,
+        l_skip,
+        log_stacked_height.saturating_sub(l_skip),
+        2048,
+        fold2_log_final_poly_len(log_stacked_height),
+        0, // folding pow
+        0, // mu pow
+        WhirProximityStrategy::SplitUniqueList { m: 2, list_start_round: 1 },
+        target.required_rbr_bits().ceil() as usize,
+        pq_logup(),
+        3,
+        0, // query pow
+        PQ_FOLD2_K_WHIR,
+    );
+    raise_later_rounds_to_round0(&mut p);
+    let w = PqWorkload::app_family(&p);
+    checked_params::<Pq128InnerConfig>(p, w, target)
+}
+
+/// z0 fork: multiplicity of the launch preset [`pq_app_params_fold2_list`].
+pub const PQ_LIST_M: usize = 4;
+
+/// z0 fork: app preset of the payment and stake suites at launch. Every WHIR round, round 0
+/// included, in the list-decoding regime at multiplicity `m`; otherwise [`pq_app_params_fold2`]
+/// at rate 1/4 (the prover's codewords and trees keep their size), with the final polynomial at
+/// `2^10`: at 2^20 a fifth round of 93 queries costs less than a final polynomial of `2^12`
+/// (56 KB less per 1x2 payment proof, measured). Every round has at least 261 query bits.
+///
+/// The estimator's bits for the list-decoding rounds rest on the O(n) bound for mutual correlated
+/// agreement up to the Johnson radius (BCHKS25 Theorem 1.5 with the global extension of
+/// Haboeck), which is not refereed. With the refereed O(n^2) bound (BCIKS20 Theorem 5.1) the
+/// proximity-gap term of round 0 over BabyBear^10 gives about 240 round-by-round bits, 118 in
+/// the M-QROM, below the target.
+pub fn pq_app_params_fold2_list(log_stacked_height: usize, m: usize) -> Result<SystemParams, PqBelowTarget> {
+    let l_skip = 4;
+    let target = PqTarget::QROM_128;
+    let p = SystemParams::new(
+        PQ_INNER_LOG_BLOWUP,
+        l_skip,
+        log_stacked_height.saturating_sub(l_skip),
+        2048,
+        PQ_WHIR_MAX_LOG_FINAL_POLY_LEN,
+        0, // folding pow
+        0, // mu pow
+        WhirProximityStrategy::ListDecoding { m },
+        target.required_rbr_bits().ceil() as usize + 1,
+        pq_logup(),
+        3,
+        0, // query pow
+        PQ_FOLD2_K_WHIR,
+    );
+    let w = PqWorkload::app_family(&p);
+    checked_params::<Pq128InnerConfig>(p, w, target)
+}
+
+/// Query bits of every WHIR round of `params` (unique decoding or the round's regime), round 0
+/// first: `-queries * log2(max agreement)` at the round's rate.
+pub fn whir_round_query_bits(params: &SystemParams) -> Vec<f64> {
+    let whir = &params.whir;
+    let mut log_inv_rate = params.log_blowup;
+    let mut bits = Vec::with_capacity(whir.rounds.len());
+    for (round, cfg) in whir.rounds.iter().enumerate() {
+        bits.push(whir.proximity.in_round(round).whir_query_security_bits(cfg.num_queries, log_inv_rate));
+        log_inv_rate += whir.k - 1;
+    }
+    bits
+}
+
+fn raise_later_rounds_to_round0(params: &mut SystemParams) {
+    let Some(&floor) = whir_round_query_bits(params).first() else {
+        return;
+    };
+    let k = params.whir.k;
+    let proximity = params.whir.proximity;
+    let mut log_inv_rate = params.log_blowup;
+    for (round, cfg) in params.whir.rounds.iter_mut().enumerate() {
+        let regime = proximity.in_round(round);
+        while regime.whir_query_security_bits(cfg.num_queries, log_inv_rate) < floor {
+            cfg.num_queries += 1;
+        }
+        log_inv_rate += k - 1;
+    }
+}
+
 /// Leaf/internal-layer preset (upstream recursion family assumptions), M-QROM 128, BabyBear^10.
 pub fn pq_recursion_params(
     l_skip: usize,
@@ -1027,7 +1240,9 @@ impl PqParamSet {
     /// z0 fork, M5: true for a set that mainnet profiles must not use until the cryptographer
     /// confirms it: WHIR queries outside unique decoding ([CR] P-1) or an experimental
     /// configuration such as the 52-byte-digest root ([CR] P-2). The decoding regime and the
-    /// digest length are part of the set, so they are bound by `params_id`.
+    /// digest length are part of the set, so they are bound by `params_id`. The payment and stake
+    /// suites do not go through [`PqVerifier`]: their launch set ([`pq_app_params_fold2_list`]) is
+    /// pinned by its params id and the key manifests.
     pub fn is_experimental(&self) -> bool {
         self.params.whir.proximity != WhirProximityStrategy::UniqueDecoding
             || self.config_id.contains(EXPERIMENTAL_CONFIG_MARKER)

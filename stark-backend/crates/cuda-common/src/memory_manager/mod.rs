@@ -118,7 +118,7 @@ impl MemoryManager {
     unsafe fn d_free_under_lock(&mut self, ptr: *mut c_void) -> Result<StreamGuard, MemoryError> {
         let nn = NonNull::new(ptr).ok_or(MemoryError::NullPointer)?;
 
-        // z0 fork: with `zeroize-on-free`, every buffer is zeroed on its allocating stream
+        // z0 fork, PA-4: with `zeroize-on-free`, every buffer is zeroed on its allocating stream
         // before it goes back to the pool (or to the CUDA async allocator), so witness data
         // (traces, their RS codes, intermediate columns) never survives into a later
         // allocation of this process. The memset is ordered before the free on the same stream;

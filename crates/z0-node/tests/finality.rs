@@ -1,9 +1,10 @@
 //! Staking-checkpoint finality S2a on z0d (dev-native stake verifier, NOT private; fake PoW at the
 //! easiest SHA256d target): three 1k bonds register hourly session keys through RPC, vote through
 //! `submitvote` (merged into one batch per link by the template), and finalize checkpoints. Two
-//! nodes (the second a replay of the first's data directory) show: checkpoint finality ahead of
-//! the depth rule, the depth fallback during a stall, no reorg below the final checkpoint even
-//! for a heavier branch, the justified-first fork choice, vote evidence and a restart replay.
+//! nodes (the second a replay of the first's data directory) show: checkpoint finality, no
+//! finality by depth during a stall, no reorg below the final checkpoint even for a heavier
+//! branch, the justified-first fork choice, vote evidence, a restart replay and the conflicting
+//! finality alarm.
 //!
 //! Runs ~14.5k blocks, on tmpfs where available (nodes B and C replay copies of A's store).
 //! Not covered here: P2P relay of votes (same code path as stake relay, `stake_relay.rs`).
@@ -117,7 +118,7 @@ fn create(node: &Mutex<Node>, bond: &Bond, coin: &Coin) -> StakeTx {
     let c = net(&n);
     let l = n.chain().ledger();
     let r = n.height();
-    let a = l.finalized_height().min(r);
+    let a = l.branch_final_height(r).min(r);
     let commitment = coin.commitment(c.chain, c.protocol);
     let (leaf_index, siblings) = note_path(&n, &commitment, a);
     let o = n.leaves().unwrap().origin_path(l, &commitment, r).unwrap();
@@ -189,7 +190,11 @@ fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
         let e = e.unwrap();
-        std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &to.join(e.file_name()));
+        } else {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
     }
 }
 
@@ -261,18 +266,19 @@ fn checkpoint_finality_on_z0d() {
     }
     assert_eq!(node.lock().unwrap().height(), A + 11);
 
-    // Node C forks BELOW the final checkpoint (at 14399): refused, although depth finality
-    // alone (14391) would have allowed the switch.
+    // Node C forks BELOW the final checkpoint (at 14399): refused, twelve blocks deep.
     let node_c = Mutex::new(open_node(&c_dir));
     for _ in 0..3 {
         let (m, _) = mine_salted(&node_c, &[], 11);
         assert!(node.lock().unwrap().submit(&m.header, &m.seal, &m.body, m.time).is_err(), "below the final checkpoint");
     }
 
-    // Stall: no votes for later slots, the depth rule takes over.
+    // Stall: no votes for later slots. Nothing becomes final by depth, and the RPC says so.
     mine_to(&node, A + 60);
     let f = fin(&node);
-    assert_eq!((f["mode"].as_str(), f["finalized_height"].as_u64()), (Some("depth"), Some(A + 40)));
+    assert_eq!((f["mode"].as_str(), f["finalized_height"].as_u64()), (Some("stalled"), Some(A)));
+    assert_eq!((f["finality_lag"].as_u64(), f["stall_blocks"].as_u64(), f["depth_hint_height"].as_u64()), (Some(60), Some(40), Some(A + 40)));
+    assert_eq!(node.lock().unwrap().finalized_height(), A);
 
     // Votes resume with the period-241 keys: 1441 -> 1446 (the newest target), then the
     // direct child link 1446 -> 1447 by two of three keys finalizes 1446 (bond 2 offline).
@@ -288,7 +294,7 @@ fn checkpoint_finality_on_z0d() {
     mine(&node, &[]);
     let f = fin(&node);
     assert_eq!((f["final_slot"].as_u64(), f["justified_slot"].as_u64()), (Some(ROOT + 6), Some(ROOT + 7)));
-    assert_eq!(f["finalized_height"].as_u64(), Some(A + 60), "max(14460, 14472 - 20)");
+    assert_eq!((f["mode"].as_str(), f["finalized_height"].as_u64()), (Some("checkpoint"), Some(A + 60)));
 
     // Evidence: voter 2 signs two targets for slot 1448 (a double vote); anyone may submit.
     mine_to(&node, A + 81);
@@ -298,7 +304,7 @@ fn checkpoint_finality_on_z0d() {
         VoteLink { sig_suite: 1, period: P0 + 1, source_slot: ROOT + 7, source_id: l.slot_checkpoint_id(ROOT + 7).unwrap(), target_slot: ROOT + 8, target_id: l.slot_checkpoint_id(ROOT + 8).unwrap() }
     };
     let other = VoteLink { target_id: [0xEE; 64], ..l8 };
-    let ev = VoteEvidence { first: (l8, signer(2).sign(&c.chain, &l8).unwrap()), second: (other, signer(2).sign(&c.chain, &other).unwrap()), registration: regs241[2].statement.clone() };
+    let ev = VoteEvidence { first: (l8, signer(2).sign(&c.chain, &l8).unwrap()), second: (other, signer(2).sign(&c.chain, &other).unwrap()), registration: regs241[2].statement.clone(), second_registration: None };
     let tx = ev.to_tx(vec![]);
     call(&node, "submitvoteevidence", json!({"statement_hex": hex::encode(&tx.statement), "proof_hex": ""})).unwrap();
     mine(&node, &[]);
@@ -314,6 +320,45 @@ fn checkpoint_finality_on_z0d() {
     for k in ["final_slot", "justified_slot", "finalized_height", "checkpoint_final_height", "tip_height"] {
         assert_eq!(after[k], before[k], "{k} after restart");
     }
+    assert_eq!(after["conflict"], Value::Null);
+
+    // The same keys also finalize C's own root (they vote on both sides). C's vote block is
+    // refused by A, but A reads the votes: a quorum for another final checkpoint at slot 1440.
+    mine_to(&node_c, A + 10);
+    for i in 0..3 {
+        vote_rpc(&node_c, i).unwrap();
+    }
+    let (theirs, _) = mine_salted(&node_c, &[], 0);
+    let c_root = node_c.lock().unwrap().chain().ledger().slot_checkpoint_id(ROOT).unwrap();
+    assert_eq!(fin(&node_c)["final_slot"], json!(ROOT));
+    let held = node.lock().unwrap().height();
+    assert!(node.lock().unwrap().submit(&theirs.header, &theirs.seal, &theirs.body, theirs.time).is_err());
+    let f = fin(&node);
+    assert_eq!((f["mode"].as_str(), f["conflict"]["kind"].as_str(), f["conflict"]["slot"].as_u64()), (Some("conflict"), Some("final"), Some(ROOT)));
+    assert_eq!(f["conflict"]["theirs"], json!(hex::encode(c_root)));
+    assert_eq!(f["conflict"]["weight"], json!(3 * D1000));
+    assert_eq!((f["final_slot"].as_u64(), f["finalized_height"].as_u64()), (Some(ROOT + 6), Some(A + 60)), "the first final one is kept");
+    let stall = call(&node, "getstallreport", json!({})).unwrap();
+    assert_eq!((stall["stalled"].as_bool(), &stall["finality_conflict"]), (Some(true), &f["conflict"]));
+    assert!(stall["reasons"].to_string().contains("FINALITY CONFLICT"), "{stall}");
+
+    // It follows neither side: no block of A's own branch, no template.
+    let (m, _) = mine_salted(&node_b, &[], 13);
+    let e = node.lock().unwrap().submit(&m.header, &m.seal, &m.body, m.time).unwrap_err();
+    assert!(matches!(e, z0_node::NodeError::FinalityConflict), "{e:?}");
+    assert!(node.lock().unwrap().template_with_rewards(ProofFamily::Sha256dAuxPow, vec![], vec![], T0 + 600 * (held + 1)).is_err());
+    assert_eq!(node.lock().unwrap().height(), held);
+
+    // The alarm survives a restart; the operator clears it by removing the file.
+    drop(node);
+    let node = Mutex::new(open_node(&d));
+    assert_eq!(fin(&node)["conflict"], f["conflict"]);
+    drop(node);
+    std::fs::remove_file(d.join(z0_node::conflict::CONFLICT_FILE)).unwrap();
+    let node = Mutex::new(open_node(&d));
+    let f = fin(&node);
+    assert!(f["conflict"].is_null() && f["mode"] != json!("conflict"), "{f}");
+    drop(node);
     for p in [&d, &b_dir, &c_dir] {
         std::fs::remove_dir_all(p).ok();
     }

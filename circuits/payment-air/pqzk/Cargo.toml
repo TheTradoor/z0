@@ -1,5 +1,5 @@
 # Build workspace of suite PA2-D2-PQZK: payment-air with feature `pqzk`, the stark-backend git
-# source patched to the z0 fork (../../../stark-backend; mainnet engine format
+# source patched to the z0 fork (snapshot of 5b28f50 in ../../zk-backend-m5; mainnet engine format
 # zk = pq128 + hiding-merkle + masking, plus shared-preprocessed and compact-proof),
 # BabyBear^10 from the fork-vendored Plonky3 crates. The default payment-air build (upstream
 # v2.1.0, suites PA2-D2 / PA2-V1) is unaffected.
@@ -24,7 +24,7 @@ path = "lib.rs"
 [dependencies]
 payment-air = { path = "..", features = ["pqzk"] }
 openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed", "compact-proof"] }
-openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "cpu-backend", "shared-preprocessed", "compact-proof"] }
+openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "cpu-backend", "shared-preprocessed", "compact-proof", "packed-proof"] }
 openvm-cpu-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed"] }
 
 [features]
@@ -45,6 +45,8 @@ sha3 = "=0.12.0"
 shake = "=0.1.0"
 p3-field = { version = "=0.4.3", default-features = false }
 openvm-circuit-primitives = { package = "z0-range", path = "../range" }
+# fixed ZK randomness in the proof bytes checks
+openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["test-utils"] }
 
 [[test]]
 name = "absent_air"
@@ -57,6 +59,10 @@ path = "../tests/aes_air.rs"
 [[test]]
 name = "aes_native"
 path = "../tests/aes_native.rs"
+
+[[test]]
+name = "air_names"
+path = "../tests/air_names.rs"
 
 [[test]]
 name = "checks_air"
@@ -97,6 +103,10 @@ path = "../tests/ntt_air.rs"
 [[test]]
 name = "payment_air"
 path = "../tests/payment_air.rs"
+
+[[test]]
+name = "proof_format"
+path = "../tests/proof_format.rs"
 
 [[test]]
 name = "prover"

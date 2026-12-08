@@ -42,9 +42,24 @@
 //!     valid_until_height, anchor_height, context, inputs: [{commitment, note_path, origin}]}`.
 //!     Defaults: r = tip, anchor = the newest eligible one.
 //!   - `isspent` {nullifiers: [hex] (1..=64)} -> `{tip_height, spent: [bool], pending: [bool]}`.
-//! * `getblocktemplate` {family: "sha256d"|"qpow", payout} -> height, header_hex, body_hex,
-//!   commitment_hex (the seal commitment), target_hex (big-endian). `payout` is a hex
-//!   `RecipientCapability` (e.g. `z0-wallet address --hex`) or, on dev networks, a label.
+//! * `getblocktemplate` {family: "sha256d"|"scrypt"|"qpow", payout} -> height, header_hex,
+//!   body_hex, stake, commitment_hex (the seal commitment), target_hex (big-endian), skipped.
+//!   `payout` is a z0 address, a hex `RecipientCapability` (e.g. `z0-wallet address --hex`) or,
+//!   on dev networks, a label. Optional `payouts` [{to, atoms, credit?}] (at most
+//!   `MAX_MINER_OUTPUTS` = 257 notes, the note to `payout` included, and
+//!   `MAX_BLOCK_CREDITS` = 256 credits): each listed registered
+//!   address gets a miner note of exactly `atoms` in this block and `payout` gets the rest of
+//!   the miner share and fees (0, or at least 0.01 Z0). With `payouts`, `payout` must be a
+//!   registered address too. A pool pays its miners this way with no proof. An entry whose
+//!   address is not registered is left out, its atoms go to `payout`, and the answer lists it
+//!   in `skipped` [{to, atoms, credit, reason}]. With an unregistered long `payout` the block
+//!   pays it everything (registering it for free) and skips every entry. An entry with
+//!   `credit: true` (networks with reward accounts, at most 256) is paid to the reward account
+//!   of the address instead of a note.
+//! * `getrewardaccount` {address} -> handle, maturity_blocks, total, claimable, credits
+//!   [{height, atoms}]: the unclaimed reward credits of a registered address.
+//! * `claimrewards` {address} -> requested, claimable. This node's templates then claim the
+//!   account: one note of all mature credits to that address. Needs no key.
 //!   Parent anchoring (docs/parent-anchoring.md): optional `anchors` [{kind: "parent" |
 //!   "cochild", chain: registry id}] declares the anchors the seal will carry; the answer adds
 //!   `relay_hex` (the relay batches bound into the header, which the seal's anchor section must
@@ -52,10 +67,29 @@
 //!   anchored block seal (`z0_mining::BlockSeal`).
 //! * `submitparentheaders` {chain, headers_hex: [hex]} -> {accepted, refused: [reason]}: the
 //!   node's anchor-chain header feed (raw relay encoding: 80 bytes, plus the Dogecoin AuxPoW).
-//! * `getanchorstate` -> {enabled, required_from, next_height, chains: [{id, name, ticker,
-//!   families, parent, cochild_aux_chain_id, active, implemented, tip_hash (display order),
-//!   tip_height, tip_time, next_bits, freshness_n, max_tip_age, treasury_script_hex,
-//!   pooled_headers}]}.
+//! * `getstallreport` -> why the tip is not moving (`stall`; `z0d status` prints it): {now,
+//!   height, tip, tip_time, tip_age, finalized_height, block_target_seconds, stalled,
+//!   finality_conflict (null or the alarm, see `conflict`), peers ({inbound, outbound}, null
+//!   without P2P), lanes: [{family, blocks, last_height, last_time, age, spacing, late,
+//!   earliest_next_time, wait, next_target, work_bits, needs_anchor, last_refused}], anchors:
+//!   [{id, ticker, families, active, implemented, tip_height, tip_time, tip_age, max_tip_age,
+//!   fresh, pooled_headers, max_headers_per_block, feed_last_accepted, feed_last_refused}],
+//!   reasons: [text]}. `last_refused` and `feed_last_refused` are {time, age, reason} or null.
+//! * `getanchorstate` -> {enabled, required_from, dev_qpow_unanchored, next_height, chains:
+//!   [{id, name, ticker, families, parent, cochild_aux_chain_id, active, implemented, tip_hash
+//!   (display order), tip_height, tip_time, next_bits, freshness_n, max_tip_age,
+//!   treasury_script_hex, treasury_share_ppm, bip34, pooled_headers}]}, or {enabled: false}
+//!   without anchoring.
+//! * `getpoolshare` {from_height?, to_height?, from_time?, to_time?, pool?} -> {from_height,
+//!   to_height, tip_height, next_height, rows: [{height, z0_hash, time, family, pool_address,
+//!   parent_chain, parent_chain_id, position, parent_hash, parent_height, treasury_amount,
+//!   amount_source}]}: one row per parent block a best-chain seal names (the AuxPoW parent or
+//!   Quantus block, and each co-child), at most 500 blocks per call (`next_height` continues).
+//!   `pool` keeps the blocks whose pool note pays that address (`pool_share`). Parent hashes
+//!   are in the parent chain's display order. `treasury_amount` is what the parent coinbase pays
+//!   the treasury, null for Quantus ("from parent node").
+//! * `getmemoryinfo` -> {rss_bytes, peak_rss_bytes, ledger: {...}, leaf_index_bytes,
+//!   block_index, mempool_bytes, stake_pool_bytes}: approximate bytes of the larger parts.
 //! * `submitblock` {header_hex, seal_hex, body_hex} -> "extended" | "side_branch" |
 //!   "reorganized" | "reorg_rejected: ..."
 //! * `submitpayment` {statement_hex, proof_hex, reference_height?} -> `{id, reference_height,
@@ -75,8 +109,10 @@
 //!     next_epoch_eligible_weight, attestation_context (null outside the window: the exact
 //!     context an attestation in the next block is verified against), open_epochs: [{epoch,
 //!     budget, claimed, unclaimed}], reserved_staking, total_issued, bonds, slashed, tallies:
-//!     [{epoch, count, weight, eligible_weight}], pool}`. Tallies are information only (S1: no
-//!     finality). Epochs follow the emission profile (`epoch_blocks`: 1440 dev, 2880 main).
+//!     [{epoch, count, weight, eligible_weight}], pool, reward_maturity, activation_epochs,
+//!     unlock_lag_epochs}`. Tallies are information only (S1: no finality). Epochs and delays
+//!     follow the emission profile (`epoch_blocks`: 1440 dev, 2880 main and test;
+//!     `reward_maturity`: 10,080 dev, 20,160 main, 2,880 test).
 //!   - `getepochinfo` {epoch? (default: the next block's)} -> `{epoch, epoch_blocks, first_height,
 //!     last_height, attestation_window, current, checkpoint_id, snapshot_anchor,
 //!     eligible_weight, tally: {count, weight}, participation_ppm}` for any epoch up to the
@@ -101,15 +137,27 @@
 //!   (docs/payments.md "Depth finality: risk and recovery"). It does not move finality.
 //! * Finality (S2a; docs/finality-design.md section 5.4). Refused (`finality is not configured`) on a
 //!   network.json without `finality`, except `getfinality`:
-//!   - `getfinality` -> `{enabled, active, params, tip_height, mode: "checkpoint"|"depth",
-//!     justified_slot, justified_height, final_slot, checkpoint_final_height, depth_final_height,
-//!     finalized_height, period, period_keys, denominator, vote_target, registration: [{period,
-//!     duty_id, first_height, last_height, registered}], vote_pool}`. `vote_target` is the link an
-//!     honest voter signs now (`{sig_suite, period, source_slot, source_id, target_slot,
-//!     target_id, link_hex, message_hex}`) or null; `registration` lists the key periods the
-//!     next block may carry session-key registrations for (attestations with that `duty_id`),
-//!     with `deadline_height`: the last block that can include one proven with the current
-//!     epoch's attestation context.
+//!   - `getfinality` -> `{enabled, active, params, tip_height, mode:
+//!     "checkpoint"|"stalled"|"none"|"conflict", conflict, justified_slot, justified_height, final_slot,
+//!     checkpoint_final_height, finalized_height, finality_lag, stall_blocks, finality_depth,
+//!     depth_hint_height, reorg: {count, deep_count, deepest, last: {fork_height, depth},
+//!     beyond_horizon, horizon_blocks, detached_headers}, period, period_keys, denominator,
+//!     stake_floor_met, offences: [{key_id, height}], vote_target, registration: [{period, duty_id, first_height, last_height,
+//!     deadline_height, registered}], vote_pool}`. Only a final stake checkpoint makes a block
+//!     final: `finalized_height` is the height of the latest one on the best chain. `mode` is
+//!     `none` while no checkpoint is final, `stalled` when the latest is more than
+//!     `stall_blocks` behind the tip (the chain then runs on most work alone and new blocks
+//!     are not final however deep), `conflict` once the conflicting finality alarm is raised
+//!     (`conflict` then holds `{kind, slot, ours, theirs, source_slot, target_slot, weight,
+//!     denominator, tip_height, final_slot}`, else null; see `conflict`), else `checkpoint`.
+//!     `depth_hint_height` is `tip -
+//!     finality_depth`, a hint for display; a reorganization deeper than it is counted in
+//!     `reorg.deep_count`.
+//!     `vote_target` is the link an honest voter signs now (`{sig_suite, period, source_slot,
+//!     source_id, target_slot, target_id, link_hex, message_hex}`) or null; `registration` lists
+//!     the key periods that register in the next block's staking epoch (attestations with that
+//!     `duty_id`, proven with that epoch's context), each with the first and last height of the
+//!     blocks that may carry its registrations (`deadline_height` = `last_height`).
 //!   - `getcheckpoint` {slot? (default: the latest final)} -> `{slot, height, block_id,
 //!     checkpoint_id, justified, justified_by_height, final, links: [{source_slot, target_slot,
 //!     period, weight, count, denominator, quorum}]}`: the certificate is the chain's vote
@@ -171,9 +219,14 @@ pub const GIT_DESCRIBE: Option<&str> = option_env!("Z0D_GIT_DESCRIBE");
 
 /// The z0d build: the crate version, plus `git describe` in parentheses when known.
 pub fn version() -> String {
-    match GIT_DESCRIBE {
+    let v = match GIT_DESCRIBE {
         Some(d) => format!("{} ({d})", env!("CARGO_PKG_VERSION")),
         None => env!("CARGO_PKG_VERSION").to_string(),
+    };
+    if z0_ledger::z0_core::ONE_DAY {
+        format!("{v} one-day")
+    } else {
+        v
     }
 }
 
@@ -348,8 +401,12 @@ pub fn get_blocks_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocksL
         let n = node.lock().unwrap();
         decoded.iter().map(|d| full_reward_openings(n.chain().ledger(), &d.reward_openings)).collect()
     };
+    let claims: Vec<usize> = {
+        let n = node.lock().unwrap();
+        decoded.iter().map(|d| n.chain().ledger().reward_claim_count(&d.reward_openings)).collect()
+    };
     let mut blocks: Vec<Value> = genesis.into_iter().collect();
-    for (d, reward_openings) in decoded.into_iter().zip(openings) {
+    for ((d, reward_openings), reward_claims) in decoded.into_iter().zip(openings).zip(claims) {
         let mut b = json!({
             "height": d.height,
             "id": hex::encode(d.id),
@@ -358,6 +415,9 @@ pub fn get_blocks_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocksL
             "time": d.time,
             "reward_outputs": d.reward_outputs.iter().map(hex::encode).collect::<Vec<_>>(),
             "reward_openings": reward_openings,
+            // The last `reward_claims` reward outputs are claim notes: ordinary notes, not
+            // under the reward maturity.
+            "reward_claims": reward_claims,
             "payments": d.payments,
             "stake": d.stake,
         });
@@ -368,6 +428,74 @@ pub fn get_blocks_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocksL
         blocks.push(b);
     }
     Ok((json!({ "tip_height": tip_height, "tip": hex::encode(tip), "blocks": blocks, "more": more }), stored_read))
+}
+
+/// `getheaders` {from, count} within `limits`: for the best-chain blocks `from..from+count`
+/// (from height 1, clipped at the tip) what a client needs to follow the header chain by
+/// itself and to hold block contents to it: the header, the family seal, the digest of the
+/// anchor section and the body in digest form (`z0_ledger::BodyDigest`: reward outputs,
+/// SHA3-512 of each opening, statement and proof, reference heights and suites). The client
+/// recomputes the body root and the block id from these and checks the seal.
+///
+/// Locking and budgets as `get_blocks_limited`: every block is read from the store and its
+/// proofs are hashed, so the answer stops at the stored-byte budget (`more: true`).
+pub fn get_headers_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocksLimits) -> Result<(Value, usize), String> {
+    let from = match params.get("from") {
+        None => 1,
+        Some(v) => v.as_u64().ok_or("from must be a height")?.max(1),
+    };
+    let count = match params.get("count") {
+        None => 100,
+        Some(v) => v.as_u64().filter(|c| (1..=MAX_GETBLOCKS).contains(c)).ok_or(format!("count must be 1..={MAX_GETBLOCKS}"))?,
+    };
+    let clipped = count > limits.max_count;
+    let count = count.min(limits.max_count.max(1));
+    let (tip_height, tip, entries, cut, reader) = {
+        let n = node.lock().unwrap();
+        let tip_height = n.height();
+        let end = from.saturating_add(count - 1).min(tip_height);
+        let mut entries: Vec<(u64, z0_ledger::BlockId, BlockRef)> = Vec::new();
+        let (mut stored, mut cut) = (0usize, false);
+        for h in from..=end {
+            let Some((id, r)) = n.best_ref_at(h) else { break };
+            if !entries.is_empty() && stored + r.len as usize > limits.max_stored_bytes {
+                cut = true;
+                break;
+            }
+            stored += r.len as usize;
+            entries.push((h, id, r));
+        }
+        (tip_height, n.chain().ledger().tip_id(), entries, cut, n.block_reader())
+    };
+    let mut more = cut || (clipped && from.saturating_add(count) <= tip_height);
+    let (mut answer_bytes, mut stored_read) = (0usize, 0usize);
+    let mut headers: Vec<Value> = Vec::new();
+    let tx = |t: &z0_ledger::TxDigest| json!({"kind": t.kind, "statement": hex::encode(t.statement), "proof": hex::encode(t.proof), "reference_height": t.reference_height, "suite": t.suite});
+    for (height, id, r) in entries {
+        let Ok(stored) = reader.read(r) else { break };
+        stored_read += r.len as usize;
+        let (Some(seal), Some((body, stake))) = (z0_mining::BlockSeal::from_bytes(&stored.seal), decode_block_body(&stored.body)) else { break };
+        let digest = z0_ledger::BodyDigest::of(&body, &stake);
+        let plain = seal.seal.to_bytes();
+        let size = 1024 + 2 * (stored.header.len() + plain.len()) + 132 * (digest.reward_outputs.len() + digest.reward_openings.len()) + 340 * (digest.payments.len() + digest.stake.len());
+        if !headers.is_empty() && answer_bytes + size > limits.max_answer_bytes {
+            more = true;
+            break;
+        }
+        answer_bytes += size;
+        headers.push(json!({
+            "height": height,
+            "id": hex::encode(id),
+            "header": hex::encode(&stored.header),
+            "seal": hex::encode(plain),
+            "anchors": seal.anchors.as_ref().and_then(|s| s.digest()).map(hex::encode),
+            "reward_outputs": digest.reward_outputs.iter().map(hex::encode).collect::<Vec<_>>(),
+            "reward_openings": digest.reward_openings.iter().map(hex::encode).collect::<Vec<_>>(),
+            "payments": digest.payments.iter().map(tx).collect::<Vec<_>>(),
+            "stake": digest.stake.iter().map(tx).collect::<Vec<_>>(),
+        }));
+    }
+    Ok((json!({ "tip_height": tip_height, "tip": hex::encode(tip), "headers": headers, "more": more }), stored_read))
 }
 
 fn hex64_value(v: &Value, what: &str) -> Result<[u8; 64], String> {
@@ -576,7 +704,9 @@ fn staking_info(n: &Node) -> Value {
         // Stake statement v3 (open-ended bonds): unbond requests, the ended set of the next
         // block's epoch, and the request totals per epoch.
         "open_bonds": open,
-        "unlock_lag_epochs": z0_stake::UNLOCK_LAG_EPOCHS,
+        "unlock_lag_epochs": l.stake_params().unlock_lag_epochs(),
+        "activation_epochs": l.stake_params().activation_delay_epochs(),
+        "reward_maturity": l.emission().reward_maturity_blocks,
         "unbond_requests": l.unbonds().len(),
         "ended_count": l.ended_tags(epoch).len(),
         "ended_root": open.then(|| hex::encode(l.ended_root(epoch))),
@@ -619,19 +749,20 @@ fn epoch_info(n: &Node, p: &Value) -> Result<Value, String> {
 fn bond_json(n: &Node, p: &Value) -> Result<Value, String> {
     let c = hex64_value(p.get("commitment").unwrap_or(&Value::Null), "commitment")?;
     let b = n.chain().ledger().bond(&c).ok_or("unknown bond commitment on the best chain")?;
-    Ok(bond_record_json(b, n.chain().ledger().stake_epoch_of(n.height() + 1)))
+    let l = n.chain().ledger();
+    Ok(bond_record_json(b, l.stake_epoch_of(n.height() + 1), &l.stake_params()))
 }
 
 /// A registry entry. An open-ended bond (stake statement v3) has no unlock or exit epoch in the
 /// registry (`unlock_epoch` and `exit_epoch` are null, `open` true): its end is its owner's
 /// unbond request, which names only the end tag, so the registry entry stays `active`.
-fn bond_record_json(b: &z0_ledger::stake::BondRecord, epoch: u64) -> Value {
+fn bond_record_json(b: &z0_ledger::stake::BondRecord, epoch: u64, params: &z0_stake::StakeParams) -> Value {
     let open = b.unlock_epoch == z0_stake::OPEN_UNLOCK_EPOCH;
     let status = if epoch < b.activation_epoch {
         "pending"
     } else if epoch < b.unlock_epoch {
         "active"
-    } else if epoch < b.exit_epoch() {
+    } else if epoch < b.exit_epoch(params) {
         "locked"
     } else {
         "exitable"
@@ -644,17 +775,18 @@ fn bond_record_json(b: &z0_ledger::stake::BondRecord, epoch: u64) -> Value {
         "creation_epoch": b.creation_epoch,
         "activation_epoch": b.activation_epoch,
         "unlock_epoch": (!open).then_some(b.unlock_epoch),
-        "exit_epoch": (!open).then(|| b.exit_epoch()),
+        "exit_epoch": (!open).then(|| b.exit_epoch(params)),
         "height": b.height,
         "status": status,
     })
 }
 
 fn unbond_totals_json(l: &z0_ledger::Ledger) -> Value {
+    let lag = l.stake_params().unlock_lag_epochs();
     json!(l
         .unbond_totals()
         .iter()
-        .map(|(e, n, w)| json!({"epoch": e, "count": n, "weight": w, "leaves_epoch": e + 1, "exit_epoch": e + 1 + z0_stake::UNLOCK_LAG_EPOCHS}))
+        .map(|(e, n, w)| json!({"epoch": e, "count": n, "weight": w, "leaves_epoch": e + 1, "exit_epoch": e + 1 + lag}))
         .collect::<Vec<_>>())
 }
 
@@ -664,7 +796,7 @@ fn unbond_record_json(l: &z0_ledger::Ledger, u: &z0_ledger::UnbondRecord) -> Val
         "denomination": u.denomination,
         "request_epoch": u.request_epoch,
         "leave_epoch": u.leave_epoch,
-        "exit_epoch": u.exit_epoch(),
+        "exit_epoch": u.exit_epoch(&l.stake_params()),
         "height": u.height,
         "exited": l.is_exited(&u.end_tag),
     })
@@ -676,11 +808,12 @@ fn unbond_json(n: &Node, p: &Value) -> Result<Value, String> {
     let tag = hex64_value(p.get("end_tag").unwrap_or(&Value::Null), "end_tag")?;
     let l = n.chain().ledger();
     Ok(match l.unbond_request(&tag) {
-        None => json!({"end_tag": hex::encode(tag), "requested": false, "slashed": l.is_slashed(&tag)}),
+        None => json!({"end_tag": hex::encode(tag), "requested": false, "slashed": l.is_slashed(&tag), "forfeited": l.is_forfeited(&tag)}),
         Some(u) => {
             let mut v = unbond_record_json(l, u);
             v["requested"] = json!(true);
             v["slashed"] = json!(l.is_slashed(&tag));
+            v["forfeited"] = json!(l.is_forfeited(&tag));
             v
         }
     })
@@ -723,14 +856,16 @@ fn unbonds_json(n: &Node, p: &Value) -> Result<Value, String> {
 fn bonds_json(n: &Node, p: &Value) -> Result<Value, String> {
     let from = height_param(p, "from")?.unwrap_or(0) as usize;
     let count = height_param(p, "count")?.unwrap_or(1000).clamp(1, 1000) as usize;
-    let all = n.chain().ledger().bonds();
-    let epoch = n.chain().ledger().stake_epoch_of(n.height() + 1);
-    let list: Vec<Value> = all.iter().skip(from).take(count).map(|b| bond_record_json(b, epoch)).collect();
+    let l = n.chain().ledger();
+    let (all, epoch, params) = (l.bonds(), l.stake_epoch_of(n.height() + 1), l.stake_params());
+    let list: Vec<Value> = all.iter().skip(from).take(count).map(|b| bond_record_json(b, epoch, &params)).collect();
     Ok(json!({
         "total": all.len(),
         "from": from,
         "bonds": list,
         "slashed": n.chain().ledger().slashes().iter().map(|s| hex::encode(s.exit_tag)).collect::<Vec<_>>(),
+        // Slashed bonds whose exit is refused; the others only left staking.
+        "forfeited": n.chain().ledger().slashes().iter().filter(|s| n.chain().ledger().is_forfeited(&s.exit_tag)).map(|s| hex::encode(s.exit_tag)).collect::<Vec<_>>(),
         "unbond_requests": n.chain().ledger().unbonds().len(),
         "unbond_totals": unbond_totals_json(n.chain().ledger()),
     }))
@@ -831,7 +966,7 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
                 // Names of `family_blocks` entries, in the same order.
                 "family_names": n.chain().work_params().families.iter().map(|f| family_name(f.family)).collect::<Vec<_>>(),
                 // Spacing rule: the chain aims at `block_target_seconds` overall; each family at
-                // that times the families active in the last 2880 blocks (`family_spacing_seconds`).
+                // that times the families with a block in the last 20 block times (`family_spacing_seconds`).
                 "block_target_seconds": n.chain().work_params().block_spacing,
                 "active_families": n.chain().tip_active_families(),
                 "family_spacing_seconds": n.chain().tip_family_spacing(),
@@ -845,6 +980,7 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
                 "payments": n.payments_enabled(),
                 "mempool": n.mempool().len(),
                 "finalized_height": n.finalized_height(),
+                "anchor_height": n.anchor_height(),
                 "payment_window": n.chain().ledger().params().payment_window,
                 "anchor_window": n.chain().ledger().params().anchor_window,
                 "validation_tag": hex::encode(n.chain().ledger().params().validation_tag),
@@ -854,6 +990,8 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
                 // and the registry rules (null: no registry).
                 "note_version": n.chain().ledger().note_version(),
                 "registry": n.chain().ledger().registry_params().map(|r| json!({"activation_height": r.activation_height, "burn": r.burn, "max_per_block": r.max_per_block})),
+                "fee_floor": n.chain().ledger().fee_floor().map(|f| json!({"base": f.base, "per_item": f.per_item})),
+                "reward_accounts": n.chain().ledger().reward_account_params().map(|p| json!({"maturity_blocks": p.maturity_blocks})),
                 // S1 information only: attesting weight per checkpoint does not finalize anything.
                 "staking": {
                     "enabled": n.stake_enabled(),
@@ -913,10 +1051,32 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
             Ok(json!({ "next_height": next, "suites": suites }))
         }
         Some("getblocks") => get_blocks_limited(node, &params, LOCAL_GETBLOCKS).map(|(v, _)| v),
+        Some("getheaders") => get_headers_limited(node, &params, LOCAL_GETBLOCKS).map(|(v, _)| v),
         Some(m @ ("getanchors" | "getnotepath" | "getoriginpath" | "getpaymentcontext" | "getspendwitness" | "isspent")) => {
             let n = node.lock().unwrap();
             witness_method(&n, m, &params).unwrap_or_else(|| Err("unknown method".into()))
         }
+        // Reward accounts (z0_ledger::accounts): the unclaimed credits of a registered address.
+        Some("getrewardaccount") => (|| {
+            let n = node.lock().unwrap();
+            let ledger = n.chain().ledger();
+            let params_ = ledger.reward_account_params().ok_or("this network has no reward accounts")?;
+            let handle = n.registered_handle(address_param(&params)?).map_err(|e| format!("{e:?}"))?;
+            let credits = ledger.reward_credits(&handle);
+            Ok(json!({
+                "handle": hex::encode(handle),
+                "maturity_blocks": params_.maturity_blocks,
+                "total": credits.iter().map(|(_, atoms)| *atoms).sum::<u64>(),
+                "claimable": ledger.claimable_reward(&handle),
+                "credits": credits.iter().map(|(height, atoms)| json!({"height": height, "atoms": atoms})).collect::<Vec<_>>(),
+            }))
+        })(),
+        // Ask this node's templates to claim a reward account: one note of all mature credits
+        // to the account's own address, in the next block this node's template wins.
+        Some("claimrewards") => (|| {
+            let claimable = node.lock().unwrap().request_claim(address_param(&params)?).map_err(|e| format!("{e:?}"))?;
+            Ok(json!({"requested": true, "claimable": claimable}))
+        })(),
         Some("getblocktemplate") => (|| {
             let fam = family(params.get("family").and_then(Value::as_str).unwrap_or("")).ok_or("family must be sha256d, qpow or scrypt")?;
             // Dev networks pay a payout name by default; main and test need a payout.
@@ -934,7 +1094,8 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
                 return Err("payout must be a z0 address, a hex recipient capability or a label of at most 128 bytes".to_string());
             }
             let declared = anchors_param(&params)?;
-            let t = node.lock().unwrap().template_anchored(fam, payout, &declared, now()).map_err(|e| format!("{e:?}"))?;
+            let (payouts, credits) = payouts_param(&params)?;
+            let t = node.lock().unwrap().template_payouts(fam, payout, &payouts, &credits, &declared, now()).map_err(|e| format!("{e:?}"))?;
             let mut relay = Vec::new();
             z0_mining::relay::encode_batches(&t.relay, &mut relay);
             Ok(json!({
@@ -946,6 +1107,7 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
                 "stake": t.stake.len(),
                 "commitment_hex": hex::encode(t.commitment),
                 "target_hex": hex::encode(t.target_be),
+                "skipped": t.skipped.iter().map(|s| json!({"to": s.to, "atoms": s.atoms, "credit": s.credit, "reason": s.reason})).collect::<Vec<_>>(),
             }))
         })(),
         Some("submitparentheaders") => (|| {
@@ -962,13 +1124,27 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
             Ok(json!({"accepted": accepted, "refused": refused}))
         })(),
         Some("getanchorstate") => Ok(anchor_state(&node.lock().unwrap())),
+        Some("getmemoryinfo") => Ok(node.lock().unwrap().memory()),
+        Some("getpoolshare") => crate::pool_share::method(&node.lock().unwrap(), &params),
+        Some("getstallreport") => {
+            // Peer counts first: never hold the node lock while taking the peer list.
+            let peers = net.map(|n| {
+                let peers = n.peers();
+                let outbound = peers.iter().filter(|p| p.outbound).count();
+                (peers.len() - outbound, outbound)
+            });
+            Ok(crate::stall::report(&node.lock().unwrap(), peers, now()))
+        }
         Some("submitblock") => (|| {
             let header = hex_param(&params, "header_hex")?;
             let seal = hex_param(&params, "seal_hex")?;
             let body = hex_param(&params, "body_hex")?;
-            let outcome = node.lock().unwrap().submit(&header, &seal, &body, now());
-            if let (Ok(_), Some(net)) = (&outcome, net) {
-                net.relay(&StoredBlock { header: header.clone(), seal: seal.clone(), body: body.clone() }, None);
+            // Before `submit` prunes the pools: their digests spare the announcement a pass
+            // over every proof.
+            let prepared = net.and_then(|net| net.prepare(&StoredBlock { header: header.clone(), seal: seal.clone(), body: body.clone() }));
+            let outcome = crate::node::Incoming::decode(&header, &seal, &body).and_then(|b| crate::node::submit_block(node, b, now()));
+            if let (Ok(_), Some(net), Some(block)) = (&outcome, net, prepared) {
+                net.relay_prepared(block, None);
             }
             match outcome {
                 Ok(Submitted::Extended) => Ok(json!("extended")),
@@ -1006,6 +1182,8 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
         Some("getstakinginfo") => Ok(staking_info(&node.lock().unwrap())),
         Some("getepochinfo") => epoch_info(&node.lock().unwrap(), &params),
         Some("getpeerinfo") => Ok(peer_info(net)),
+        // The server exits after this answer (serve_with), under the node lock.
+        Some("stop") => Ok(json!({"stopping": true})),
         Some("getbond") => bond_json(&node.lock().unwrap(), &params),
         Some("getbonds") => bonds_json(&node.lock().unwrap(), &params),
         Some("getvote") => vote_json(&node.lock().unwrap(), &params),
@@ -1064,6 +1242,39 @@ pub fn token_matches(presented: &str, expected: &str) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Shortest RPC token accepted (z0d writes 48 hex characters).
+pub const MIN_TOKEN_CHARS: usize = 16;
+
+/// Refuse a token that is empty or too short to be a secret: with an empty one the bare
+/// header `Authorization: Bearer ` would be accepted.
+pub fn check_token(token: &str) -> Result<(), String> {
+    if token.len() < MIN_TOKEN_CHARS {
+        return Err(format!("the RPC token has {} characters, at least {MIN_TOKEN_CHARS} are required", token.len()));
+    }
+    Ok(())
+}
+
+/// The RPC token in `path`; a new one (24 random bytes, hex) is written if the file does not
+/// exist. On Unix the file is created with mode 0600, so it is at no time readable by others;
+/// on Windows it gets the directory's access rules.
+pub fn load_or_create_token(path: &std::path::Path) -> std::io::Result<String> {
+    if !path.exists() {
+        let mut t = [0u8; 24];
+        getrandom::fill(&mut t).map_err(|_| std::io::Error::other("operating system entropy unavailable for rpc-token"))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        std::io::Write::write_all(&mut options.open(path)?, hex::encode(t).as_bytes())?;
+    }
+    let token = std::fs::read_to_string(path)?.trim().to_string();
+    check_token(&token).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))?;
+    Ok(token)
+}
+
 /// Serve HTTP on `addr` until the process exits. Oversized requests are refused.
 pub fn serve(node: Arc<Mutex<Node>>, addr: &str, token: String) -> std::io::Result<()> {
     serve_with(node, addr, token, None)
@@ -1071,24 +1282,37 @@ pub fn serve(node: Arc<Mutex<Node>>, addr: &str, token: String) -> std::io::Resu
 
 /// As `serve`, relaying RPC-submitted blocks to `net` peers.
 pub fn serve_with(node: Arc<Mutex<Node>>, addr: &str, token: String, net: Option<Network>) -> std::io::Result<()> {
+    check_token(&token).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let server = tiny_http::Server::http(addr).map_err(std::io::Error::other)?;
     let expected = format!("Bearer {token}");
     let max_request = if node.lock().unwrap().payments_enabled() { MAX_REQUEST_PAYMENTS } else { MAX_REQUEST };
     for mut req in server.incoming_requests() {
+        let mut stop = false;
         let authed = req.headers().iter().any(|h| h.field.equiv("Authorization") && token_matches(h.value.as_str(), &expected));
         let response = if !authed {
             json!({"error": "unauthorized"})
         } else if req.body_length().unwrap_or(0) as u64 > max_request {
             json!({"error": "request too large"})
         } else {
+            // A body without a declared length (chunked) is bounded here.
             let mut body = Vec::new();
-            match std::io::Read::read_to_end(&mut req.as_reader(), &mut body).ok().and_then(|_| serde_json::from_slice::<Value>(&body).ok()) {
-                Some(request) => handle_with(&node, &request, net.as_ref()),
+            let read = std::io::Read::read_to_end(&mut std::io::Read::take(req.as_reader(), max_request + 1), &mut body);
+            match read.ok().filter(|_| body.len() as u64 <= max_request).and_then(|_| serde_json::from_slice::<Value>(&body).ok()) {
+                Some(request) => {
+                    stop = request.get("method").and_then(Value::as_str) == Some("stop");
+                    handle_with(&node, &request, net.as_ref())
+                }
                 None => json!({"error": "bad request"}),
             }
         };
         let status = if response.get("error") == Some(&json!("unauthorized")) { 401 } else { 200 };
         let _ = req.respond(tiny_http::Response::from_string(response.to_string()).with_status_code(status));
+        if stop {
+            // Every block write happens under this lock and is synced, so nothing is half written.
+            let _held = node.lock().unwrap_or_else(|e| e.into_inner());
+            eprintln!("z0d: stopped by RPC");
+            std::process::exit(0);
+        }
     }
     Ok(())
 }
@@ -1112,36 +1336,67 @@ fn link_json(l: &VoteLink, chain: &[u8; 32]) -> Value {
     })
 }
 
+/// Checkpoint intervals the final checkpoint may trail the tip before `getfinality` reports
+/// `stalled`. Voting in time leaves it at most two intervals plus the vote delay behind.
+const STALL_INTERVALS: u64 = 4;
+
+fn reorg_json(n: &Node) -> Value {
+    let r = n.reorg_stats();
+    json!({
+        "count": r.count,
+        "deep_count": r.deep_count,
+        "deepest": r.deepest,
+        "last": r.last.map(|l| json!({"fork_height": l.fork_height, "depth": l.depth})),
+        "beyond_horizon": r.beyond_horizon,
+        "horizon_blocks": crate::votes::REORG_HORIZON,
+        "detached_headers": n.chain().detached_len(),
+    })
+}
+
 /// The finality summary of `getinfo` and `getfinality`.
 pub fn finality_json(n: &Node) -> Value {
     let l = n.chain().ledger();
     let Some(p) = l.finality_params() else {
-        return json!({"enabled": false, "mode": "depth", "finalized_height": n.finalized_height(), "finality_depth": n.params().finality_depth});
+        return json!({
+            "enabled": false,
+            "mode": "none",
+            "conflict": n.finality_conflict_json(),
+            "tip_height": l.tip_height(),
+            "finalized_height": n.finalized_height(),
+            "finality_depth": n.params().finality_depth,
+            "depth_hint_height": n.depth_hint_height(),
+            "reorg": reorg_json(n),
+        });
     };
     let tip = l.tip_height();
     let next = tip + 1;
     let f_ckpt = l.checkpoint_final_height();
-    let f_depth = n.params().finality_depth.map(|d| tip.saturating_sub(d));
-    let mode = match (f_ckpt, f_depth) {
-        (Some(c), Some(d)) if c >= d => "checkpoint",
-        (Some(_), None) => "checkpoint",
-        _ => "depth",
+    // Nothing is final by depth. `none`: no checkpoint is final yet. `stalled`: the last final
+    // checkpoint is further behind than voting in time would leave it.
+    let stall = STALL_INTERVALS * p.checkpoint_interval;
+    let mode = match f_ckpt {
+        _ if n.finality_conflict().is_some() => "conflict",
+        None => "none",
+        Some(c) if tip.saturating_sub(c) > stall => "stalled",
+        Some(_) => "checkpoint",
     };
     let period = p.period_of(next);
     let lead = p.registration_lead();
+    // Only the periods whose one registration epoch is the next block's: a registration is
+    // proven with that epoch's context and the ledger takes it in no other.
+    let (epoch, epoch_blocks) = (l.stake_epoch_of(next), l.stake_epoch_blocks());
     let registration: Vec<Value> = (period + 1..=period + lead)
-        .filter(|q| p.period_votes(*q))
-        .map(|q| {
-            let k = p.key_period_blocks;
-            json!({
+        .filter(|q| p.registration_epoch_for(*q, epoch_blocks) == Some(epoch))
+        .filter_map(|q| {
+            let (first, last) = p.registration_heights_for(q, epoch_blocks)?;
+            Some(json!({
                 "period": q,
                 "duty_id": hex::encode(z0_ledger::finality::session_key_duty_id(q)),
-                "first_height": q.saturating_sub(lead) * k,
-                "last_height": q * k - 1,
-                // A registration proven now (this epoch's context) must be mined by here.
-                "deadline_height": (q * k - 1).min((l.stake_epoch_of(next) + 1) * l.stake_epoch_blocks() - 1),
+                "first_height": first,
+                "last_height": last,
+                "deadline_height": last,
                 "registered": l.vote_keys(q).len(),
-            })
+            }))
         })
         .collect();
     json!({
@@ -1150,16 +1405,24 @@ pub fn finality_json(n: &Node) -> Value {
         "params": crate::params::FinalityPins::from(*p),
         "tip_height": tip,
         "mode": mode,
+        "conflict": n.finality_conflict_json(),
         "justified_slot": l.justified_slot(),
         "justified_height": l.justified_slot().and_then(|s| p.slot_height(s)),
         "final_slot": l.final_slot(),
         "checkpoint_final_height": f_ckpt,
-        "depth_final_height": f_depth,
         "finalized_height": n.finalized_height(),
+        "finality_lag": tip - n.finalized_height().min(tip),
+        "stall_blocks": stall,
+        "finality_depth": n.params().finality_depth,
+        "depth_hint_height": n.depth_hint_height(),
+        "reorg": reorg_json(n),
         "period": period,
         "period_keys": l.vote_keys(period).len(),
         "denominator": l.vote_denominator(period),
+        "stake_floor_met": l.stake_floor_met(period),
         "vote_target": l.vote_target().map(|t| link_json(&t, &n.params().chain().chain_id)),
+        // Session keys with a proven double or surround vote, and the height of the evidence.
+        "offences": l.ejected_keys().iter().map(|(k, h)| json!({"key_id": hex::encode(k), "height": h})).collect::<Vec<_>>(),
         "registration": registration,
         "vote_pool": n.vote_pool().len(),
     })
@@ -1207,6 +1470,8 @@ fn vote_keys_json(n: &Node, p: &Value) -> Result<Value, String> {
         .into_iter()
         .map(|k| {
             let mut v = json!({"index": k.index, "key_id": hex::encode(k.key_id), "denomination": k.denomination, "height": k.height, "ejected": k.ejected});
+            // The links this key has counted on the best chain, as [source_slot, target_slot].
+            v["links"] = json!(l.key_links(period, k.index).iter().map(|(s, t)| [*s, *t]).collect::<Vec<_>>());
             if with_keys {
                 v["public_key"] = json!(hex::encode(&k.public_key));
             }
@@ -1284,6 +1549,47 @@ fn anchors_param(params: &Value) -> Result<Vec<(u8, u8)>, String> {
         .collect()
 }
 
+/// `getblocktemplate` `payouts`: [{to: address, atoms, credit}] -> the notes and the credits
+/// as (address, atoms). At most `MAX_MINER_OUTPUTS` notes and `MAX_BLOCK_CREDITS` credits; the
+/// node checks the amounts and the addresses.
+#[allow(clippy::type_complexity)]
+fn payouts_param(params: &Value) -> Result<(Vec<(String, u64)>, Vec<(String, u64)>), String> {
+    let (mut notes, mut credits) = (Vec::new(), Vec::new());
+    let Some(list) = params.get("payouts").filter(|v| !v.is_null()) else { return Ok((notes, credits)) };
+    let list = list.as_array().ok_or("payouts must be an array")?;
+    if list.len() > z0_ledger::issuance::MAX_MINER_OUTPUTS + z0_ledger::accounts::MAX_BLOCK_CREDITS {
+        return Err("too many payouts".to_string());
+    }
+    for p in list {
+        let to = p.get("to").and_then(Value::as_str).ok_or("a payout needs `to`: a registered z0 address")?;
+        if to.len() > z0_address::MAX_ADDRESS_CHARS + 64 {
+            return Err("payout address too long".to_string());
+        }
+        let atoms = p.get("atoms").and_then(Value::as_u64).ok_or("a payout needs `atoms`: a whole number of atoms")?;
+        let credit = match p.get("credit") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("`credit` is true or false".to_string()),
+        };
+        if credit { &mut credits } else { &mut notes }.push((to.to_string(), atoms));
+    }
+    if notes.len() > z0_ledger::issuance::MAX_MINER_OUTPUTS {
+        return Err(format!("at most {} payouts as notes", z0_ledger::issuance::MAX_MINER_OUTPUTS));
+    }
+    if credits.len() > z0_ledger::accounts::MAX_BLOCK_CREDITS {
+        return Err(format!("at most {} payouts as credits", z0_ledger::accounts::MAX_BLOCK_CREDITS));
+    }
+    Ok((notes, credits))
+}
+
+fn address_param(params: &Value) -> Result<&str, String> {
+    let to = params.get("address").and_then(Value::as_str).ok_or("address is required: a registered z0 address")?;
+    if to.len() > z0_address::MAX_ADDRESS_CHARS + 64 {
+        return Err("address too long".to_string());
+    }
+    Ok(to)
+}
+
 /// `getanchorstate`: the registry and each chain's relayed best tip on the current z0 tip.
 pub fn anchor_state(n: &Node) -> Value {
     let registry = n.chain().tip_registry();
@@ -1332,4 +1638,88 @@ pub fn anchor_state(n: &Node) -> Value {
 fn full_reward_openings(ledger: &z0_ledger::Ledger, openings: &[Vec<u8>]) -> Vec<String> {
     let full = ledger.expand_reward_openings(openings).unwrap_or_else(|_| openings.to_vec());
     full.iter().map(hex::encode).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_payouts_are_parsed_strictly() {
+        assert_eq!(payouts_param(&json!({})), Ok((vec![], vec![])));
+        assert_eq!(payouts_param(&json!({"payouts": null})), Ok((vec![], vec![])));
+        let two = json!({"payouts": [{"to": "z01a", "atoms": 5}, {"to": "z01b", "atoms": 7, "credit": true}, {"to": "z01c", "atoms": 9, "credit": false}]});
+        assert_eq!(payouts_param(&two), Ok((vec![("z01a".to_string(), 5), ("z01c".to_string(), 9)], vec![("z01b".to_string(), 7)])));
+        assert!(payouts_param(&json!({"payouts": [{"to": "z01a", "atoms": 5, "credit": 1}]})).is_err());
+        let credits = |n: usize| json!({"payouts": (0..n).map(|i| json!({"to": format!("z01{i}"), "atoms": 1, "credit": true})).collect::<Vec<_>>()});
+        assert_eq!(payouts_param(&credits(256)).unwrap().1.len(), 256);
+        assert!(payouts_param(&credits(257)).is_err());
+        for bad in [
+            json!({"payouts": "z01a"}),
+            json!({"payouts": [{"to": "z01a"}]}),
+            json!({"payouts": [{"atoms": 5}]}),
+            json!({"payouts": [{"to": "z01a", "atoms": -5}]}),
+            json!({"payouts": [{"to": "z01a", "atoms": 1.5}]}),
+            json!({"payouts": [{"to": "z01a", "atoms": "5"}]}),
+            json!({"payouts": [{"to": "a".repeat(z0_address::MAX_ADDRESS_CHARS + 65), "atoms": 5}]}),
+        ] {
+            assert!(payouts_param(&bad).is_err(), "{bad}");
+        }
+        let many = |n: usize| json!({"payouts": (0..n).map(|i| json!({"to": format!("z01{i}"), "atoms": 1})).collect::<Vec<_>>()});
+        let most = z0_ledger::issuance::MAX_MINER_OUTPUTS;
+        assert_eq!(payouts_param(&many(most)).unwrap().0.len(), most);
+        assert!(payouts_param(&many(most + 1)).is_err());
+    }
+
+    fn dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("z0rpc-unit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn the_token_file_is_private_from_its_creation() {
+        let d = dir("token");
+        let path = d.join("rpc-token");
+        let token = load_or_create_token(&path).unwrap();
+        assert_eq!(token.len(), 48);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // An existing token is kept.
+        assert_eq!(load_or_create_token(&path).unwrap(), token);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn an_empty_or_short_token_is_refused_at_start() {
+        let d = dir("empty-token");
+        let path = d.join("rpc-token");
+        for bad in ["", "\n", "  \n", "short", "fifteen-chars-0"] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(load_or_create_token(&path).is_err(), "{bad:?}");
+            assert!(check_token(bad.trim()).is_err(), "{bad:?}");
+        }
+        std::fs::write(&path, "sixteen-chars-01\n").unwrap();
+        assert_eq!(load_or_create_token(&path).unwrap(), "sixteen-chars-01");
+        // The server itself does not start with one either.
+        let node = Arc::new(Mutex::new(Node::open_with(&d.join("node"), crate::NetworkParams::dev(1_700_000_000)).unwrap().0));
+        let e = serve(node, "127.0.0.1:0", String::new()).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn tokens_compare_whole() {
+        assert!(token_matches("Bearer abc", "Bearer abc"));
+        assert!(!token_matches("Bearer abd", "Bearer abc"));
+        assert!(!token_matches("Cearer abc", "Bearer abc"));
+        assert!(!token_matches("Bearer ab", "Bearer abc"));
+        assert!(!token_matches("Bearer abcd", "Bearer abc"));
+        assert!(!token_matches("", "Bearer abc"));
+    }
 }

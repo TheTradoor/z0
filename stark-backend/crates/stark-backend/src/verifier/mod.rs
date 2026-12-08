@@ -12,7 +12,7 @@ use crate::{
         batch_constraints::BatchConstraintError,
         proof_shape::{verify_proof_shape, ProofShapeError},
         stacked_reduction::StackedReductionError,
-        whir::{verify_whir, VerifyWhirError},
+        whir::{verify_whir_queries, VerifyWhirError},
     },
     FiatShamirTranscript, StarkProtocolConfig,
 };
@@ -78,7 +78,6 @@ pub(crate) struct PreparedVerification<F> {
     pub(crate) omega_skip_pows: Vec<F>,
 }
 
-#[cfg(not(feature = "zk"))]
 pub fn verify<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
     config: &SC,
     mvk: &MultiStarkVerifyingKey<SC>,
@@ -88,8 +87,71 @@ pub fn verify<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
 where
     SC::EF: p3_field::TwoAdicField,
 {
+    verify_queries(config, mvk, proof, transcript).map(|_| ())
+}
+
+/// z0 fork: [`verify`] that also returns the WHIR query indices of every round of the main
+/// opening, in sampling order.
+pub fn verify_queries<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
+    config: &SC,
+    mvk: &MultiStarkVerifyingKey<SC>,
+    proof: &Proof<SC>,
+    transcript: &mut TS,
+) -> Result<Vec<Vec<u64>>, VerifierError<SC::EF>>
+where
+    SC::EF: p3_field::TwoAdicField,
+{
+    let mut queries = Vec::new();
+    verify_inner(config, mvk, proof, transcript, Some(&mut queries), None, None)?;
+    Ok(queries)
+}
+
+/// z0 fork: [`verify`] of a proof whose WHIR openings of the main opening `fill` supplies round
+/// by round ([`whir::verify_whir_filled`]); the rest of the proof is checked as it stands.
+pub fn verify_filled<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
+    config: &SC,
+    mvk: &MultiStarkVerifyingKey<SC>,
+    proof: &Proof<SC>,
+    transcript: &mut TS,
+    fill: &mut whir::WhirFill<'_, SC>,
+) -> Result<(), VerifierError<SC::EF>>
+where
+    SC::EF: p3_field::TwoAdicField,
+{
+    verify_inner(config, mvk, proof, transcript, None, Some(fill), None)
+}
+
+/// z0 fork: [`verify_filled`] of a proof without the column openings of its preprocessed traces,
+/// which `prep` computes once the batch point is sampled.
+pub fn verify_filled_prep<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
+    config: &SC,
+    mvk: &MultiStarkVerifyingKey<SC>,
+    proof: &Proof<SC>,
+    transcript: &mut TS,
+    fill: &mut whir::WhirFill<'_, SC>,
+    prep: &mut batch_constraints::PrepFill<'_, SC::EF>,
+) -> Result<(), VerifierError<SC::EF>>
+where
+    SC::EF: p3_field::TwoAdicField,
+{
+    verify_inner(config, mvk, proof, transcript, None, Some(fill), Some(prep))
+}
+
+#[cfg(not(feature = "zk"))]
+fn verify_inner<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
+    config: &SC,
+    mvk: &MultiStarkVerifyingKey<SC>,
+    proof: &Proof<SC>,
+    transcript: &mut TS,
+    queries: Option<&mut Vec<Vec<u64>>>,
+    fill: Option<&mut whir::WhirFill<'_, SC>>,
+    mut prep: Option<&mut batch_constraints::PrepFill<'_, SC::EF>>,
+) -> Result<(), VerifierError<SC::EF>>
+where
+    SC::EF: p3_field::TwoAdicField,
+{
     let prepared = prepare_verification(config, mvk, proof, transcript)?;
-    let r = batch_constraints::verify_zerocheck_and_logup::<SC, TS>(
+    let r = batch_constraints::verify_zerocheck_and_logup_with::<SC, TS>(
         transcript,
         &mvk.inner,
         &proof.public_values,
@@ -98,19 +160,25 @@ where
         &prepared.trace_id_to_air_id,
         &prepared.n_per_trace,
         &prepared.omega_skip_pows,
+        None,
+        prep.as_deref_mut(),
     )?;
-    verify_pcs_continuation(config, mvk, proof, transcript, &prepared, &r, None)
+    let openings = prep.and_then(|p| p.filled.as_ref());
+    verify_pcs_continuation(config, mvk, proof, transcript, &prepared, &r, None, queries, fill, openings)
 }
 
 /// z0 fork, feature `zk` (M3.4-M3.6): GKR is ZK-GKR, the batch sumcheck is masked and runs on
 /// blinded columns, the stacked reduction also proves the mask functionals and blinding offsets
 /// and is masked by the committed `R` columns, which live in the common-main commitment.
 #[cfg(feature = "zk")]
-pub fn verify<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
+fn verify_inner<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
     config: &SC,
     mvk: &MultiStarkVerifyingKey<SC>,
     proof: &Proof<SC>,
     transcript: &mut TS,
+    queries: Option<&mut Vec<Vec<u64>>>,
+    fill: Option<&mut whir::WhirFill<'_, SC>>,
+    mut prep: Option<&mut batch_constraints::PrepFill<'_, SC::EF>>,
 ) -> Result<(), VerifierError<SC::EF>>
 where
     SC::EF: p3_field::TwoAdicField,
@@ -129,8 +197,10 @@ where
             &prepared.n_per_trace,
             &prepared.omega_skip_pows,
             Some(&mut zk),
+            prep.as_deref_mut(),
         )?;
-        verify_pcs_continuation(config, mvk, proof, transcript, &prepared, &r, Some(&mut zk))
+        let openings = prep.and_then(|p| p.filled.as_ref());
+        verify_pcs_continuation(config, mvk, proof, transcript, &prepared, &r, Some(&mut zk), queries, fill, openings)
     }
 }
 
@@ -251,6 +321,9 @@ pub(crate) fn verify_pcs_continuation<SC: StarkProtocolConfig, TS: FiatShamirTra
     prepared: &PreparedVerification<SC::F>,
     r: &[SC::EF],
     zk: Option<&mut ZkV<'_, SC>>,
+    queries: Option<&mut Vec<Vec<u64>>>,
+    fill: Option<&mut whir::WhirFill<'_, SC>>,
+    column_openings: Option<&Vec<Vec<Vec<SC::EF>>>>,
 ) -> Result<(), VerifierError<SC::EF>> {
     let per_air = &mvk.inner.per_air;
     let params = &mvk.inner.params;
@@ -262,52 +335,24 @@ pub(crate) fn verify_pcs_continuation<SC: StarkProtocolConfig, TS: FiatShamirTra
     let stacking_proof = &proof.stacking_proof;
     let whir_proof = &proof.whir_proof;
     let common_main_commit = &proof.common_main_commit;
-    let need_rot_per_trace = trace_id_to_air_id
-        .iter()
-        .map(|&air_id| per_air[air_id].params.need_rot)
-        .collect_vec();
-    let mut need_rot_per_commit = vec![need_rot_per_trace];
+    let present = trace_id_to_air_id.iter().map(|&air_id| &per_air[air_id]).collect_vec();
+    let rot_per_commit = crate::keygen::types::rot_columns_per_commit(&present);
     let has_prep_per_trace = trace_id_to_air_id
         .iter()
         .map(|&air_id| per_air[air_id].preprocessed_data.is_some())
         .collect_vec();
-    // z0 fork, feature `shared-preprocessed` (M5): commit 1 is the shared preprocessed commitment
-    // (its matrices in trace order; proof shape checks that every such AIR is present).
-    #[cfg(feature = "shared-preprocessed")]
-    {
-        let prep_rot = trace_id_to_air_id
-            .iter()
-            .filter(|&&air_id| per_air[air_id].preprocessed_data.is_some())
-            .map(|&air_id| per_air[air_id].params.need_rot)
-            .collect_vec();
-        if !prep_rot.is_empty() {
-            need_rot_per_commit.push(prep_rot);
-        }
-    }
-    for &air_id in trace_id_to_air_id {
-        let need_rot = per_air[air_id].params.need_rot;
-        #[cfg(not(feature = "shared-preprocessed"))]
-        if per_air[air_id].preprocessed_data.is_some() {
-            need_rot_per_commit.push(vec![need_rot]);
-        }
-        let cached_len = trace_vdata[air_id]
-            .as_ref()
-            .unwrap()
-            .cached_commitments
-            .len();
-        for _ in 0..cached_len {
-            need_rot_per_commit.push(vec![need_rot]);
-        }
-    }
+    debug_assert!(trace_id_to_air_id.iter().all(|&air_id| {
+        trace_vdata[air_id].as_ref().unwrap().cached_commitments.len() == per_air[air_id].num_cached_mains()
+    }));
 
     let u_prism = stacked_reduction::verify_stacked_reduction_with::<SC, TS>(
         transcript,
         stacking_proof,
         layouts,
-        &need_rot_per_commit,
+        &rot_per_commit,
         l_skip,
         params.n_stack,
-        &proof.batch_constraint_proof.column_openings,
+        column_openings.unwrap_or(&proof.batch_constraint_proof.column_openings),
         r,
         omega_skip_pows,
         Some(&has_prep_per_trace),
@@ -337,14 +382,15 @@ pub(crate) fn verify_pcs_continuation<SC: StarkProtocolConfig, TS: FiatShamirTra
         commits.extend(&trace_vdata[air_id].as_ref().unwrap().cached_commitments);
     }
 
-    verify_whir::<SC, TS>(
-        transcript,
-        config,
-        whir_proof,
-        &stacking_proof.stacking_openings,
-        &commits,
-        &u_cube,
-    )?;
+    let openings = &stacking_proof.stacking_openings;
+    if let Some(fill) = fill {
+        whir::verify_whir_filled::<SC, TS>(transcript, config, whir_proof, openings, &commits, &u_cube, fill)?;
+        return Ok(());
+    }
+    let sampled = verify_whir_queries::<SC, TS>(transcript, config, whir_proof, openings, &commits, &u_cube)?;
+    if let Some(queries) = queries {
+        *queries = sampled;
+    }
 
     Ok(())
 }

@@ -1,7 +1,8 @@
 //! Approved anchor chains registry (docs/parent-anchoring.md 3.2; consensus data).
 //!
 //! One `AnchorChain` per approved external chain. A z0 seal must prove its work extends a recent,
-//! healthy, real tip of at least one active anchor chain of its proof family (`anchor`). The
+//! healthy, real tip of an active anchor chain of its proof family; an AuxPoW seal's parent is
+//! always such a chain (`anchor`). The
 //! registry is network data: it is fixed per network profile and changed only by a release with
 //! an activation height (adding a chain is a hard fork; deactivating one a soft fork).
 //!
@@ -213,7 +214,7 @@ impl AnchorChain {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnchorParams {
     pub chains: Vec<AnchorChain>,
-    /// From this z0 height every seal must carry at least one valid anchor of its family.
+    /// From this z0 height every seal must carry anchors of its family, all valid.
     /// Before it, anchors and relay headers are optional (but checked when present).
     pub required_from: u64,
     /// Dev only: QPoW seals are exempt from the anchor requirement.
@@ -273,6 +274,17 @@ impl AnchorParams {
             }
             if c.floor_target.is_zero() || c.floor_target.to_le_bytes().is_none() || c.max_headers_per_block == 0 {
                 return Err("anchoring: floor target and header cap must be set");
+            }
+            if c.freshness_n >= crate::relay::RELAY_WINDOW {
+                return Err("anchoring: freshness must be below the relay window");
+            }
+            let reads = match c.difficulty {
+                DifficultyRule::Retarget { interval, .. } => interval,
+                DifficultyRule::MultiShield { averaging_interval, .. } => averaging_interval.saturating_mul(5),
+                _ => 0,
+            };
+            if reads.saturating_add(crate::work::MEDIAN_WINDOW as u64) >= crate::relay::RELAY_LOOKBACK {
+                return Err("anchoring: the difficulty rule reads further back than the relay keeps");
             }
             if matches!(c.format, HeaderFormat::DgbMultiAlgo { odo_interval: 0 }) {
                 return Err("anchoring: DigiByte needs its Odo shapechange interval");

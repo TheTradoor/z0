@@ -19,8 +19,8 @@ use crate::{
     frame, hash_fields,
     input_view::input_view,
     params::{is_denomination_for, is_menu_term},
-    short_tag, statement_frame, StakeError, ACTIVATION_DELAY_EPOCHS, OPEN_TERM_EPOCHS, OPEN_UNLOCK_EPOCH,
-    STAKE_FORMAT_VERSION, UNLOCK_LAG_EPOCHS,
+    short_tag, statement_frame, StakeError, StakeParams, OPEN_TERM_EPOCHS, OPEN_UNLOCK_EPOCH,
+    STAKE_FORMAT_VERSION,
 };
 
 /// Version of the bond note opening.
@@ -292,11 +292,11 @@ impl BondNote {
         self.unlock_epoch == OPEN_UNLOCK_EPOCH
     }
     /// First epoch at which the exit relation accepts this fixed-term bond. An open-ended bond's
-    /// exit epoch is public (its unbond request's epoch + 1 + `UNLOCK_LAG_EPOCHS`, checked by the
+    /// exit epoch is public (its unbond request's epoch + 1 + the unlock lag, checked by the
     /// ledger), so this is an error for it.
-    pub fn exit_epoch(&self) -> Result<u64, StakeError> {
+    pub fn exit_epoch(&self, params: &StakeParams) -> Result<u64, StakeError> {
         self.unlock_epoch
-            .checked_add(UNLOCK_LAG_EPOCHS)
+            .checked_add(params.unlock_lag_epochs())
             .ok_or(StakeError::InvalidBondPolicy)
     }
     pub(crate) const fn owner_key_binding(&self) -> Digest64 {
@@ -351,9 +351,9 @@ pub struct BondCreateStatement {
 }
 
 impl BondCreateStatement {
-    pub fn activation_epoch(&self) -> Result<u64, StakeError> {
+    pub fn activation_epoch(&self, params: &StakeParams) -> Result<u64, StakeError> {
         self.creation_epoch
-            .checked_add(ACTIVATION_DELAY_EPOCHS)
+            .checked_add(params.activation_delay_epochs())
             .ok_or(StakeError::InvalidBondPolicy)
     }
 
@@ -363,12 +363,12 @@ impl BondCreateStatement {
     }
 
     /// `activation + term`, or [`OPEN_UNLOCK_EPOCH`] for an open-ended bond.
-    pub fn unlock_epoch(&self) -> Result<u64, StakeError> {
+    pub fn unlock_epoch(&self, params: &StakeParams) -> Result<u64, StakeError> {
         if self.is_open() {
-            self.activation_epoch()?;
+            self.activation_epoch(params)?;
             return Ok(OPEN_UNLOCK_EPOCH);
         }
-        self.activation_epoch()?
+        self.activation_epoch(params)?
             .checked_add(self.term_epochs)
             .ok_or(StakeError::InvalidBondPolicy)
     }
@@ -459,8 +459,18 @@ pub struct BondCreateContext<'a> {
     pub protocol_version: u32,
     pub validation_tag: [u8; 32],
     pub creation_epoch: u64,
+    /// The chain's relation parameters (activation delay).
+    pub params: StakeParams,
     pub accepted_anchors: &'a BTreeSet<Digest64>,
     pub spent_nullifiers: &'a BTreeSet<Digest64>,
+}
+
+/// The owner key binding an input note commits to, as a function of the input's public key.
+pub type OwnerBinding<'a> = &'a dyn Fn(&[u8]) -> Result<Digest64, StakeError>;
+
+/// `SHA3-512(pk)`, the binding of the v1-binding payment suites.
+pub fn v1_owner_binding(public_key: &[u8]) -> Result<Digest64, StakeError> {
+    Ok(key_binding(public_key)?)
 }
 
 /// Check one bond creation without changing any external set.
@@ -468,6 +478,18 @@ pub fn check_bond_creation(
     statement: &BondCreateStatement,
     witness: &BondCreateWitness,
     context: &BondCreateContext<'_>,
+) -> Result<(), StakeError> {
+    check_bond_creation_bound(statement, witness, context, &v1_owner_binding)
+}
+
+/// [`check_bond_creation`] with the inputs' owner key binding `owner_binding`: the one the
+/// chain's payment suite proves (the d2 binding under a `pa2-d2...` suite, which this crate
+/// cannot compute). The bond note itself keeps the v1 binding.
+pub fn check_bond_creation_bound(
+    statement: &BondCreateStatement,
+    witness: &BondCreateWitness,
+    context: &BondCreateContext<'_>,
+    owner_binding: OwnerBinding<'_>,
 ) -> Result<(), StakeError> {
     if statement.chain_id != context.chain_id {
         return Err(StakeError::ChainMismatch);
@@ -496,8 +518,8 @@ pub fn check_bond_creation(
     if !open && !is_menu_term(statement.term_epochs) {
         return Err(StakeError::TermNotInMenu);
     }
-    let activation_epoch = statement.activation_epoch()?;
-    let unlock_epoch = statement.unlock_epoch()?;
+    let activation_epoch = statement.activation_epoch(&context.params)?;
+    let unlock_epoch = statement.unlock_epoch(&context.params)?;
 
     let message = statement.authorization_message()?;
     let authorization_context = statement.authorization_context()?;
@@ -535,7 +557,7 @@ pub fn check_bond_creation(
         {
             return Err(StakeError::MembershipFailed);
         }
-        if key_binding(&input.owner_public_key)? != view.owner_key_binding {
+        if owner_binding(&input.owner_public_key)? != view.owner_key_binding {
             return Err(StakeError::OwnerKeyMismatch);
         }
         verify_authorization(
@@ -721,6 +743,8 @@ pub struct BondExitContext<'a> {
     pub protocol_version: u32,
     pub validation_tag: [u8; 32],
     pub exit_epoch: u64,
+    /// The chain's relation parameters (unlock lag).
+    pub params: StakeParams,
     pub accepted_anchors: &'a BTreeSet<Digest64>,
     pub spent_nullifiers: &'a BTreeSet<Digest64>,
     /// Exit tags of bonds whose stake secret equivocation evidence has revealed.
@@ -777,7 +801,7 @@ pub(crate) fn check_bond_exit_for(
     // A fixed-term bond: `unlock + U` from its hidden policy. An open-ended bond: the ledger
     // checks the exit epoch against its public record of the bond's unbond request (by the exit
     // tag), so the relation has nothing to compare.
-    if !open && statement.exit_epoch < bond.exit_epoch()? {
+    if !open && statement.exit_epoch < bond.exit_epoch(&context.params)? {
         return Err(StakeError::ExitBeforeUnlock);
     }
     if bond.nullifier(&witness.nullifier_secret)? != statement.bond_nullifier {

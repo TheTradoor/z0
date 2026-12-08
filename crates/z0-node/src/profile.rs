@@ -5,7 +5,7 @@
 //! | | consensus values from | emission | blocks | anchoring | proof suites |
 //! |---|---|---|---|---|---|
 //! | `Main` (`z0-main`) | `genesis.json`, written by `z0d genesis --network main` and checked against the profile at every start | v2 | 30 s, 90 s per family | DigiByte, Dogecoin and Quantus required from genesis | PA2 / SA2 only: the PA2-MAIN / SA2-MAIN packages, pinned in [`rules`] |
-//! | `Test` (`z0-test`) | `genesis.json` (`z0d genesis --network test`), same check | v2 | same | same | same |
+//! | `Test` (`z0-test`) | `genesis.json` (`z0d genesis --network test`), same check | v2, rewards mature in a day | same | same | the PA2-TEST / SA2-TEST packages, pinned in [`rules`] |
 //! | `Dev` | `network.json` (created with dev defaults on first start, or written by the devnet kit) | dev | 60 s | optional | anything |
 //! | `Dev` with mainnet rules | `network.json` with a `profile` block (`z0d genesis --network dev`) | v2 | 30 s, 90 s per family | required from genesis | PA2 / SA2 only: the PA2-MAIN / SA2-MAIN packages, pinned in [`rules`] |
 //!
@@ -14,6 +14,9 @@
 //! [`rules::REGISTRY`]); its reward recipients are version 3 capabilities and its key packages
 //! the note version 3 ones. A dev network with dev rules keeps note version 2 unless its
 //! network.json says otherwise.
+//!
+//! **Test** runs main's rules with a one-day reward maturity, one-epoch staking activation and
+//! unbond lag (`EmissionParams::test`), and its own key packages for that maturity.
 //!
 //! **Main** is the default network. Its genesis values (launch reserve, founders, development
 //! fund, genesis time, initial targets, anchor checkpoints, suite key pins) are chosen once by
@@ -46,7 +49,7 @@ use serde::{Deserialize, Serialize};
 use z0_ledger::finality::FinalityParams;
 use z0_ledger::z0_core::EmissionParams;
 
-use crate::anchoring::{approved_registry, ID_DGB, ID_DOGE, ID_QTC};
+use crate::anchoring::{approved_registry, ID_DGB, ID_DOGE, ID_LTC, ID_QTC};
 use crate::params::{FinalityPins, NetworkParams};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,8 +180,16 @@ pub fn dev_option(params: &NetworkParams, name: &str) -> bool {
 
 /// Mainnet-rules consensus values that are not genesis values.
 pub mod rules {
-    /// Depth finality during the bootstrap, then checkpoints.
-    pub const FINALITY_DEPTH: u64 = 60;
+    /// Depth of the anchor rule and of the reorg alarm: 20 blocks, 10 minutes at 30 s. Not
+    /// finality: only a final stake checkpoint is.
+    pub const FINALITY_DEPTH: u64 = 20;
+    /// A stake checkpoint every 5 blocks: a block is final 6 to 10 blocks after it.
+    pub const CHECKPOINT_INTERVAL: u64 = 5;
+    /// Checkpoints are justified only while a tenth of the issued supply is eligible stake
+    /// (main and test).
+    pub const MIN_STAKE_SHARE: [u64; 2] = [1, 10];
+    /// ... and only while at least this many bonds are eligible.
+    pub const MIN_STAKE_BONDS: u64 = 16;
     /// Payment reference window: 4 hours at 30 s.
     pub const PAYMENT_WINDOW: u64 = 480;
     /// Anchor window: 12 hours at 30 s; covers depth + payment window + proving time.
@@ -186,24 +197,32 @@ pub mod rules {
     /// Session-key period without the compressed PQ+ZK stake suite (finality-design "S2a as
     /// built"): 360 blocks.
     pub const KEY_PERIOD_BLOCKS: u64 = 360;
-    /// Default initial targets of `z0d genesis` (2^bits); set them from measured hashrate.
+    /// Default initial targets of `z0d genesis` on dev networks (2^bits).
     pub const DEFAULT_TARGET_BITS: u32 = 236;
+    /// Launch hashrate per family in H/s (sha256d, qpow, scrypt): four times the rate measured on
+    /// the test network in December 2026 (26 TH/s, about 175 MH/s, 281 MH/s). Main and test
+    /// genesis set each family's first target from it (one block per 90 s at that rate);
+    /// `z0d genesis --initial-hashrate` overrides a family.
+    pub const LAUNCH_HASHRATE: [f64; 3] = [104e12, 700e6, 1.124e9];
     /// Display names of founder 1 and founder 2 on main and test (block explorer).
     pub const FOUNDER_NAMES: [&str; 2] = ["Th0rigin", "Trunov"];
     /// Each family's block time with all three mining: 30 s blocks x 3 families.
     pub const FAMILY_SPACING_SECONDS: u64 = 90;
-    /// ASERT half-life: 6 hours (`z0_mining::work::MAINNET_HALF_LIFE`).
+    /// ASERT half-life: 10 minutes (`z0_mining::work::MAINNET_HALF_LIFE`).
     pub const ASERT_HALF_LIFE: u64 = z0_mining::work::MAINNET_HALF_LIFE;
-    /// Header times at most 15 minutes ahead of local UTC (`z0_mining::work::MAINNET_FUTURE_LIMIT`).
+    /// Header times at most 5 minutes ahead of local UTC (`z0_mining::work::MAINNET_FUTURE_LIMIT`).
     pub const FUTURE_LIMIT: u64 = z0_mining::work::MAINNET_FUTURE_LIMIT;
+    /// Blocks of one family at least 45 s apart by header time with all three mining
+    /// (`z0_mining::work::MAINNET_FAMILY_MIN_SPACING`).
+    pub const FAMILY_MIN_SPACING: u64 = z0_mining::work::MAINNET_FAMILY_MIN_SPACING;
     /// The payment suite of mainnet rules: the dedicated payment circuit (payment-air, PA2) with
     /// zero-knowledge proofs and the d2 owner-key binding. `pa2-v1-pqzk` is the fallback if the
-    /// d2 binding is not signed off (cryptographer gate D2): change this kind and the package.
+    /// d2 binding is withdrawn (`crypto-review.md` D2): change this kind and the package.
     /// Suite id 1 is the OpenVM verifier of dev builds; it is never registered here.
     pub const PAYMENT_SUITE: (u16, &str) = (2, "pa2-d2-pqzk");
-    /// Consensus block byte limit (encoded block body). 32 MiB: half the p2p message limit
-    /// (`p2p::MAX_MESSAGE`, 64 MiB), so a full block always propagates. It holds one
-    /// uncompressed PQZK payment proof (20-26 MB) or about eight compressed ones (3.4-3.8 MB).
+    /// Consensus block byte limit (encoded block body). 32 MiB: the p2p message cap of main and
+    /// test is this plus 16 MiB (`p2p::message_cap`), so a full block always propagates. It holds 12 to 17
+    /// payment proofs of the launch format (1.9 to 2.8 MB each).
     pub const MAX_BLOCK_BYTES: usize = 32 << 20;
     /// Largest proof per suite in bytes (payment suite 2 and stake suite 2): above the measured
     /// PQZK sizes, below the block limit. Lower these once compression (M5) is the shipped form.
@@ -224,6 +243,20 @@ pub mod rules {
     pub const NOTE_VERSION: u16 = z0_relation::TAGGED_NOTE_VERSION;
     /// Registry burn per registration: 0.01 Z0 (docs/short-addresses.md, Q3).
     pub const REGISTRY_BURN: u64 = z0_ledger::z0_core::ATOMIC_UNITS_PER_Z0 / 100;
+    /// Fee floor of payments under mainnet rules: 0.001 Z0 per payment and 0.001 Z0 per input
+    /// and per output, burned (`z0_ledger::FeeFloor`), from genesis. Provisional numbers.
+    pub const FEE_FLOOR: z0_ledger::FeeFloor = z0_ledger::FeeFloor { base: 100_000, per_item: 100_000 };
+    /// [`FEE_FLOOR`] as network.json carries it.
+    pub const FEE_FLOOR_PINS: crate::params::FeeFloorPins = crate::params::FeeFloorPins { base: FEE_FLOOR.base, per_item: FEE_FLOOR.per_item };
+    /// Reward accounts under mainnet rules (`z0_ledger::accounts`), from genesis: a credit is
+    /// claimable after the profile's reward maturity (20,160 blocks on main, 2,880 on test).
+    pub const fn reward_accounts(emission: &super::EmissionParams) -> z0_ledger::accounts::RewardAccountParams {
+        z0_ledger::accounts::RewardAccountParams { maturity_blocks: emission.reward_maturity_blocks }
+    }
+    /// [`reward_accounts`] as genesis.json carries it.
+    pub const fn reward_account_pins(emission: &super::EmissionParams) -> crate::params::RewardAccountPins {
+        crate::params::RewardAccountPins { maturity_blocks: reward_accounts(emission).maturity_blocks }
+    }
     /// The address registry of mainnet rules (docs/short-addresses.md): open from genesis,
     /// [`REGISTRY_BURN`] burned per registered capability, at most 32 registrations per block.
     pub const REGISTRY: crate::params::RegistryPins = crate::params::RegistryPins { activation_height: 0, burn: REGISTRY_BURN, max_per_block: z0_ledger::MAX_BLOCK_REGISTRATIONS as u32 };
@@ -243,42 +276,72 @@ pub mod rules {
         pub manifest_sha3_512: &'static str,
     }
 
-    // The mainnet suite packages of main and test: the ONLY place their pins are written (a
-    // re-export, for example after a rename of the circuit domain strings, changes these lines).
+    // The suite packages of main and test: the ONLY place their pins are written (a re-export,
+    // for example after a rename of the circuit domain strings, changes these lines;
+    // scripts/repin-pa2.sh and scripts/repin-sa2.sh write them).
     /// PA2-MAIN: payment-air PA2 circuits for note version 3 (418-byte openings with the
     /// subaddress tag) in the d2 key mode with the zero-knowledge engine (kind `pa2-d2-pqzk`,
-    /// params `fork-pq128-zk-m5pre`), reward maturity 20,160 (manifest `maturity 20160`, `note 3`),
+    /// params `fork-pq128-zk-m5pre-k2-list4`), reward maturity 20,160 (manifest `maturity 20160`, `note 3`),
     /// shapes 1x1 1x2 2x1 2x2 3x2 4x2 6x2 8x2. Export (payment-air `pqzk/` build): `export_keys d2
     /// <dir> --maturity 20160 --note 3 <shapes>`.
+    #[cfg(not(feature = "one-day"))]
     pub const PA2_MAIN: SuitePackage = SuitePackage {
         name: "PA2-MAIN",
         keys: "payment-suites/pa2-main",
-        manifest_sha3_512: "e12c6bed55027679d32a18e421bd0e8c8e3918ad5593f3c0db3d54f12b0e258209bcf75f4325198b02ee7606de77f5e13f4fad00274321b979a98efa9b0d4082",
+        manifest_sha3_512: "cfd0fffd44e4d2f136d1d36201a1200897271910459dccfad99b6615a25bd8836b605fa63c55a5dc7a9d7809f0c933033102426b1f251b49af09331e66eb8b30",
     };
     /// SA2-MAIN: stake-air keys with the zero-knowledge engine (kind `sa2-pqzk`) for note version
     /// 3 with relation parameters 2880 / 20,160 and the d2 owner binding of bond inputs (manifest
-    /// `params 2880 20160 3`, `binding d2`), programs attest, exit, create1, create2. Export
+    /// `params 2880 20160 3`, `binding d2`), programs attest, exit, create1, create2, unbond. Export
     /// (stake-air `pqzk/` build): `export_keys --params 2880,20160 --note 3 --d2` with the
-    /// version 3 fixtures (`bench/fixtures/note3/{exit,d2-create1,d2-create2}.bin`).
+    /// version 3 fixtures (`bench/fixtures/note3/{attest,exit,d2-create1,d2-create2,unbond}.bin`).
+    #[cfg(not(feature = "one-day"))]
     pub const SA2_MAIN: SuitePackage = SuitePackage {
         name: "SA2-MAIN",
         keys: "stake-suites/sa2-main",
-        manifest_sha3_512: "ae9c1564c8ea56ae6cf5ed1dc1f317775bccd5b49fbb03a61caa6d956538da713a8ff044b4cf1d32e311922bf69e53f0cfbdf48c36a9562fa4bcb37d3b036b8b",
+        manifest_sha3_512: "8fcec3fa9ddf7405830c09839090ad1c9b5f8e53771babb88ce1c8b6e55cc9ffab57213a4ca009cc63e9fc602d1f4087b3ad74db5d2e32b1238b2040e259a9c5",
     };
+    /// PA2-TEST: the PA2-MAIN circuits and shapes with test's reward maturity 2,880 (manifest
+    /// `maturity 2880`, `note 3`). Export: `export_keys d2 <dir> --maturity 2880 --note 3 <shapes>`.
+    pub const PA2_TEST: SuitePackage = SuitePackage {
+        name: "PA2-TEST",
+        keys: "payment-suites/pa2-test",
+        manifest_sha3_512: "13edc05d2aa7e2a273176bfccb3b329d36c920d7af585e359a0118831eb401709121dc60739fa737b2dc2dc5d62213150acd71257d3afa54b9040272975c9f2c",
+    };
+    /// SA2-TEST: the SA2-MAIN programs with test's relation parameters 2880 / 2,880 (manifest
+    /// `params 2880 2880 3`, `binding d2`). Export: `export_keys --params 2880,2880 --note 3 --d2`
+    /// with the SA2-MAIN fixtures.
+    pub const SA2_TEST: SuitePackage = SuitePackage {
+        name: "SA2-TEST",
+        keys: "stake-suites/sa2-test",
+        manifest_sha3_512: "91a5416812957cd6fdab03beae67a78605927cd72ff46c9a8095b11d27eb0fd4c1bfb48a4908e8954ee6dfa3d3c65b199961ea0d04d666dcdf3cf5de05f2f3eb",
+    };
+    /// One-day build: main takes the PA2-TEST and SA2-TEST packages under the main names.
+    #[cfg(feature = "one-day")]
+    pub const PA2_MAIN: SuitePackage = SuitePackage { name: "PA2-MAIN", keys: "payment-suites/pa2-main", manifest_sha3_512: PA2_TEST.manifest_sha3_512 };
+    #[cfg(feature = "one-day")]
+    pub const SA2_MAIN: SuitePackage = SuitePackage { name: "SA2-MAIN", keys: "stake-suites/sa2-main", manifest_sha3_512: SA2_TEST.manifest_sha3_512 };
 
     /// What is not final about the proofs of this build. Printed by z0d at start.
     pub const PROOF_NOTICE: &str =
-        "proofs are zero-knowledge, PQ128 (fork-pq128-zk-m5pre), uncompressed (about 4 to 9 MB each) until proof compression ships";
+        "proofs are zero-knowledge, PQ128 (fork-pq128-zk-m5pre-k2-list4) under the list-decoding bound of BCHKS25, not yet refereed, about 117 bits under refereed bounds, 1.4 to 2.8 MB each, not aggregated";
 }
 
-/// The payment and stake suite pins of main and test: suite 2 from genesis with the PA2-MAIN and
-/// SA2-MAIN packages ([`rules::PA2_MAIN`], [`rules::SA2_MAIN`]). `keys` are the default key
-/// directories (operator-local; network.json may move them). `None` for other profiles.
-pub fn main_suites(profile: Profile) -> Option<(crate::params::PaymentSuitePins, crate::stake_suites::StakeSuitePins)> {
-    if !matches!(profile, Profile::Main | Profile::Test) {
-        return None;
+/// The pinned payment and stake packages of main ([`rules::PA2_MAIN`], [`rules::SA2_MAIN`]) and
+/// of test ([`rules::PA2_TEST`], [`rules::SA2_TEST`]). `None` for dev networks.
+pub fn suite_packages(profile: Profile) -> Option<(rules::SuitePackage, rules::SuitePackage)> {
+    match profile {
+        Profile::Main => Some((rules::PA2_MAIN, rules::SA2_MAIN)),
+        Profile::Test => Some((rules::PA2_TEST, rules::SA2_TEST)),
+        Profile::Dev => None,
     }
-    let (pa, sa) = (rules::PA2_MAIN, rules::SA2_MAIN);
+}
+
+/// The payment and stake suite pins of main and test: suite 2 from genesis with the profile's
+/// packages ([`suite_packages`]). `keys` are the default key directories (operator-local;
+/// genesis.json may move them). `None` for other profiles.
+pub fn main_suites(profile: Profile) -> Option<(crate::params::PaymentSuitePins, crate::stake_suites::StakeSuitePins)> {
+    let (pa, sa) = suite_packages(profile)?;
     Some((
         crate::params::PaymentSuitePins {
             suite: rules::PAYMENT_SUITE.0,
@@ -305,26 +368,30 @@ pub fn main_suites(profile: Profile) -> Option<(crate::params::PaymentSuitePins,
     ))
 }
 
-/// Checkpoint finality (K = 360, N = 10, 2/3).
+/// Checkpoint finality (K = 360, N = 5, 2/3).
 ///
-/// * Main and test: from the first epoch in which a bond made from matured mined coins can vote
-///   (maturity, then the bond's activation delay), rounded up to an epoch boundary and N:
-///   28,800 on main.
-/// * Dev with mainnet rules: from the earliest boundary the rules allow (the first positive
-///   epoch boundary, 2,880), so finality can be exercised within days: the unlocked premine
-///   (an ordinary origin) can be bonded at once, and bonds vote from their activation epoch
-///   (2 epochs later). Until bonds register, finality stays on the depth rule.
+/// The rules apply from the first epoch boundary the rules allow (2,880 on main and test) on
+/// every profile, with no later start height. On main and test a key period justifies a
+/// checkpoint only when its registration epoch has the stake floor: eligible stake of at least
+/// a tenth of the issued supply and at least [`rules::MIN_STAKE_BONDS`] bonds. Until then, and
+/// whenever the stake drops below the floor, the chain runs on most work alone. The rule does not
+/// depend on the reward maturity: bonds of launch reserve coins count as soon as they are
+/// active, bonds of mined coins once those mature.
+///
+/// Bond forfeiture (`bond_forfeit`) is off on every profile: registrations stay unlinkable and
+/// a proven double or surround vote ejects the session key only. The bond keeps its coins and
+/// registers a new key for the next period.
 pub fn finality(profile: Profile, emission: &EmissionParams) -> FinalityPins {
     let epoch = emission.staking_epoch_blocks;
-    let step = lcm(lcm(epoch, z0_ledger::stake::EPOCH_BLOCKS), 10);
-    let earliest = match profile {
-        Profile::Dev => step,
-        _ => emission.reward_maturity_blocks + (z0_stake::ACTIVATION_DELAY_EPOCHS + 1) * epoch,
-    };
-    let activation = earliest.div_ceil(step) * step;
-    let mut p = FinalityParams::dev(activation);
+    let step = lcm(lcm(epoch, z0_ledger::stake::EPOCH_BLOCKS), rules::CHECKPOINT_INTERVAL);
+    let mut p = FinalityParams::dev(lcm(step, rules::KEY_PERIOD_BLOCKS));
+    p.checkpoint_interval = rules::CHECKPOINT_INTERVAL;
     p.key_period_blocks = rules::KEY_PERIOD_BLOCKS;
     p.registration_lead_periods = z0_ledger::finality::default_registration_lead_for(rules::KEY_PERIOD_BLOCKS, epoch);
+    if profile != Profile::Dev {
+        [p.stake_floor_numerator, p.stake_floor_denominator] = rules::MIN_STAKE_SHARE;
+        p.stake_floor_bonds = rules::MIN_STAKE_BONDS;
+    }
     FinalityPins::from(p)
 }
 
@@ -414,6 +481,14 @@ pub fn check(params: &NetworkParams) -> Result<Vec<String>, String> {
     if params.registry != Some(rules::REGISTRY) {
         return fail(format!("registry must be the profile's: {}", serde_json::to_string(&rules::REGISTRY).unwrap_or_default()));
     }
+    // The fee floor and reward accounts: the profile's on main and test, any or none on dev.
+    if !dev && params.fee_floor != Some(rules::FEE_FLOOR_PINS) {
+        return fail(format!("fee_floor must be the profile's: {}", serde_json::to_string(&rules::FEE_FLOOR_PINS).unwrap_or_default()));
+    }
+    let accounts = rules::reward_account_pins(emission(params));
+    if !dev && params.reward_accounts != Some(accounts) {
+        return fail(format!("reward_accounts must be the profile's: {}", serde_json::to_string(&accounts).unwrap_or_default()));
+    }
     // Capabilities (development, premine, founders) for this chain, of its note version.
     let development = params.development_capability_bytes()?;
     let Some((reserve, founders)) = params.v2_capabilities()? else {
@@ -433,8 +508,8 @@ pub fn check(params: &NetworkParams) -> Result<Vec<String>, String> {
             }
         }
     }
-    // Work: three families, 30 s, the profile's merged-mining id, the 6 h ASERT half-life and
-    // the 15 min future limit.
+    // Work: three families, 30 s, the profile's merged-mining id, the 1 h ASERT half-life, the
+    // 5 min future limit and the 30 s family minimum spacing.
     if params.scrypt_target_bits.is_none() {
         return fail("three proof families (sha256d, qpow, scrypt) are required".into());
     }
@@ -443,6 +518,9 @@ pub fn check(params: &NetworkParams) -> Result<Vec<String>, String> {
     }
     if !dev && params.future_limit != Some(rules::FUTURE_LIMIT) {
         return fail(format!("future_limit must be {}", rules::FUTURE_LIMIT));
+    }
+    if !dev && params.family_min_spacing != Some(rules::FAMILY_MIN_SPACING) {
+        return fail(format!("family_min_spacing must be {}", rules::FAMILY_MIN_SPACING));
     }
     if !dev && params.quantus_rewards_preimage.as_deref() != Some(crate::anchoring::QTC_TREASURY_INNER_HASH) {
         return fail(format!("quantus_rewards_preimage must be the treasury inner hash {}", crate::anchoring::QTC_TREASURY_INNER_HASH));
@@ -455,7 +533,7 @@ pub fn check(params: &NetworkParams) -> Result<Vec<String>, String> {
     // Initial targets: main and test start from the measured hashrate of each family, never
     // from the 2^bits default.
     if !dev && params.initial_targets.is_none() {
-        return fail("initial_targets is required: a launch input, `z0d genesis --initial-hashrate sha256d=H/s --initial-hashrate scrypt=H/s --initial-hashrate qpow=H/s`".into());
+        return fail("initial_targets is required: `z0d genesis` writes them from rules::LAUNCH_HASHRATE or --initial-hashrate".into());
     }
     if let Some(t) = &params.initial_targets {
         if t.scrypt.is_none() {
@@ -557,21 +635,32 @@ pub fn check(params: &NetworkParams) -> Result<Vec<String>, String> {
     if !dev_option(params, "regtest-parents") {
         let approved = crate::anchoring::AnchoringPins { required_from: 0, dev_qpow_unanchored: true, chains: approved_registry(0) }.params(true)?;
         let ids: Vec<u8> = a.chains.iter().map(|c| c.id).collect();
-        if ids.len() != 3 || ![ID_DGB, ID_DOGE, ID_QTC].iter().all(|i| ids.contains(i)) {
-            return fail("anchoring must list exactly DigiByte (1), Dogecoin (2) and Quantus (3) (mainnet-plan 2.2)".into());
+        let want = [ID_DGB, ID_DOGE, ID_QTC, ID_LTC];
+        if ids.len() != want.len() || !want.iter().all(|i| ids.contains(i)) {
+            return fail("anchoring must list exactly DigiByte (1), Dogecoin (2), Quantus (3) and Litecoin (4) (mainnet-plan 2.2)".into());
         }
-        for id in [ID_DGB, ID_DOGE, ID_QTC] {
+        for id in want {
             let (have, want) = (registry.chain(id).expect("listed"), approved.chain(id).expect("approved"));
             if have.treasury.script != want.treasury.script || have.families != want.families || have.activation != 0 {
                 return fail(format!("anchor chain {id}: treasury, families and activation must be the approved ones (mainnet-plan 2.2)"));
+            }
+            // Main and test: the parent chain's own consensus rules as well.
+            if !dev
+                && (have.format != want.format
+                    || have.difficulty != want.difficulty
+                    || have.positions != want.positions
+                    || have.bip34 != want.bip34
+                    || have.treasury.subsidy != want.treasury.subsidy)
+            {
+                return fail(format!("anchor chain {id}: header format, difficulty rule, positions, bip34 and subsidy must be the approved ones"));
             }
         }
     }
     Ok(notices)
 }
 
-/// Main and test: the suite key packages must be the ones this build pins ([`rules::PA2_MAIN`],
-/// [`rules::SA2_MAIN`], by the SHA3-512 of their `manifest.txt`). A dev network with mainnet
+/// Main and test: the suite key packages must be the ones this build pins for the profile
+/// ([`suite_packages`], by the SHA3-512 of their `manifest.txt`). A dev network with mainnet
 /// rules pins its own keys. Run by `z0d genesis` and at every start, after [`check`] (apart
 /// from it, so the profile rules can be tested with stand-in key directories).
 pub fn check_packages(params: &NetworkParams) -> Result<(), String> {
@@ -615,7 +704,7 @@ pub struct GenesisOptions {
     pub initial_hashrate: [Option<f64>; 3],
     /// PA2 key directory (its `manifest.txt` is pinned by SHA3-512).
     pub pa2_keys: Option<String>,
-    /// SA2 key directory (the `sa2-main` package on mainnet rules).
+    /// SA2 key directory (`sa2-main` on main and dev with mainnet rules, `sa2-test` on test).
     pub sa2_keys: Option<String>,
     /// Anchoring pins. Main and test: the approved registry with each chain's checkpoint.
     pub anchoring: Option<crate::anchoring::AnchoringPins>,
@@ -678,8 +767,15 @@ fn capability_of_version(cap: &[u8], chain_id: [u8; 32], note_version: u16) -> R
     let c = z0_relation::RecipientCapability::from_bytes(cap, chain_id).map_err(|e| format!("not a capability for this chain: {e:?}"))?;
     let want = if note_version == z0_relation::TAGGED_NOTE_VERSION { z0_relation::TAGGED_CAPABILITY_VERSION } else { z0_relation::RECIPIENT_CAPABILITY_VERSION };
     if c.version() != want {
+        let flags = match note_version {
+            z0_relation::TAGGED_NOTE_VERSION => format!(
+                "--note-version {note_version} --binding-prover <pa2-prover> --binding-kind <the payment suite kind of getpaymentsuites, {} on main and test>",
+                rules::PAYMENT_SUITE.1
+            ),
+            _ => format!("--note-version {note_version}"),
+        };
         return Err(format!(
-            "a version {} capability; this network has note version {note_version} and pays version {want} capabilities only (create the wallet with --note-version {note_version})",
+            "a version {} capability; this network has note version {note_version} and pays version {want} capabilities only (create the wallet with {flags})",
             c.version()
         ));
     }
@@ -705,6 +801,11 @@ fn genesis_payment_kind(o: &GenesisOptions) -> (&'static str, &'static str) {
     } else {
         (rules::PAYMENT_SUITE.1, rules::PARAMS_ID)
     }
+}
+
+/// The package directory name of a default key path (`pa2-test` of `payment-suites/pa2-test`).
+fn key_dir(keys: &str) -> &str {
+    keys.rsplit('/').next().unwrap_or(keys)
 }
 
 fn manifest_pin(dir: &str) -> Result<String, String> {
@@ -739,9 +840,6 @@ pub fn genesis_params(profile: Profile, o: &GenesisOptions) -> Result<NetworkPar
             ("--anchoring", o.anchoring.is_none()),
             ("--governance-key", o.governance_keys.is_empty()),
             ("--aux-treasury", o.aux_treasury.is_none()),
-            ("--initial-hashrate sha256d", o.initial_hashrate[0].is_none()),
-            ("--initial-hashrate qpow", o.initial_hashrate[1].is_none()),
-            ("--initial-hashrate scrypt", o.initial_hashrate[2].is_none()),
         ]
         .iter()
         .filter_map(|(k, m)| m.then_some(*k))
@@ -759,13 +857,14 @@ pub fn genesis_params(profile: Profile, o: &GenesisOptions) -> Result<NetworkPar
     (p.sha256d_target_bits, p.qpow_target_bits, p.scrypt_target_bits) = (bits, bits, Some(bits));
     if !dev {
         (p.asert_half_life, p.future_limit) = (Some(rules::ASERT_HALF_LIFE), Some(rules::FUTURE_LIMIT));
+        p.family_min_spacing = Some(rules::FAMILY_MIN_SPACING);
         p.quantus_rewards_preimage = Some(crate::anchoring::QTC_TREASURY_INNER_HASH.into());
     }
     p.aux_treasury_script = o.aux_treasury.as_deref().map(aux_treasury_hex).transpose()?;
-    if o.initial_hashrate.iter().any(Option::is_some) {
+    if !dev || o.initial_hashrate.iter().any(Option::is_some) {
         let spacing = rules::FAMILY_SPACING_SECONDS;
         let t = |i: usize| -> Result<String, String> {
-            match o.initial_hashrate[i] {
+            match o.initial_hashrate[i].or((!dev).then_some(rules::LAUNCH_HASHRATE[i])) {
                 Some(h) => Ok(crate::params::target_for_hashrate(h, spacing)?.to_be_hex()[16..].to_string()),
                 None => Ok(z0_mining::U320::pow2(bits).to_be_hex()[16..].to_string()),
             }
@@ -775,6 +874,7 @@ pub fn genesis_params(profile: Profile, o: &GenesisOptions) -> Result<NetworkPar
     p.aux_chain_id = profile.aux_chain_id();
     (p.anchor_window, p.payment_window, p.finality_depth) = (rules::ANCHOR_WINDOW, rules::PAYMENT_WINDOW, Some(rules::FINALITY_DEPTH));
     (p.note_version, p.registry) = (Some(rules::NOTE_VERSION), Some(rules::REGISTRY));
+    p.fee_floor = Some(rules::FEE_FLOOR_PINS);
     let chain_id = p.chain().chain_id;
     let dev_cap = |label: &str| hex::encode(crate::params::dev_capability_for(chain_id, label, rules::NOTE_VERSION));
     p.development_capability = match &o.development {
@@ -793,12 +893,14 @@ pub fn genesis_params(profile: Profile, o: &GenesisOptions) -> Result<NetworkPar
         founders: [founder(0)?, founder(1)?],
         dev_options: o.dev_options.clone(),
     });
+    p.reward_accounts = Some(rules::reward_account_pins(p.emission()));
     p.finality = Some(finality(profile, p.emission()));
+    let (pa2, sa2) = suite_packages(profile).unwrap_or((rules::PA2_MAIN, rules::SA2_MAIN));
     p.governance = Some(governance(dev, o)?);
     if let Some(dir) = &o.pa2_keys {
         // The payment keys' manifest must be for this profile's reward maturity and note version
-        // (`pa2-main`: a first line `maturity 20160`, then `note 3`; no maturity line = the dev's
-        // 10,080, no note line = version 2), as z0d checks at start.
+        // (`pa2-main`: a first line `maturity 20160`, then `note 3`; `pa2-test`: `maturity 2880`;
+        // no maturity line = the dev's 10,080, no note line = version 2), as z0d checks at start.
         let want = p.emission().reward_maturity_blocks;
         let text = std::fs::read_to_string(std::path::Path::new(dir).join("manifest.txt")).map_err(|e| format!("{dir}/manifest.txt: {e}"))?;
         let mut lines = text.lines().peekable();
@@ -811,7 +913,7 @@ pub fn genesis_params(profile: Profile, o: &GenesisOptions) -> Result<NetworkPar
             }
         };
         if got != want {
-            return Err(format!("--pa2-keys {dir}: the manifest is for reward maturity {got}, this network needs {want} (use the pa2-main key package)"));
+            return Err(format!("--pa2-keys {dir}: the manifest is for reward maturity {got}, this network needs {want} (use the {} key package)", key_dir(pa2.keys)));
         }
         let note = match lines.peek().and_then(|l| l.strip_prefix("note ")) {
             None => z0_relation::RECIPIENT_NOTE_VERSION,
@@ -819,15 +921,16 @@ pub fn genesis_params(profile: Profile, o: &GenesisOptions) -> Result<NetworkPar
         };
         if note != p.note_version() {
             return Err(format!(
-                "--pa2-keys {dir}: the manifest is for note version {note}, this network has note version {} (use the pa2-main key package of note version {})",
+                "--pa2-keys {dir}: the manifest is for note version {note}, this network has note version {} (use the {} key package of note version {})",
                 p.note_version(),
+                key_dir(pa2.keys),
                 p.note_version()
             ));
         }
         let (kind, params_id) = genesis_payment_kind(o);
         p.payment_suites = vec![crate::params::PaymentSuitePins {
             suite: rules::PAYMENT_SUITE.0,
-            name: if got == z0_stake::StakeParams::DEV.reward_maturity_blocks { "PA2-DEV".into() } else { rules::PA2_MAIN.name.into() },
+            name: if got == z0_stake::StakeParams::DEV.reward_maturity_blocks { "PA2-DEV".into() } else { pa2.name.into() },
             kind: kind.into(),
             protocol_version: None,
             activation_height: 0,
@@ -839,8 +942,8 @@ pub fn genesis_params(profile: Profile, o: &GenesisOptions) -> Result<NetworkPar
     }
     if let Some(dir) = &o.sa2_keys {
         // The stake keys' manifest must name this profile's relation parameters (`sa2-main`:
-        // a first line `params 2880 20160`, with ` 3` after it for note version 3; no line =
-        // the dev values 1440 / 10,080 with note version 2).
+        // a first line `params 2880 20160`, `sa2-test`: `params 2880 2880`, with ` 3` after it for
+        // note version 3; no line = the dev values 1440 / 10,080 with note version 2).
         let want = z0_stake::StakeParams::from_emission(p.emission()).with_note_version(p.note_version());
         let text = std::fs::read_to_string(std::path::Path::new(dir).join("manifest.txt")).map_err(|e| format!("{dir}/manifest.txt: {e}"))?;
         let line = text.lines().next().and_then(|l| l.strip_prefix("params ")).map(str::to_string);
@@ -857,8 +960,14 @@ pub fn genesis_params(profile: Profile, o: &GenesisOptions) -> Result<NetworkPar
         };
         if got != want {
             return Err(format!(
-                "--sa2-keys {dir}: the manifest is for epoch {} / maturity {} / note version {}, this network needs {} / {} / {} (use the sa2-main key package)",
-                got.epoch_blocks, got.reward_maturity_blocks, got.note_version, want.epoch_blocks, want.reward_maturity_blocks, want.note_version
+                "--sa2-keys {dir}: the manifest is for epoch {} / maturity {} / note version {}, this network needs {} / {} / {} (use the {} key package)",
+                got.epoch_blocks,
+                got.reward_maturity_blocks,
+                got.note_version,
+                want.epoch_blocks,
+                want.reward_maturity_blocks,
+                want.note_version,
+                key_dir(sa2.keys)
             ));
         }
         let upstream = o.dev_options.iter().any(|s| s == "upstream-suites");
@@ -866,7 +975,7 @@ pub fn genesis_params(profile: Profile, o: &GenesisOptions) -> Result<NetworkPar
             if upstream { (rules::UPSTREAM_STAKE_KIND, crate::params::UPSTREAM_PARAMS_ID) } else { (rules::STAKE_SUITE.1, rules::PARAMS_ID) };
         p.stake_suites = vec![crate::stake_suites::StakeSuitePins {
             suite: rules::STAKE_SUITE.0,
-            name: if got == z0_stake::StakeParams::DEV { "SA2-DEV".into() } else { rules::SA2_MAIN.name.into() },
+            name: if got == z0_stake::StakeParams::DEV { "SA2-DEV".into() } else { sa2.name.into() },
             kind: kind.into(),
             protocol_version: None,
             activation_height: 0,

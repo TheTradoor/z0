@@ -3,7 +3,7 @@
 //!
 //! A request mined in epoch `E` ends the bond at the boundary `E + 1`: from then on it cannot
 //! attest or register (its end tag joins the ended set of every later epoch's context), its size
-//! leaves `W_elig`, and its exit opens at `E + 1 + UNLOCK_LAG_EPOCHS`. The ledger keeps the public
+//! leaves `W_elig`, and its exit opens at `E + 1` + the unlock lag. The ledger keeps the public
 //! record (end tag, size, epoch); nothing else about the bond is shown.
 //!
 //! Public: the note-tree anchor, the end tag `H("z0.stake.exit-tag.v1", chain, k)` (the exit tag
@@ -19,7 +19,7 @@ use z0_core::Amount;
 use z0_crypto::{verify_authorization, Context};
 use z0_relation::{key_binding, ChainId, Digest64, MerklePath, MAX_STATEMENT_BYTES};
 
-use crate::{codec::Reader, hash_fields, params::is_denomination_for, short_tag, statement_frame, BondNote, StakeError, StakeSecret, STAKE_FORMAT_VERSION};
+use crate::{codec::Reader, hash_fields, params::is_denomination_for, short_tag, statement_frame, BondNote, StakeError, StakeParams, StakeSecret, STAKE_FORMAT_VERSION};
 
 const UNBOND_DOMAIN: &[u8] = b"z0.stake.unbond-request-statement.v1";
 const UNBOND_AUTH_DOMAIN: &[u8] = b"z0.stake.unbond-request-authorization.v1";
@@ -42,7 +42,7 @@ pub struct UnbondStatement {
     /// First epoch whose `W_elig` no longer counts the bond: `max(request_epoch + 1,
     /// activation)`, so a request before activation never removes weight the registry has not
     /// counted yet. Proven: `activation <= leave_epoch`; the ledger requires
-    /// `request_epoch + 1 <= leave_epoch <= request_epoch + 1 + ACTIVATION_DELAY_EPOCHS`. (It shows
+    /// `request_epoch + 1 <= leave_epoch <= request_epoch + 1 +` the activation delay. (It shows
     /// `request_epoch + 2` only for a bond created in the request's own epoch.)
     pub leave_epoch: u64,
 }
@@ -53,9 +53,9 @@ pub fn unbond_leave_epoch(request_epoch: u64, activation: u64) -> u64 {
 }
 
 /// Whether `leave` is a valid `leave_epoch` for `request_epoch` (the ledger's public check).
-pub fn leave_epoch_in_range(request_epoch: u64, leave: u64) -> bool {
+pub fn leave_epoch_in_range(params: &StakeParams, request_epoch: u64, leave: u64) -> bool {
     match request_epoch.checked_add(1) {
-        Some(first) => first <= leave && leave - first <= crate::ACTIVATION_DELAY_EPOCHS,
+        Some(first) => first <= leave && leave - first <= params.activation_delay_epochs(),
         None => false,
     }
 }
@@ -129,6 +129,8 @@ pub struct UnbondContext<'a> {
     pub protocol_version: u32,
     pub validation_tag: [u8; 32],
     pub request_epoch: u64,
+    /// The chain's relation parameters (activation delay).
+    pub params: StakeParams,
     pub accepted_anchors: &'a BTreeSet<Digest64>,
     /// End tags already requested (a bond requests once).
     pub ended_tags: &'a BTreeSet<Digest64>,
@@ -150,7 +152,7 @@ pub fn check_unbond(statement: &UnbondStatement, witness: &UnbondWitness, contex
     if !context.accepted_anchors.contains(&statement.anchor) {
         return Err(StakeError::UntrustedAnchor);
     }
-    if statement.request_epoch != context.request_epoch || !leave_epoch_in_range(statement.request_epoch, statement.leave_epoch) {
+    if statement.request_epoch != context.request_epoch || !leave_epoch_in_range(&context.params, statement.request_epoch, statement.leave_epoch) {
         return Err(StakeError::WrongEpoch);
     }
     let bond = &witness.bond;

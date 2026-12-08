@@ -53,13 +53,13 @@ baby-bear-bn254-poseidon2 = [
     "dep:zkhash",
 ]
 touchemall = ["openvm-cuda-common/touchemall"]
-# z0 fork: zero device buffers on free (see openvm-cuda-common).
+# z0 fork (audit PA-4): zero device buffers on free (see openvm-cuda-common).
 zeroize-on-free = ["openvm-cuda-common/zeroize-on-free"]
 # z0 fork, GPU PQ: compile-time switch of the whole CUDA backend to the PQ inner configuration
 # `Pq128InnerConfig` (BabyBear^10 = BabyBear[X]/(X^10 - 11), Poseidon2-BabyBear-24 rate 8 /
 # capacity 16 with 16-element digests). Kernels are compiled with `-DZ0_PQ128`. With the feature
 # off nothing changes (default GPU proofs are byte-identical). With it on, the backend proves only
-# the PQ inner configuration (see docs/zk-engine-plan.md, section "GPU PQ").
+# the PQ inner configuration.
 pq128 = [
     "openvm-stark-sdk/pq128",
     "openvm-stark-backend/pq128",

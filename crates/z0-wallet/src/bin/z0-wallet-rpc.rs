@@ -21,7 +21,8 @@ use clap::Parser;
 use zeroize::Zeroizing;
 
 use z0_wallet::store::write_private;
-use z0_wallet::wallet_rpc::{prover_from_config, serve, NodeFactory, ProveFn, SuiteCheck, WalletService};
+use z0_wallet::prover_slot::ProverSlot;
+use z0_wallet::wallet_rpc::{provers_from_config, serve, NodeFactory, Seat, SuiteCheck, WalletService};
 use z0_wallet::{HttpNode, NodeRpc, Pa2Options, ProverConfig, Wallet, WalletError};
 
 #[derive(Parser)]
@@ -84,20 +85,56 @@ struct Cli {
     /// memory, else the processor), `gpu` or `cpu`.
     #[arg(long, env = "Z0_PROVER_DEVICE")]
     prover_device: Option<String>,
+    /// Memory the payment-air prover may use, in GiB (default: what the system has available).
+    /// A transfer or merge whose shape needs more is made in steps with smaller shapes.
+    #[arg(long, env = "Z0_PROVER_MEMORY_GIB")]
+    prover_memory_gib: Option<f64>,
     /// Run the prover at normal priority instead of `nice -n 10`.
     #[arg(long)]
     no_nice: bool,
+    /// Merge small notes in the background whenever the wallet holds more than this many
+    /// spendable notes (a mining pool's wallet of reward notes). Off by default.
+    #[arg(long, env = "Z0_AUTO_CONSOLIDATE")]
+    auto_consolidate: Option<usize>,
+    /// Note version 3 networks: register the wallet's short address with its first incoming
+    /// funds (the registry burn and the fee floor, about 0.015 Z0). Off by default.
+    #[arg(long, env = "Z0_AUTO_REGISTER")]
+    auto_register: bool,
+    /// Notes per automatic merge (a pinned shape: 8 on the mainnet key package, 4 on dev ones).
+    #[arg(long, default_value_t = 8)]
+    auto_merge_inputs: usize,
     /// This machine's prover slot (exclusive `flock` lock file shared by every prover here):
     /// taken before each witness is built and held while proving.
     #[arg(long, env = "Z0_PROVER_SLOT")]
     prover_slot: Option<PathBuf>,
+    /// After a restart, run again the unfinished jobs whose state last changed less than this
+    /// many seconds ago; older ones fail with nothing sent. 0: run none again.
+    #[arg(long, env = "Z0_RESUME_JOBS_WITHIN", default_value_t = 7200)]
+    resume_jobs_within: u64,
+    /// Proofs at the same time, each on notes no other proof uses. Every prover on this machine
+    /// is its own `pa2-prover serve` with the memory of one proof (payment-air prover only).
+    #[arg(long, env = "Z0_PROVERS", default_value_t = 1)]
+    provers: usize,
+    /// A `pa2-prover serve` behind a TCP address (`host:port`, the lines of the local one in
+    /// the clear: loopback, a private link or a tunnel only). Give it once per remote prover;
+    /// the first provers are the remote ones. A remote prover that fails or is too slow is
+    /// replaced by the local `--pa2-prover` for that proof.
+    #[arg(long, env = "Z0_PROVER_REMOTE", value_delimiter = ',')]
+    prover_remote: Vec<String>,
+    /// Seconds a remote prover may take for one proof.
+    #[arg(long, env = "Z0_PROVER_REMOTE_TIMEOUT", default_value_t = 1800)]
+    prover_remote_timeout: u64,
+    /// Spend a merged note of a job only once it has been in the chain this many seconds
+    /// (counted in blocks of the network's block time), on top of the wait until it is final.
+    #[arg(long, env = "Z0_OWN_SPEND_WAIT", default_value_t = 0)]
+    own_spend_wait: u64,
 }
 
 /// The prover the options describe: what proves, the payment suite of its proofs, the check
 /// against the node before each proof, and a line for the start-up message. `None`: no prover.
-type Prover = (ProveFn, u16, Option<SuiteCheck>, String);
+type Prover = (Vec<Seat>, u16, Option<SuiteCheck>, String, usize);
 
-fn prover(cli: &Cli, node: &NodeFactory) -> Result<Option<Prover>, WalletError> {
+fn prover(cli: &Cli, node: &NodeFactory, slot: &ProverSlot) -> Result<Option<Prover>, WalletError> {
     let bad = |m: String| WalletError::Format(m);
     let openvm = cli.prover.is_some() && cli.openvm_toml.is_some() && cli.vmexe.is_some();
     let kind = match cli.prover_kind.as_str() {
@@ -120,15 +157,25 @@ fn prover(cli: &Cli, node: &NodeFactory) -> Result<Option<Prover>, WalletError> 
         }
     };
     cfg.device = cli.prover_device.clone();
+    cfg.memory_limit = cli.prover_memory_gib.map(|g| (g * (1u64 << 30) as f64) as u64);
     if cli.no_nice {
         cfg.nice = None;
     }
     cfg.check()?;
+    let cap = cfg.max_inputs();
     let what = match &cfg.pa2 {
         Some(p) => format!("payment-air prover, suite {} ({})", p.suite, p.kind),
         None => "OpenVM prover, suite 1".to_string(),
     };
-    let (prove, suite, check) = prover_from_config(cfg);
+    if cli.provers == 0 {
+        return Err(bad("--provers must be at least 1".into()));
+    }
+    let (seats, suite, check) = provers_from_config(cfg, cli.provers, &cli.prover_remote, std::time::Duration::from_secs(cli.prover_remote_timeout), slot)?;
+    let what = match (seats.len(), seats.iter().filter(|s| !s.local).count()) {
+        (1, 0) => what,
+        (n, 0) => format!("{what}, {n} provers"),
+        (n, remote) => format!("{what}, {n} provers ({remote} remote)"),
+    };
     // Fail at start, not at the first withdrawal, when the node is up and disagrees. A node that
     // does not answer yet is not an error here: the check runs again before every proof.
     if let Some(check) = &check {
@@ -138,7 +185,7 @@ fn prover(cli: &Cli, node: &NodeFactory) -> Result<Option<Prover>, WalletError> 
             Err(e) => return Err(e),
         }
     }
-    Ok(Some((prove, suite, check, what)))
+    Ok(Some((seats, suite, check, what, cap)))
 }
 
 fn run(cli: &Cli) -> Result<(), WalletError> {
@@ -174,21 +221,36 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
 
     let watch = keys.is_none();
     // A watch-only wallet never proves: its prover options are not even read.
-    let prover = if watch { None } else { prover(cli, &node)? };
+    let slot = ProverSlot { path: cli.prover_slot.clone() };
+    let prover = if watch { None } else { prover(cli, &node, &slot)? };
     let how = match &prover {
         _ if watch => String::new(),
-        Some((_, _, _, what)) => format!(", {what}"),
+        Some((_, _, _, what, _)) => format!(", {what}"),
         None => ", transfers disabled: no prover configured".to_string(),
     };
-    let (prove_fn, suite, check) = match prover {
-        Some((p, s, c, _)) => (Some(p), s, c),
-        None => (None, 1, None),
+    let (seats, suite, check, cap) = match prover {
+        Some((p, s, c, _, cap)) => (p, s, c, cap),
+        None => (vec![], 1, None, z0_wallet::MAX_MULTI_INPUTS),
     };
     let service = Arc::new(
-        WalletService::new(wallet, cli.wallet.clone(), keys, node, prove_fn)
+        WalletService::new(wallet, cli.wallet.clone(), keys, node, seats.first().map(|s| s.prove.clone()))
+            .with_provers(seats)
             .with_suite(suite, check)
-            .with_slot(z0_wallet::prover_slot::ProverSlot { path: cli.prover_slot.clone() }),
+            .with_slot(slot)
+            .with_own_spend_wait(cli.own_spend_wait)
+            .with_input_cap(cap),
     );
+    // Before the first request: locks of stopped proofs are lifted and unfinished jobs go on.
+    let resumed = service.resume_jobs(cli.resume_jobs_within)?;
+    if !resumed.is_empty() {
+        eprintln!("z0-wallet-rpc: took up {} unfinished job(s) from before the restart", resumed.len());
+    }
+    if let Some(many) = cli.auto_consolidate {
+        service.auto_consolidate(many, cli.auto_merge_inputs, std::time::Duration::from_secs(300));
+    }
+    if cli.auto_register {
+        service.auto_register(std::time::Duration::from_secs(60));
+    }
     eprintln!("z0-wallet-rpc: serving {} on http://{} ({}{how})", cli.wallet.display(), cli.listen, if watch { "watch-only" } else { "hot wallet" });
     serve(service, &cli.listen, &token)?;
     Ok(())

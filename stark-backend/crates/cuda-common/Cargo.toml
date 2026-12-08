@@ -30,7 +30,7 @@ touchemall = []
 # operations (fill_zero, etc.) use the same stream. Useful for catching
 # accidental cross-stream misuse during development.
 debug-cuda-stream = []
-# z0 fork: zero every device buffer on free, before the memory returns to the pool,
+# z0 fork (audit PA-4): zero every device buffer on free, before the memory returns to the pool,
 # so witness data of one proof is never readable through a later allocation. Off by default;
-# wallets / provers that handle secrets enable it (measured cost: docs/zk-engine-plan.md).
+# wallets / provers that handle secrets enable it.
 zeroize-on-free = []

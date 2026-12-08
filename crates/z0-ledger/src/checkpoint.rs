@@ -1,0 +1,182 @@
+//! The ledger's in-memory state for a node checkpoint (`snap`), with the archive lengths it
+//! goes with. Restoring checks the state against itself: the frontiers against the tip's roots,
+//! the archive lengths against the entries, and the state digest it was written with.
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::Path;
+
+use z0_core::{EpochStakingBudget, EpochSupplyState};
+use z0_relation::{CommitmentFrontier, Digest64, OriginFrontier};
+
+use crate::archived::ArchiveCounts;
+use crate::snap::{Reader, Snap};
+use crate::{accounts, finality, governance, registry, stake, BlockId, HeightEntry, Ledger, LedgerError, StoredBlock, Undo};
+
+const MAGIC: [u8; 8] = *b"z0ledgr1";
+
+impl Snap for ArchiveCounts {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.heights.put(out);
+        self.leaves.put(out);
+        self.nullifiers.put(out);
+    }
+    fn take(r: &mut Reader<'_>) -> Option<Self> {
+        Some(Self { heights: u64::take(r)?, leaves: u64::take(r)?, nullifiers: u64::take(r)? })
+    }
+}
+
+fn under(params: &'static z0_core::EmissionParams, s: EpochSupplyState) -> Option<EpochSupplyState> {
+    let open: Vec<EpochStakingBudget> = s.open_epochs().collect();
+    EpochSupplyState::new_for(params, s.cumulative_issued(), s.cumulative_burned(), s.current_epoch(), &open).ok()
+}
+
+/// Everything a snapshot holds, in its order.
+struct State {
+    blocks: HashMap<BlockId, StoredBlock>,
+    side: BTreeSet<(u64, BlockId)>,
+    invalid: HashSet<BlockId>,
+    chain: VecDeque<HeightEntry>,
+    undo: VecDeque<Undo>,
+    finalized: u64,
+    reorg_base: u64,
+    notes: CommitmentFrontier,
+    origins: OriginFrontier,
+    nullifiers: HashSet<Digest64>,
+    commitments: HashSet<Digest64>,
+    stake: stake::StakeState,
+    fin: finality::FinalityState,
+    accounts: accounts::AccountState,
+    registry: registry::RegistryState,
+    gov: governance::GovernanceState,
+    loose: Vec<BlockId>,
+    base: u64,
+}
+
+crate::snap_struct!(State { blocks, side, invalid, chain, undo, finalized, reorg_base, notes, origins, nullifiers, commitments, stake, fin, accounts, registry, gov, loose, base });
+
+impl Ledger {
+    /// The state for a checkpoint; `None` without a working archive. Make the archive durable
+    /// (`sync_archive`) before the checkpoint that holds this is.
+    pub fn snapshot(&self) -> Option<Vec<u8>> {
+        let a = self.archive.as_ref().filter(|a| a.failed.is_none())?;
+        let mut out = MAGIC.to_vec();
+        self.state_digest().put(&mut out);
+        self.genesis.put(&mut out);
+        a.counts().put(&mut out);
+        self.blocks.put(&mut out);
+        self.side.put(&mut out);
+        self.invalid.put(&mut out);
+        self.chain.put(&mut out);
+        self.undo.put(&mut out);
+        self.finalized.put(&mut out);
+        self.reorg_base.put(&mut out);
+        self.notes.put(&mut out);
+        self.origins.put(&mut out);
+        self.nullifiers.put(&mut out);
+        self.commitments.put(&mut out);
+        self.stake.put(&mut out);
+        self.fin.put(&mut out);
+        self.accounts.put(&mut out);
+        self.registry.put(&mut out);
+        self.gov.put(&mut out);
+        self.loose.put(&mut out);
+        self.base.put(&mut out);
+        Some(out)
+    }
+
+    fn swap_state(&mut self, s: &mut State) {
+        std::mem::swap(&mut self.blocks, &mut s.blocks);
+        std::mem::swap(&mut self.side, &mut s.side);
+        std::mem::swap(&mut self.invalid, &mut s.invalid);
+        std::mem::swap(&mut self.chain, &mut s.chain);
+        std::mem::swap(&mut self.undo, &mut s.undo);
+        std::mem::swap(&mut self.finalized, &mut s.finalized);
+        std::mem::swap(&mut self.reorg_base, &mut s.reorg_base);
+        std::mem::swap(&mut self.notes, &mut s.notes);
+        std::mem::swap(&mut self.origins, &mut s.origins);
+        std::mem::swap(&mut self.nullifiers, &mut s.nullifiers);
+        std::mem::swap(&mut self.commitments, &mut s.commitments);
+        std::mem::swap(&mut self.stake, &mut s.stake);
+        std::mem::swap(&mut self.fin, &mut s.fin);
+        std::mem::swap(&mut self.accounts, &mut s.accounts);
+        std::mem::swap(&mut self.registry, &mut s.registry);
+        std::mem::swap(&mut self.gov, &mut s.gov);
+        std::mem::swap(&mut self.loose, &mut s.loose);
+        std::mem::swap(&mut self.base, &mut s.base);
+    }
+
+    /// Put back a [`Ledger::snapshot`] on a ledger configured like the one that wrote it and
+    /// holding only its genesis, with the archive of `dir` cut back to the snapshot, if the
+    /// result passes its own checks and `accept`. Otherwise nothing changes.
+    pub fn restore(&mut self, bytes: &[u8], dir: &Path, accept: impl FnOnce(&Ledger) -> bool) -> Result<(), LedgerError> {
+        let bad = |what: &'static str| LedgerError::Archive(format!("checkpoint: {what}"));
+        if self.chain.len() != 1 || self.base != 0 || self.blocks.len() != 1 || self.archive.is_some() {
+            return Err(LedgerError::RulesLocked);
+        }
+        let r = &mut Reader::new(bytes);
+        if r.bytes(8) != Some(&MAGIC[..]) {
+            return Err(bad("not a ledger snapshot"));
+        }
+        let digest = Digest64::take(r).ok_or(bad("truncated"))?;
+        if BlockId::take(r) != Some(self.genesis) {
+            return Err(bad("another genesis"));
+        }
+        let counts = ArchiveCounts::take(r).ok_or(bad("truncated"))?;
+        let mut state = State::take(r).ok_or(bad("does not decode"))?;
+        if !r.is_done() {
+            return Err(bad("trailing bytes"));
+        }
+        let emission = self.emission();
+        for e in state.chain.iter_mut() {
+            e.supply = under(emission, e.supply).ok_or(bad("supply"))?;
+        }
+        let genesis = self.blocks.get(&self.genesis).map(|b| b.held.is_some());
+        if genesis != Some(true) || state.blocks.get(&self.genesis).is_none_or(|b| b.height != 0) {
+            return Err(bad("no genesis block"));
+        }
+        if let Some(g) = self.blocks.remove(&self.genesis) {
+            state.blocks.insert(self.genesis, g);
+        }
+        self.swap_state(&mut state);
+        let checked = self.check_restored(digest, counts, dir).and_then(|_| if accept(self) { Ok(()) } else { Err(bad("refused by the caller")) });
+        if checked.is_err() {
+            self.swap_state(&mut state);
+            if let Some(g) = state.blocks.remove(&self.genesis) {
+                self.blocks.insert(self.genesis, g);
+            }
+            self.archive = None;
+        }
+        checked
+    }
+
+    fn check_restored(&mut self, digest: Digest64, counts: ArchiveCounts, dir: &Path) -> Result<(), LedgerError> {
+        let bad = |what: &'static str| LedgerError::Archive(format!("checkpoint: {what}"));
+        if self.chain.is_empty() {
+            return Err(bad("no tip"));
+        }
+        let tip = self.tip_height();
+        if self.base > self.reorg_base || self.reorg_base > tip || self.undo.len() as u64 != tip - self.reorg_base || self.finalized > tip {
+            return Err(bad("heights out of order"));
+        }
+        if self.undo.front().is_some_and(|u| u.frontiers.is_none()) {
+            return Err(bad("oldest undo record without frontiers"));
+        }
+        let t = self.tip_entry();
+        let (n, o) = (self.notes.snapshot(), self.origins.snapshot());
+        if (n.root(), n.leaf_count(), o.root(), o.leaf_count()) != (t.note_root, t.note_count, t.origin_root, t.origin_count) {
+            return Err(bad("frontiers differ from the tip"));
+        }
+        if self.blocks.get(&t.id).is_none_or(|b| b.height != tip) {
+            return Err(bad("tip block missing"));
+        }
+        let at_base = self.entry(self.reorg_base).ok_or(bad("no entry at the reorg base"))?.note_count;
+        if counts.heights != self.base || counts.leaves != at_base {
+            return Err(bad("archive lengths differ from the entries"));
+        }
+        self.reopen_archive(dir, counts)?;
+        if self.state_digest() != digest {
+            return Err(bad("state digest differs"));
+        }
+        Ok(())
+    }
+}

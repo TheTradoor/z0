@@ -1,6 +1,6 @@
 [package]
 name = "z0-core"
-description = "Integer monetary accounting for z0 development parameters"
+description = "z0 integer monetary accounting and emission schedules"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,5 +10,10 @@ repository.workspace = true
 
 [lib]
 path = "src/lib.rs"
+
+[features]
+# Main with test's one-day reward maturity and one-epoch staking delays: the test launch under
+# the main identity. Never for the real launch.
+one-day = []
 
 [dependencies]

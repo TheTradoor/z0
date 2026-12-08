@@ -1,0 +1,398 @@
+//! Light mode against hostile public nodes: an embedded z0 node mines a real chain and the
+//! "public node" in front of it changes its answers. The wallet follows the header chain
+//! itself (`z0_wallet::headers`), so it must refuse a forged header, a header with too little
+//! work and a block that does not match its header, and report nodes that disagree.
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use serde_json::{json, Value};
+use z0_mining::chain::Seal;
+use z0_mining::header::ChildHeader;
+use z0_mining::headers::HeaderState;
+use z0_mining::parents::ProofFamily;
+use z0_mining::treasury::TreasuryParams;
+use z0_node::{public_rpc, rpc, Node};
+use z0_wallet::headers::{light_sync, LightRules, Server, STALE_TIP_SECS};
+use z0_wallet::node::unwrap_response;
+use z0_wallet::{KdfParams, NodeRpc, SyncReport, Wallet, WalletError};
+
+fn dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("z0wallet-light-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn open(tag: &str, genesis_time: u64) -> Mutex<Node> {
+    Mutex::new(Node::open_with(&dir(tag).join("node"), z0_node::NetworkParams::dev(genesis_time)).unwrap().0)
+}
+
+fn seal_for(height: u64, commitment: [u8; 32], target_be: &[u8; 32]) -> Seal {
+    Seal::Qpow(z0_qpow::mine(z0_qpow::test_header(height as u8, TreasuryParams::dev().quantus_rewards_preimage), commitment, target_be, 1 << 24).unwrap())
+}
+
+/// Mine one QPoW block paying `payout`.
+fn mine(node: &Mutex<Node>, payout: &str) {
+    let t = rpc::handle(node, &json!({"method": "getblocktemplate", "params": {"family": "qpow", "payout": payout}}));
+    let r = &t["result"];
+    assert!(r.is_object(), "{t}");
+    let commitment: [u8; 32] = hex::decode(r["commitment_hex"].as_str().unwrap()).unwrap().try_into().unwrap();
+    let target: [u8; 32] = hex::decode(r["target_hex"].as_str().unwrap()).unwrap().try_into().unwrap();
+    let seal = seal_for(r["height"].as_u64().unwrap(), commitment, &target);
+    let sub = rpc::handle(node, &json!({"method": "submitblock", "params": {"header_hex": r["header_hex"], "body_hex": r["body_hex"], "seal_hex": hex::encode(seal.to_bytes())}}));
+    assert_eq!(sub["result"], "extended", "{sub}");
+}
+
+/// Give `to` the best-chain blocks `1..=upto` of `from`.
+fn copy_chain(from: &Mutex<Node>, to: &Mutex<Node>, upto: u64) {
+    for h in 1..=upto {
+        let (_, b) = from.lock().unwrap().best_block_at(h).unwrap();
+        to.lock().unwrap().submit(&b.header, &b.seal, &b.body, rpc::now()).unwrap();
+    }
+}
+
+type Edit<'a> = Box<dyn FnMut(&str, &mut Value) + 'a>;
+
+/// A public node: the node's public RPC, with its answers passed through `edit`.
+struct Public<'a> {
+    node: &'a Mutex<Node>,
+    edit: Edit<'a>,
+}
+
+impl NodeRpc for Public<'_> {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
+        let mut v = unwrap_response(public_rpc::handle_public(self.node, &json!({"method": method, "params": params}), None))?;
+        (self.edit)(method, &mut v);
+        Ok(v)
+    }
+
+    fn third_party(&self) -> bool {
+        true
+    }
+}
+
+fn honest(node: &Mutex<Node>) -> Public<'_> {
+    Public { node, edit: Box::new(|_, _| {}) }
+}
+
+fn hostile<'a>(node: &'a Mutex<Node>, edit: impl FnMut(&str, &mut Value) + 'a) -> Public<'a> {
+    Public { node, edit: Box::new(edit) }
+}
+
+/// A node that shows nothing above `cap`.
+fn withholding(node: &Mutex<Node>, cap: u64) -> Public<'_> {
+    hostile(node, move |method, v| {
+        match method {
+            "getinfo" => v["height"] = json!(v["height"].as_u64().unwrap().min(cap)),
+            "getheaders" | "getblocks" => {
+                let key = if method == "getheaders" { "headers" } else { "blocks" };
+                v[key].as_array_mut().unwrap().retain(|b| b["height"].as_u64().unwrap() <= cap);
+                v["tip_height"] = json!(v["tip_height"].as_u64().unwrap().min(cap));
+            }
+            _ => {}
+        }
+    })
+}
+
+fn sync_with(w: &mut Wallet, rules: &LightRules, nodes: &mut [(&str, &mut dyn NodeRpc)]) -> Result<SyncReport, WalletError> {
+    sync_at(w, rules, nodes, rpc::now())
+}
+
+fn sync_at(w: &mut Wallet, rules: &LightRules, nodes: &mut [(&str, &mut dyn NodeRpc)], now: u64) -> Result<SyncReport, WalletError> {
+    let mut servers: Vec<Server<'_>> = nodes.iter_mut().map(|(name, rpc)| Server { name: name.to_string(), rpc: &mut **rpc }).collect();
+    light_sync(w, &mut servers, rules, now)
+}
+
+fn wallet() -> Wallet {
+    Wallet::create("z0-dev", b"light passphrase", KdfParams::insecure_for_tests()).unwrap()
+}
+
+fn rules_of(node: &Mutex<Node>) -> LightRules {
+    LightRules::from_params(node.lock().unwrap().params()).unwrap()
+}
+
+/// A chain of `blocks` blocks; the blocks at heights `ours` pay `w`.
+fn chain(tag: &str, w: &Wallet, blocks: u64, ours: &[u64]) -> Mutex<Node> {
+    let node = open(tag, rpc::now() - 3600);
+    for h in 1..=blocks {
+        mine(&node, if ours.contains(&h) { w.capability_hex() } else { "someone-else" });
+    }
+    node
+}
+
+#[test]
+fn a_light_wallet_follows_the_header_chain_itself() {
+    let mut w = wallet();
+    let node = chain("follow", &w, 6, &[1, 2, 4]);
+    let rules = rules_of(&node);
+    let r = sync_with(&mut w, &rules, &mut [("a", &mut honest(&node))]).unwrap();
+    assert!(r.verified);
+    assert_eq!((r.tip_height, r.scanned_blocks, r.new_notes, r.rewound_blocks), (6, 7, 3, 0));
+    assert_eq!(r.warnings, Vec::<String>::new());
+    assert_eq!(w.scan().notes.iter().map(|n| n.height).collect::<Vec<_>>(), vec![1, 2, 4]);
+    // The checked header states are kept: genesis and one per block, the last is the scan tip.
+    assert_eq!(w.scan().headers.len(), 7);
+    let tip_id = node.lock().unwrap().best_block_id_at(6).unwrap();
+    assert_eq!(w.scan().cursor().unwrap().id, hex::encode(tip_id));
+    // Written and read back, nothing is checked or scanned twice.
+    let mut again = Wallet::from_bytes(&w.to_bytes().unwrap(), b"light passphrase").unwrap();
+    let r = sync_with(&mut again, &rules, &mut [("a", &mut honest(&node))]).unwrap();
+    assert_eq!((r.tip_height, r.scanned_blocks, r.new_notes), (6, 0, 0));
+    // New blocks are taken from where the wallet stands.
+    mine(&node, w.capability_hex());
+    let r = sync_with(&mut again, &rules, &mut [("a", &mut honest(&node))]).unwrap();
+    assert_eq!((r.tip_height, r.scanned_blocks, r.new_notes), (7, 1, 1));
+
+    // The rules of another network refuse the chain at its first block.
+    let other = open("follow-other", rpc::now() - 7200);
+    let mut fresh = wallet();
+    let e = sync_with(&mut fresh, &rules_of(&other), &mut [("a", &mut honest(&node))]).unwrap_err();
+    assert!(e.to_string().contains("genesis"), "{e}");
+    assert!(fresh.scan().notes.is_empty());
+}
+
+/// Header states saved by an older build (version 1 layout) are not read: the wallet checks the
+/// header chain again from the genesis and ends where it was.
+#[test]
+fn header_states_of_an_older_layout_are_checked_again() {
+    let mut w = wallet();
+    let node = chain("v1", &w, 5, &[2, 3]);
+    let rules = rules_of(&node);
+    sync_with(&mut w, &rules, &mut [("a", &mut honest(&node))]).unwrap();
+    let saved = w.scan().headers.clone();
+    let v1: Vec<String> = saved
+        .iter()
+        .map(|s| {
+            let st = HeaderState::from_bytes(&hex::decode(s).unwrap()).unwrap();
+            let mut out = Vec::new();
+            out.extend_from_slice(&st.id);
+            out.extend_from_slice(&st.parent);
+            out.extend_from_slice(&st.height.to_le_bytes());
+            out.extend_from_slice(&st.time.to_le_bytes());
+            out.push(st.family as u8);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&[0; 40]);
+            out.push(st.families.len() as u8);
+            for f in &st.families {
+                for v in [f.blocks, st.height, f.time, f.time, f.mark, st.time] {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out.extend_from_slice(&[0; 80]);
+            }
+            hex::encode(out)
+        })
+        .collect();
+    w.scan_mut().headers = v1;
+    let r = sync_with(&mut w, &rules, &mut [("a", &mut honest(&node))]).unwrap();
+    assert!(r.verified);
+    assert_eq!((r.tip_height, r.rewound_blocks, r.scanned_blocks, r.new_notes), (5, 5, 5, 2));
+    assert_eq!(w.scan().notes.iter().map(|n| n.height).collect::<Vec<_>>(), vec![2, 3]);
+    assert_eq!(w.scan().headers, saved);
+}
+
+#[test]
+fn a_forged_header_is_refused() {
+    let mut w = wallet();
+    let node = chain("forged", &w, 4, &[]);
+    let rules = rules_of(&node);
+
+    // A header changed after it was sealed (its time): the seal no longer commits to it.
+    let mut retimed = hostile(&node, |method, v| {
+        if method == "getheaders" {
+            for e in v["headers"].as_array_mut().unwrap().iter_mut().filter(|e| e["height"] == 3) {
+                let mut h = ChildHeader::from_bytes(&hex::decode(e["header"].as_str().unwrap()).unwrap()).unwrap();
+                h.time += 1;
+                e["header"] = json!(hex::encode(h.to_bytes()));
+            }
+        }
+    });
+    let e = sync_with(&mut w, &rules, &mut [("evil", &mut retimed)]).unwrap_err();
+    assert!(e.to_string().contains("invalid header at height 3") && e.to_string().contains("proof of work"), "{e}");
+    assert_eq!(w.scan().cursor().map(|c| c.height), Some(0), "nothing of the refused batch was taken");
+
+    // A block given another content than its header binds: a note for this wallet that the
+    // miner never made, put into the header digests and the block alike.
+    let fake = [0x5a; 64];
+    let mut w = wallet();
+    let mut padded = hostile(&node, move |method, v| {
+        let key = if method == "getheaders" { "headers" } else { "blocks" };
+        if method == "getheaders" || method == "getblocks" {
+            for e in v[key].as_array_mut().unwrap().iter_mut().filter(|e| e["height"] == 2) {
+                e["reward_outputs"].as_array_mut().unwrap().push(json!(hex::encode(fake)));
+                e["reward_openings"].as_array_mut().unwrap().push(json!(hex::encode(fake)));
+            }
+        }
+    });
+    let e = sync_with(&mut w, &rules, &mut [("evil", &mut padded)]).unwrap_err();
+    assert!(e.to_string().contains("invalid header at height 2") && e.to_string().contains("contents"), "{e}");
+
+    // A header that names another parent than the block before it.
+    let mut w = wallet();
+    let mut unlinked = hostile(&node, |method, v| {
+        if method == "getheaders" {
+            let list = v["headers"].as_array_mut().unwrap();
+            if list.len() >= 3 {
+                list.remove(1);
+                for (i, e) in list.iter_mut().enumerate().skip(1) {
+                    let mut h = ChildHeader::from_bytes(&hex::decode(e["header"].as_str().unwrap()).unwrap()).unwrap();
+                    h.height = 1 + i as u64;
+                    e["header"] = json!(hex::encode(h.to_bytes()));
+                }
+            }
+        }
+    });
+    let e = sync_with(&mut w, &rules, &mut [("evil", &mut unlinked)]).unwrap_err();
+    assert!(e.to_string().contains("height 2"), "{e}");
+    assert!(w.scan().notes.is_empty());
+}
+
+#[test]
+fn a_header_with_too_little_work_is_refused() {
+    let mut w = wallet();
+    let node = chain("work", &w, 3, &[]);
+    let rules = rules_of(&node);
+    let qpow = rules.work.families.iter().position(|f| f.family == ProofFamily::QuantusQpow).unwrap();
+    let easiest = rules.work.families[qpow].easiest_target;
+
+    // A seal whose hash is above the target.
+    let mut weak = hostile(&node, |method, v| {
+        if method == "getheaders" {
+            for e in v["headers"].as_array_mut().unwrap().iter_mut().filter(|e| e["height"] == 2) {
+                let h = ChildHeader::from_bytes(&hex::decode(e["header"].as_str().unwrap()).unwrap()).unwrap();
+                let Some(Seal::Qpow(mut q)) = Seal::from_bytes(&hex::decode(e["seal"].as_str().unwrap()).unwrap()) else { panic!("a QPoW seal") };
+                let target = h.target_value().to_be_bytes().unwrap();
+                while q.check(&h.aux_hash(), &target).is_ok() {
+                    q.nonce[63] = q.nonce[63].wrapping_add(1);
+                }
+                e["seal"] = json!(hex::encode(Seal::Qpow(q).to_bytes()));
+            }
+        }
+    });
+    let e = sync_with(&mut w, &rules, &mut [("evil", &mut weak)]).unwrap_err();
+    assert!(e.to_string().contains("height 2") && e.to_string().contains("proof of work"), "{e}");
+
+    // A header that claims an easier target and carries real work for that target only:
+    // the cheap way to make a false chain.
+    let mut w = wallet();
+    let mut cheap = hostile(&node, move |method, v| {
+        if method == "getheaders" {
+            for e in v["headers"].as_array_mut().unwrap().iter_mut().filter(|e| e["height"] == 2) {
+                let mut h = ChildHeader::from_bytes(&hex::decode(e["header"].as_str().unwrap()).unwrap()).unwrap();
+                assert_ne!(h.target_value(), easiest, "the chain's target is harder than the easiest");
+                h.target = easiest.to_le_bytes().unwrap();
+                let seal = seal_for(2, h.aux_hash(), &easiest.to_be_bytes().unwrap());
+                e["header"] = json!(hex::encode(h.to_bytes()));
+                e["seal"] = json!(hex::encode(seal.to_bytes()));
+            }
+        }
+    });
+    let e = sync_with(&mut w, &rules, &mut [("evil", &mut cheap)]).unwrap_err();
+    assert!(e.to_string().contains("height 2") && e.to_string().contains("claims a difficulty"), "{e}");
+    assert_eq!(w.scan().cursor().map(|c| c.height), Some(0));
+}
+
+#[test]
+fn a_block_that_does_not_match_its_header_is_refused() {
+    let mut w = wallet();
+    let unsynced = w.to_bytes().unwrap();
+    let again = || Wallet::from_bytes(&unsynced, b"light passphrase").unwrap();
+    let node = chain("block", &w, 3, &[2]);
+    let rules = rules_of(&node);
+
+    // The headers are the real ones; the block shown to the scanner hides the wallet's note.
+    let mut hiding = hostile(&node, |method, v| {
+        if method == "getblocks" {
+            for b in v["blocks"].as_array_mut().unwrap().iter_mut().filter(|b| b["height"] == 2) {
+                b["reward_outputs"].as_array_mut().unwrap().remove(0);
+                b["reward_openings"].as_array_mut().unwrap().remove(0);
+            }
+        }
+    });
+    let e = sync_with(&mut w, &rules, &mut [("evil", &mut hiding)]).unwrap_err();
+    assert!(e.to_string().contains("block 2 does not match its checked header"), "{e}");
+    // Or drops only the opening, which would hide the note from the scanner.
+    let mut w = again();
+    let mut silent = hostile(&node, |method, v| {
+        if method == "getblocks" {
+            for b in v["blocks"].as_array_mut().unwrap().iter_mut().filter(|b| b["height"] == 2) {
+                b["reward_openings"] = json!([]);
+            }
+        }
+    });
+    let e = sync_with(&mut w, &rules, &mut [("evil", &mut silent)]).unwrap_err();
+    assert!(e.to_string().contains("reward openings"), "{e}");
+    // Or shows a note that is not in the block.
+    let mut w = again();
+    let extra = [0x77u8; 64];
+    let mut adding = hostile(&node, move |method, v| {
+        if method == "getblocks" {
+            for b in v["blocks"].as_array_mut().unwrap().iter_mut().filter(|b| b["height"] == 3) {
+                b["reward_outputs"].as_array_mut().unwrap().push(json!(hex::encode(extra)));
+                b["reward_openings"].as_array_mut().unwrap().push(json!(hex::encode(extra)));
+            }
+        }
+    });
+    let e = sync_with(&mut w, &rules, &mut [("evil", &mut adding)]).unwrap_err();
+    assert!(e.to_string().contains("block 3 does not match its checked header: reward outputs"), "{e}");
+    assert_eq!(w.scan().notes.len(), 1, "the checked blocks before it stay");
+
+    // With an honest second node the wallet still reaches the tip and names the first.
+    let mut w = again();
+    let r = sync_with(&mut w, &rules, &mut [("evil", &mut hiding), ("good", &mut honest(&node))]).unwrap();
+    assert_eq!((r.tip_height, r.new_notes), (3, 1));
+    assert!(r.warnings.iter().any(|m| m.starts_with("evil was not used:")), "{:?}", r.warnings);
+}
+
+#[test]
+fn withheld_blocks_show_only_against_a_second_node_or_the_clock() {
+    let mut w = wallet();
+    let node = chain("withheld", &w, 8, &[2]);
+    let rules = rules_of(&node);
+
+    // One node that stops at height 2: nothing it shows is false, so nothing is refused.
+    // This is the stated limit of a single node.
+    let r = sync_with(&mut w, &rules, &mut [("slow", &mut withholding(&node, 2))]).unwrap();
+    assert_eq!((r.tip_height, r.new_notes), (2, 1));
+    assert_eq!(r.warnings, Vec::<String>::new());
+    // The clock tells once the newest block it shows is old.
+    let later = rpc::now() + STALE_TIP_SECS + 120;
+    let r = sync_at(&mut w, &rules, &mut [("slow", &mut withholding(&node, 2))], later).unwrap();
+    assert!(r.warnings.iter().any(|m| m.contains("minutes old")), "{:?}", r.warnings);
+
+    // A second node shows the rest; the first is named as behind.
+    let r = sync_with(&mut w, &rules, &mut [("slow", &mut withholding(&node, 2)), ("good", &mut honest(&node))]).unwrap();
+    assert_eq!(r.tip_height, 8);
+    assert_eq!(r.warnings, vec!["slow is 6 blocks behind the other nodes".to_string()]);
+}
+
+#[test]
+fn nodes_that_disagree_are_reported_and_the_chain_with_more_work_is_followed() {
+    let mut w = wallet();
+    let genesis_time = rpc::now() - 3600;
+    let a = open("split-a", genesis_time);
+    let b = open("split-b", genesis_time);
+    for _ in 0..3 {
+        mine(&a, "someone-else");
+    }
+    copy_chain(&a, &b, 3);
+    // From height 4 the nodes differ: b has one block that pays the wallet, a has three.
+    mine(&b, w.capability_hex());
+    for _ in 0..3 {
+        mine(&a, "someone-else");
+    }
+    let rules = rules_of(&a);
+
+    // Alone, b's chain is a valid chain and its payment shows.
+    let r = sync_with(&mut w, &rules, &mut [("b", &mut honest(&b))]).unwrap();
+    assert_eq!((r.tip_height, r.new_notes), (4, 1));
+    // With a as well: a's branch has more work, the payment on b's block is gone, b is named.
+    let r = sync_with(&mut w, &rules, &mut [("b", &mut honest(&b)), ("a", &mut honest(&a))]).unwrap();
+    assert_eq!((r.tip_height, r.rewound_blocks), (6, 1));
+    assert!(w.scan().notes.is_empty());
+    assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings[0].starts_with("b shows another chain from height 4"), "{:?}", r.warnings);
+    // In the other order the wallet stays on a's chain and says the same of b.
+    let mut w = wallet();
+    let r = sync_with(&mut w, &rules, &mut [("a", &mut honest(&a)), ("b", &mut honest(&b))]).unwrap();
+    assert_eq!((r.tip_height, r.rewound_blocks, r.new_notes), (6, 0, 0));
+    assert!(r.warnings.len() == 1 && r.warnings[0].starts_with("b shows another chain from height 4") && r.warnings[0].contains("less work"), "{:?}", r.warnings);
+}

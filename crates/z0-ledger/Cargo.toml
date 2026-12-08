@@ -28,6 +28,8 @@ z0-stake = { path = "../z0-stake", features = ["prover-input"] }
 z0-ledger = { path = ".", features = ["dev-stake-native"] }
 
 [features]
+# Main with the one-day timing (z0-core `one-day`).
+one-day = ["z0-core/one-day"]
 default = []
 # DEV ONLY, NOT PRIVATE: verify stake transactions by running the P1 native relation on
 # a revealed private witness (`stake::NativeStakeVerifier`). Exists only until the P2 guests

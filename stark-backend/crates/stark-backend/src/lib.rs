@@ -20,6 +20,8 @@ pub mod codec;
 #[cfg(feature = "compact-proof")]
 pub mod compact_paths;
 mod decode;
+/// z0 fork: proof encoding without the Merkle siblings a verifier computes itself.
+pub mod pruned_paths;
 /// Copy of Plonky3's DFT module without parallelism (Rayon) for faster single-threaded execution.
 /// Used by the prover **only**.
 pub mod dft;

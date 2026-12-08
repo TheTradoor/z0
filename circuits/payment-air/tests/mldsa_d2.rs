@@ -124,3 +124,40 @@ fn d2_binding_proves_in_air() {
     assert!(accepted(&p, &n, |_| {}));
     let _ = Seg::Const(vec![]);
 }
+
+/// The ML-DSA-87 key of a z0 recovery phrase: SHAKE256 over the framed domain, label and
+/// entropy (z0-wallet src/recovery.rs).
+fn phrase_key(entropy: [u8; 32]) -> AuthorizationKey {
+    use shake::{ExtendableOutput, Shake256, Update, XofReader};
+    let mut h = Shake256::default();
+    for f in [b"z0.wallet.recovery-phrase.v1".as_slice(), b"ml-dsa-87", &entropy] {
+        h.update(&(f.len() as u32).to_be_bytes());
+        h.update(f);
+    }
+    let mut seed = [0u8; 32];
+    h.finalize_xof().read(&mut seed);
+    AuthorizationKey::from_backup_seed(seed.into()).unwrap()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Every main address carries the d2 binding of its owner key, so the binding is frozen:
+/// pinned for the keys of two phrases (z0-wallet testdata/address-golden.json). A change to
+/// the Poseidon2 constants, the tags or the domain fails here.
+#[test]
+fn d2_binding_is_pinned() {
+    use sha3::{Digest, Sha3_256};
+    const ZERO_PK: &str = "a66720500b0fbccb1078b8c446b7dc97ea08de656b1dde24a668b1cba37afc62";
+    const ZERO_D2: &str = "576e9fcc03f9864aa870fece61310c6079c98a0de077769fa4cd8dabe0b1c1cab1688ce31ad310b87068d197992e22cdb57454eee3a7ca48c2d29449a2d99005";
+    const X42_PK: &str = "b222d2a4b3cabbd77017f7727f325ab5e14b5b78dcc0251a0a1eae542735bd8c";
+    const X42_D2: &str = "50be6010916b0fef5a58698a2df624297e8df75570b49236993d592d2f33ea77a9af2cd32ee74eadb607f08d72ceeebbd8c754815373670dcf471438a6efdeff";
+    let pinned = [([0u8; 32], ZERO_PK, ZERO_D2), ([0x42u8; 32], X42_PK, X42_D2)];
+    for (entropy, pk_hash, binding) in pinned {
+        let pk = phrase_key(entropy).public_key();
+        assert_eq!(hex(&Sha3_256::digest(&pk)), pk_hash);
+        assert_eq!(hex(&D2Key::from_pk(&pk).binding()), binding);
+        assert_eq!(hex(&payment_air::prover::owner_binding(payment_air::payment::KeyMode::D2, &pk).unwrap()), binding);
+    }
+}

@@ -29,16 +29,17 @@
 //! * `getblocksummary` {from?, count? (1..=100, default 20)} -> newest first, one line per block
 //!   (with `target_hex`).
 //! * `getburns` {from?, count? (<= 1000)} -> `{supported, burned, supply_burned, outputs,
-//!   registrations, count, burn_address, burns: [{height, payment_id, kind, amount, final}]}`
-//!   newest first. `kind` is `output` (a note to the burn address with a public opening) or
-//!   `registration` (the burn part of the fee of a payment that registers addresses).
-//!   `burned` is `getsupply` `burned` and equals `outputs + registrations`, the sums over the
-//!   whole list. `supported` is false on a chain with note version 2, which has no burns.
+//!   registrations, fees, count, burn_address, burns: [{height, payment_id, kind, amount,
+//!   final}]}` newest first. `kind` is `output` (a note to the burn address with a public
+//!   opening), `registration` (the burn part of the fee of a payment that registers addresses)
+//!   or `fee` (the fee floors of a block's payments, one record per block). `burned` is
+//!   `getsupply` `burned` and equals `outputs + registrations + fees`, the sums over the whole
+//!   list. `supported` is false on a chain with note version 2, which has no burns.
 //! * `getregistrybucket` {bucket (0..4096)} -> `{bucket, registered, root, entries: [{handle,
 //!   capability, height, index, final}]}`: every registered capability whose handle starts
 //!   with these 12 bits, ascending by handle. `registered` and `root` describe the whole
 //!   registry.
-//! * `resolveaddress` {address (a short address) | handle} -> `{found, handle, tag, capability,
+//! * `resolveaddress` {address (short or long) | handle} -> `{found, handle, tag, capability,
 //!   address, height, index, final}` or `{found: false, handle, tag}`. A caller checks that
 //!   the capability hashes to the handle (`z0_relation::registry_handle`) and waits for
 //!   `final` before paying.
@@ -148,6 +149,8 @@ fn record(n: &Node, h: u64) -> Option<BlockRec> {
             RewardRole::Staking => {}
             // Emission v2: exact by consensus, reported from the profile (`supply`).
             RewardRole::Founder | RewardRole::LaunchReserve => {}
+            // Paid out of credits that were counted when they were issued.
+            RewardRole::Claim => {}
         }
     }
     for p in &body.payments {
@@ -255,8 +258,8 @@ fn supply(n: &Node) -> Value {
         "remaining": cap - issued,
         // Fees are measured, not assumed: `paid_to_miners` is what miner notes carry above the
         // miner issuance, `burned` the rest (fees burned before the fees-to-miner rule).
-        // TODO(fees-to-miner): once that rule is final on every network, report `burned` only
-        // for heights before its activation.
+        // Once the fees-to-miner rule is final on every network, `burned` only applies to heights
+        // before its activation.
         "fees": {
             "total": fees,
             "paid_to_miners": to_miners,
@@ -296,12 +299,13 @@ fn tx_status(n: &Node, p: &Value) -> Result<Value, String> {
     if let Some(c) = p.get("commitment") {
         let c = hex64(Some(c), "commitment")?;
         let leaves = n.leaves()?;
-        let Some(leaf) = leaves.find(&c) else { return Ok(json!({"found": false, "kind": "output"})) };
+        let ledger = n.chain().ledger();
+        let Some(leaf) = leaves.find(ledger, &c) else { return Ok(json!({"found": false, "kind": "output"})) };
         // The first height whose leaf count passes this leaf.
         let (mut lo, mut hi) = (0u64, n.height());
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if leaves.count_at(mid).is_some_and(|k| k > leaf) {
+            if leaves.count_at(ledger, mid).is_some_and(|k| k > leaf) {
                 hi = mid;
             } else {
                 lo = mid + 1;
@@ -407,7 +411,7 @@ fn block_info(n: &Node, p: &Value) -> Result<Value, String> {
         .zip(&body.reward_outputs)
         .map(|(raw, c)| match RewardOpening::from_bytes(raw) {
             Ok(o) => json!({
-                "role": match o.role { RewardRole::Miner => "miner", RewardRole::Development => "development", RewardRole::Staking => "staking", RewardRole::Founder => "founder", RewardRole::LaunchReserve => "launch-reserve" },
+                "role": match o.role { RewardRole::Miner => "miner", RewardRole::Development => "development", RewardRole::Staking => "staking", RewardRole::Founder => "founder", RewardRole::LaunchReserve => "launch-reserve", RewardRole::Claim => "claim" },
                 "amount": o.amount,
                 "name": if o.role == RewardRole::Founder { founder_name(&o.capability) } else { None },
                 "address": z0_address::encode(&o.capability, chain_id).ok(),
@@ -552,6 +556,7 @@ fn burns(n: &Node, p: &Value) -> Result<Value, String> {
                 "kind": match b.kind {
                     z0_ledger::BurnKind::Output => "output",
                     z0_ledger::BurnKind::Registration => "registration",
+                    z0_ledger::BurnKind::Fee => "fee",
                 },
                 "amount": b.amount,
                 "final": b.height <= fin,
@@ -564,6 +569,7 @@ fn burns(n: &Node, p: &Value) -> Result<Value, String> {
         "supply_burned": ledger.total_burned(),
         "outputs": total(z0_ledger::BurnKind::Output),
         "registrations": total(z0_ledger::BurnKind::Registration),
+        "fees": total(z0_ledger::BurnKind::Fee),
         "count": all.len(),
         "burn_address": burn_address(n),
         "burns": list,
@@ -577,6 +583,8 @@ fn registry_entry(n: &Node, handle: &z0_relation::RegistryHandle, e: &z0_ledger:
         "height": e.height,
         "index": e.index,
         "final": e.height <= n.finalized_height(),
+        // At or below the anchor height: as deep as a note must be to be spent.
+        "settled": e.height <= n.anchor_height(),
     })
 }
 
@@ -589,17 +597,22 @@ fn registry_bucket(n: &Node, p: &Value) -> Result<Value, String> {
     Ok(json!({"bucket": bucket, "registered": registered, "root": hex::encode(root), "entries": entries}))
 }
 
-/// `resolveaddress`: the capability registered under a short address or a handle.
+/// `resolveaddress`: the capability registered under a short address, the handle of a long
+/// address, or a handle.
 fn resolve_address(n: &Node, p: &Value) -> Result<Value, String> {
     let ledger = n.chain().ledger();
     let chain_id = ledger.params().chain_id;
     let (handle, tag): (z0_relation::RegistryHandle, Option<[u8; 4]>) = match (p.get("address").and_then(Value::as_str), p.get("handle").and_then(Value::as_str)) {
-        (Some(text), None) => {
+        (Some(text), None) if z0_address::short::is_short_address(text) => {
             let short = z0_address::short::ShortAddress::decode(text, &chain_id).map_err(|e| format!("address: {e}"))?;
             (short.handle, short.tag)
         }
+        (Some(text), None) => {
+            let capability = z0_address::decode(text, chain_id).map_err(|e| format!("address: {e}"))?;
+            (z0_relation::registry_handle(&chain_id, &capability), None)
+        }
         (None, Some(h)) => (hex::decode(h).ok().and_then(|b| b.try_into().ok()).ok_or("handle: expected 32-byte hex")?, None),
-        _ => return Err("give address (a short address) or handle".into()),
+        _ => return Err("give address (a short or a long address) or handle".into()),
     };
     let tag = tag.map(hex::encode);
     let Some(e) = ledger.registered(&handle) else {

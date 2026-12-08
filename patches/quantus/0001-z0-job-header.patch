@@ -1,5 +1,5 @@
 From e964c979372754523108193b049d94f3c6ab5de9 Mon Sep 17 00:00:00 2001
-From: z0 Network <dev@z0.network>
+From: Th0rigin <85649912+th0rigin-01@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 22:49:48 +0200
 Subject: [PATCH] z0 merged mining: attach the unsealed header to
  external-miner jobs
@@ -109,7 +109,7 @@ index 4a9652e9..54d153ab 100644
 +fn z0_job_header(scale: &[u8], rewards_preimage: &[u8; 32]) -> Option<String> {
 +	const PREFIX: [u8; 7] = [0x04, 0x06, b'p', b'o', b'w', b'_', 0x80];
 +	if scale.len() != 132 + 7 + 32 || scale[132..139] != PREFIX || scale[139..] != rewards_preimage[..] {
-+		log::warn!("⛏️ z0: unexpected unsealed header layout ({} bytes); job sent without header", scale.len());
++		log::warn!("z0: unexpected unsealed header layout ({} bytes); job sent without header", scale.len());
 +		return None;
 +	}
 +	let mut out = scale[..132].to_vec();

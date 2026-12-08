@@ -115,6 +115,7 @@ fn chain(account: [u8; 32]) -> Chain {
         block_spacing: z0_mining::work::SPACING,
         half_life: z0_mining::work::HALF_LIFE,
         future_limit: z0_mining::work::FUTURE_LIMIT,
+        family_min_spacing: 0,
         treasury: TreasuryParams::dev(),
     };
     let lp = ChainParams { chain_id: [0x37; 32], protocol_version: 1, validation_tag: [0x48; 32], anchor_window: 100, payment_window: 100 };

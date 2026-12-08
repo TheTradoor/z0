@@ -11,9 +11,12 @@
 //! * Relay: a single vote is a kind 5 stake transaction with one entry, so it travels in
 //!   the existing `NewStemStake` / `NewStake` messages (`p2p`). Votes use a short Dandelion
 //!   embargo (`FAST_EMBARGO_*`): a vote is only useful for about `V` blocks.
-//! * Finality rule ([`apply_finality`]): the node finalizes `max(F_ckpt, tip - depth)`
-//!   (design section 2.7), `F_ckpt` the latest final checkpoint of the best chain. Replays apply the
-//!   same rule after every block, so a restart reaches the same finalized height.
+//! * Finality rule ([`apply_finality`]): the node finalizes `F_ckpt`, the latest final
+//!   checkpoint of the best chain, and nothing else. Depth finalizes nothing: a node that
+//!   locked `tip - depth` by itself could never leave a losing branch. Replays apply the same
+//!   rule after every block, so a restart reaches the same finalized height.
+//! * Reorg data ([`prune_reorg_data`]): without a final checkpoint the node still bounds what
+//!   it keeps: undo data for `REORG_HORIZON` blocks, side-branch bodies for the depth hint.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -30,13 +33,14 @@ pub const FAST_EMBARGO_BASE: Duration = Duration::from_secs(3);
 pub const FAST_EMBARGO_MEAN_EXTRA: Duration = Duration::from_secs(2);
 pub const FAST_EMBARGO_MAX: Duration = Duration::from_secs(10);
 
-/// Finalize `max(F_ckpt, tip - depth)`; never lower than what is already final.
-pub fn apply_finality(chain: &mut Chain, depth: Option<u64>) {
+/// Active blocks the node can disconnect when no checkpoint is final: 7 days at 30 s. A local
+/// memory bound, not finality (`LedgerError::BelowReorgHorizon`).
+pub const REORG_HORIZON: u64 = 20_160;
+
+/// Finalize the latest final checkpoint of the best chain; never lower than what is final.
+pub fn apply_finality(chain: &mut Chain) {
     let ledger = chain.ledger();
-    let tip = ledger.tip_height();
-    let by_depth = depth.map(|d| tip.saturating_sub(d)).unwrap_or(0);
-    let by_votes = ledger.checkpoint_final_height().unwrap_or(0).min(tip);
-    let target = by_depth.max(by_votes);
+    let target = ledger.checkpoint_final_height().unwrap_or(0).min(ledger.tip_height());
     // target <= tip and > finalized, so `finalize` cannot refuse it short of a bug. Finality is
     // local (it is not a validity rule), so a refusal is logged and the node keeps running.
     if target > ledger.finalized_height() {
@@ -44,6 +48,13 @@ pub fn apply_finality(chain: &mut Chain, depth: Option<u64>) {
             eprintln!("z0d: finality not advanced to height {target}: {e}");
         }
     }
+}
+
+/// Drop undo data older than the horizon and, with `side_depth`, side-branch bodies more
+/// than that many blocks below the tip.
+pub fn prune_reorg_data(chain: &mut Chain, side_depth: Option<u64>) {
+    let tip = chain.ledger().tip_height();
+    chain.prune(tip.saturating_sub(REORG_HORIZON), side_depth.map_or(0, |d| tip.saturating_sub(d)));
 }
 
 struct Entry {

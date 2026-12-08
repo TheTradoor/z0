@@ -11,8 +11,12 @@
 //! `{"result": ...}` or `{"error": ...}`), with these protections so one client cannot hurt the
 //! node:
 //! * connections: at most [`PublicRpcConfig::max_connections`] at once (beyond: `503` and close),
-//!   at most [`PublicRpcConfig::max_per_ip`] requests in flight per client (`429`);
-//! * rate: a token bucket per client (IPv4 address, IPv6 /64) and one for the whole listener;
+//!   at most [`PublicRpcConfig::max_connections_per_ip`] per client, counted from the accept
+//!   (`429` and close), and [`PublicRpcConfig::max_per_ip`] requests in flight per client (`429`);
+//! * clients: an IPv4 address or an IPv6 /64. All the /64s of one IPv6 /48 together get the
+//!   connections, requests in flight and tokens of [`NET_CLIENTS`] clients, and a client refused
+//!   by that bound takes no entry in the client table;
+//! * rate: a token bucket per client and one for the whole listener;
 //!   every method has a cost ([`method_cost`]), witness lookups and submissions cost more;
 //!   `429` with `Retry-After` when empty. A token is taken before the body is read (the cost of
 //!   a `submitpayment` for a large body), the rest after it; answers also cost by size (one
@@ -60,6 +64,8 @@ pub const PUBLIC_METHODS: &[&str] = &[
     "getstakinginfo",
     // Blocks for local scanning (trial decryption happens in the wallet).
     "getblocks",
+    // Headers, seals and body digests: a wallet follows the header chain by itself.
+    "getheaders",
     // Witness paths of a spend (read-only).
     "getanchors",
     "getnotepath",
@@ -97,11 +103,11 @@ pub fn is_public(method: &str) -> bool {
 pub fn method_cost(method: &str, params: &Value) -> f64 {
     match method {
         "submitpayment" => 30.0,
-        // One full note-tree and origin-tree path per commitment.
+        // One note-tree and one origin-tree path per commitment.
         "getspendwitness" => 4.0 + 4.0 * params.get("commitments").and_then(Value::as_array).map_or(1, Vec::len).min(64) as f64,
         "getnotepath" | "getoriginpath" => 4.0,
         "getblocks" if params.get("statements").and_then(Value::as_bool) == Some(true) => 3.0,
-        "getblocks" | "getanchors" | "getpaymentcontext" | "isspent" | "getbonds" => 2.0,
+        "getblocks" | "getheaders" | "getanchors" | "getpaymentcontext" | "isspent" | "getbonds" => 2.0,
         _ => 1.0,
     }
 }
@@ -120,10 +126,11 @@ pub fn handle_public_bounded(node: &Mutex<Node>, request: &Value, net: Option<&N
     if !is_public(method) {
         return (json!({ "error": NOT_PUBLIC }), 0);
     }
-    if method == "getblocks" {
+    if method == "getblocks" || method == "getheaders" {
         let params = request.get("params").cloned().unwrap_or(json!({}));
         let limits = rpc::GetBlocksLimits { max_answer_bytes: max_answer.min(PUBLIC_GETBLOCKS.max_answer_bytes), ..PUBLIC_GETBLOCKS };
-        return match rpc::get_blocks_limited(node, &params, limits) {
+        let answer = if method == "getblocks" { rpc::get_blocks_limited(node, &params, limits) } else { rpc::get_headers_limited(node, &params, limits) };
+        return match answer {
             Ok((v, stored)) => (json!({ "result": v }), stored),
             Err(e) => (json!({ "error": e }), 0),
         };
@@ -139,6 +146,10 @@ pub struct PublicRpcConfig {
     /// (behind a local TLS proxy). Never set it when the listener is reachable directly.
     pub trust_proxy: bool,
     pub max_connections: usize,
+    /// Connections at once per client, counted from the accept (behind a trusted proxy: from
+    /// the request head, which names the client).
+    pub max_connections_per_ip: usize,
+    /// Requests in flight per client.
     pub max_per_ip: usize,
     /// Tokens per second refilled per client, and the bucket size.
     pub rate_per_sec: f64,
@@ -165,6 +176,7 @@ impl Default for PublicRpcConfig {
         Self {
             trust_proxy: false,
             max_connections: 256,
+            max_connections_per_ip: 8,
             max_per_ip: 8,
             rate_per_sec: 20.0,
             burst: 80.0,
@@ -216,6 +228,16 @@ impl ClientKey {
             },
         }
     }
+
+    /// The /48 of an IPv6 client, as a key of its own; `None` for IPv4.
+    fn net(&self) -> Option<Self> {
+        let mut o = self.0;
+        if o[..10] == [0; 10] && o[10..12] == [0xff; 2] {
+            return None;
+        }
+        o[6..].fill(0);
+        Some(Self(o))
+    }
 }
 
 struct Bucket {
@@ -236,15 +258,24 @@ impl Bucket {
 
 struct Client {
     bucket: Bucket,
+    connections: usize,
     in_flight: usize,
     /// Large-request slots this client holds (at most one).
     large: usize,
 }
 
-/// Per-client and global request limits (token buckets and in-flight counts).
+/// Clients by key, and the IPv6 /48 networks they are in. A network is limited as
+/// [`NET_CLIENTS`] clients, whatever the number of /64s used inside it.
+#[derive(Default)]
+struct Tables {
+    clients: HashMap<ClientKey, Client>,
+    nets: HashMap<ClientKey, Client>,
+}
+
+/// Per-client and global request limits (token buckets, connection and in-flight counts).
 pub struct Limiter {
     cfg: PublicRpcConfig,
-    clients: Mutex<HashMap<ClientKey, Client>>,
+    tables: Mutex<Tables>,
     global: Mutex<Bucket>,
 }
 
@@ -257,86 +288,183 @@ pub enum Refusal {
 }
 
 const MAX_TRACKED_CLIENTS: usize = 100_000;
+/// An IPv6 /48 gets the connections, requests in flight and tokens of this many clients.
+pub const NET_CLIENTS: usize = 4;
+
+/// The entry of `key` in `map`, made if absent. `None` when the table is full of clients that
+/// are connected or owe tokens. `share` scales the bucket (1 for a client).
+fn entry<'a>(map: &'a mut HashMap<ClientKey, Client>, key: ClientKey, cfg: &PublicRpcConfig, share: f64, now: Instant) -> Option<&'a mut Client> {
+    let (rate, burst) = (cfg.rate_per_sec * share, cfg.burst * share);
+    if map.len() >= MAX_TRACKED_CLIENTS && !map.contains_key(&key) {
+        // Forget idle clients whose bucket is full again.
+        map.retain(|_, c| {
+            c.bucket.refill(rate, burst, now);
+            c.connections > 0 || c.in_flight > 0 || c.large > 0 || c.bucket.tokens < burst
+        });
+        if map.len() >= MAX_TRACKED_CLIENTS {
+            return None;
+        }
+    }
+    let c = map.entry(key).or_insert_with(|| Client { bucket: Bucket::new(burst, now), connections: 0, in_flight: 0, large: 0 });
+    c.bucket.refill(rate, burst, now);
+    Some(c)
+}
 
 impl Limiter {
     pub fn new(cfg: PublicRpcConfig) -> Self {
         let now = Instant::now();
         let global = Mutex::new(Bucket::new(cfg.global_burst, now));
-        Self { cfg, clients: Mutex::new(HashMap::new()), global }
+        Self { cfg, tables: Mutex::new(Tables::default()), global }
     }
 
-    /// Start a request of `key`; pair with [`Limiter::leave`].
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.tables.lock().unwrap().clients.len()
+    }
+
+    /// Count a connection of `key` in; false at the cap of the client or of its network.
+    /// Pair with [`Limiter::disconnect`].
+    pub fn connect(&self, key: ClientKey) -> bool {
+        let now = Instant::now();
+        let cap = self.cfg.max_connections_per_ip;
+        let mut t = self.tables.lock().unwrap();
+        let Tables { clients, nets } = &mut *t;
+        let net = match key.net() {
+            Some(n) => match entry(nets, n, &self.cfg, NET_CLIENTS as f64, now) {
+                Some(net) if net.connections < cap * NET_CLIENTS => Some(net),
+                _ => return false,
+            },
+            None => None,
+        };
+        match entry(clients, key, &self.cfg, 1.0, now) {
+            Some(c) if c.connections < cap => c.connections += 1,
+            _ => return false,
+        }
+        if let Some(net) = net {
+            net.connections += 1;
+        }
+        true
+    }
+
+    pub fn disconnect(&self, key: ClientKey) {
+        let mut t = self.tables.lock().unwrap();
+        if let Some(c) = t.clients.get_mut(&key) {
+            c.connections = c.connections.saturating_sub(1);
+        }
+        if let Some(net) = key.net().and_then(|n| t.nets.get_mut(&n)) {
+            net.connections = net.connections.saturating_sub(1);
+        }
+    }
+
+    /// Start a request of `key`; pair with [`Limiter::leave`]. A client whose network is out
+    /// of tokens or at its in-flight cap is refused before it takes a table entry.
     pub fn enter(&self, key: ClientKey) -> Result<(), Refusal> {
         let now = Instant::now();
-        let mut map = self.clients.lock().unwrap();
-        if map.len() >= MAX_TRACKED_CLIENTS && !map.contains_key(&key) {
-            // Forget idle clients whose bucket is full again.
-            let (rate, burst) = (self.cfg.rate_per_sec, self.cfg.burst);
-            map.retain(|_, c| {
-                c.bucket.refill(rate, burst, now);
-                c.in_flight > 0 || c.large > 0 || c.bucket.tokens < burst
-            });
-            if map.len() >= MAX_TRACKED_CLIENTS {
-                return Err(Refusal::RateLimited(1));
+        let cap = self.cfg.max_per_ip;
+        let mut t = self.tables.lock().unwrap();
+        let Tables { clients, nets } = &mut *t;
+        let net = match key.net() {
+            Some(n) => {
+                let net = entry(nets, n, &self.cfg, NET_CLIENTS as f64, now).ok_or(Refusal::RateLimited(1))?;
+                if net.in_flight >= cap * NET_CLIENTS {
+                    return Err(Refusal::TooManyInFlight);
+                }
+                if net.bucket.tokens < 1.0 {
+                    return Err(Refusal::RateLimited(self.wait(1.0 - net.bucket.tokens, NET_CLIENTS as f64)));
+                }
+                Some(net)
             }
-        }
-        let c = map.entry(key).or_insert_with(|| Client { bucket: Bucket::new(self.cfg.burst, now), in_flight: 0, large: 0 });
-        if c.in_flight >= self.cfg.max_per_ip {
+            None => None,
+        };
+        let c = entry(clients, key, &self.cfg, 1.0, now).ok_or(Refusal::RateLimited(1))?;
+        if c.in_flight >= cap {
             return Err(Refusal::TooManyInFlight);
         }
         c.in_flight += 1;
+        if let Some(net) = net {
+            net.in_flight += 1;
+        }
         Ok(())
     }
 
     pub fn leave(&self, key: ClientKey) {
-        if let Some(c) = self.clients.lock().unwrap().get_mut(&key) {
+        let mut t = self.tables.lock().unwrap();
+        if let Some(c) = t.clients.get_mut(&key) {
             c.in_flight = c.in_flight.saturating_sub(1);
         }
+        if let Some(net) = key.net().and_then(|n| t.nets.get_mut(&n)) {
+            net.in_flight = net.in_flight.saturating_sub(1);
+        }
+    }
+
+    /// Seconds until `missing` tokens are back in a bucket of `share` clients.
+    fn wait(&self, missing: f64, share: f64) -> u64 {
+        (missing / (self.cfg.rate_per_sec * share)).ceil().max(1.0) as u64
     }
 
     /// Take the client's one large-request slot; false if it holds it already.
     /// Pair with [`Limiter::release_large`].
     pub fn take_large(&self, key: ClientKey) -> bool {
         let now = Instant::now();
-        let mut map = self.clients.lock().unwrap();
-        let c = map.entry(key).or_insert_with(|| Client { bucket: Bucket::new(self.cfg.burst, now), in_flight: 0, large: 0 });
-        if c.large >= 1 {
-            return false;
+        let mut t = self.tables.lock().unwrap();
+        match entry(&mut t.clients, key, &self.cfg, 1.0, now) {
+            Some(c) if c.large == 0 => {
+                c.large = 1;
+                true
+            }
+            _ => false,
         }
-        c.large += 1;
-        true
     }
 
     pub fn release_large(&self, key: ClientKey) {
-        if let Some(c) = self.clients.lock().unwrap().get_mut(&key) {
+        if let Some(c) = self.tables.lock().unwrap().clients.get_mut(&key) {
             c.large = c.large.saturating_sub(1);
         }
     }
 
-    /// Charge `cost` after the work is done: the client's bucket may go into debt (down to
-    /// minus one burst), so its next requests wait.
+    /// Charge `cost` after the work is done: the buckets of the client and of its network may
+    /// go into debt (down to minus one burst), so its next requests wait.
     pub fn debit(&self, key: ClientKey, cost: f64) {
         let now = Instant::now();
-        if let Some(c) = self.clients.lock().unwrap().get_mut(&key) {
-            c.bucket.refill(self.cfg.rate_per_sec, self.cfg.burst, now);
-            c.bucket.tokens = (c.bucket.tokens - cost).max(-self.cfg.burst);
+        {
+            let mut t = self.tables.lock().unwrap();
+            let (rate, burst) = (self.cfg.rate_per_sec, self.cfg.burst);
+            if let Some(c) = t.clients.get_mut(&key) {
+                c.bucket.refill(rate, burst, now);
+                c.bucket.tokens = (c.bucket.tokens - cost).max(-burst);
+            }
+            if let Some(net) = key.net().and_then(|n| t.nets.get_mut(&n)) {
+                let share = NET_CLIENTS as f64;
+                net.bucket.refill(rate * share, burst * share, now);
+                net.bucket.tokens = (net.bucket.tokens - cost).max(-burst * share);
+            }
         }
         let mut g = self.global.lock().unwrap();
         g.refill(self.cfg.global_rate_per_sec, self.cfg.global_burst, now);
         g.tokens = (g.tokens - cost).max(-self.cfg.global_burst);
     }
 
-    /// Take `cost` tokens from `key`'s bucket and from the global one.
+    /// Take `cost` tokens from `key`'s bucket, from its network's and from the global one.
     pub fn charge(&self, key: ClientKey, cost: f64) -> Result<(), Refusal> {
         let now = Instant::now();
-        let mut map = self.clients.lock().unwrap();
-        let c = map.entry(key).or_insert_with(|| Client { bucket: Bucket::new(self.cfg.burst, now), in_flight: 0, large: 0 });
-        c.bucket.refill(self.cfg.rate_per_sec, self.cfg.burst, now);
+        let mut t = self.tables.lock().unwrap();
+        let Tables { clients, nets } = &mut *t;
+        let c = entry(clients, key, &self.cfg, 1.0, now).ok_or(Refusal::RateLimited(1))?;
         // A cost above the bucket size is charged as a full bucket.
         let cost_here = cost.min(self.cfg.burst);
         if c.bucket.tokens < cost_here {
-            return Err(Refusal::RateLimited(((cost_here - c.bucket.tokens) / self.cfg.rate_per_sec).ceil().max(1.0) as u64));
+            return Err(Refusal::RateLimited(self.wait(cost_here - c.bucket.tokens, 1.0)));
         }
+        let net = match key.net() {
+            Some(n) => {
+                let net = entry(nets, n, &self.cfg, NET_CLIENTS as f64, now).ok_or(Refusal::RateLimited(1))?;
+                if net.bucket.tokens < cost_here {
+                    return Err(Refusal::RateLimited(self.wait(cost_here - net.bucket.tokens, NET_CLIENTS as f64)));
+                }
+                Some(net)
+            }
+            None => None,
+        };
         let mut g = self.global.lock().unwrap();
         g.refill(self.cfg.global_rate_per_sec, self.cfg.global_burst, now);
         let cost_global = cost.min(self.cfg.global_burst);
@@ -345,6 +473,9 @@ impl Limiter {
         }
         g.tokens -= cost_global;
         c.bucket.tokens -= cost_here;
+        if let Some(net) = net {
+            net.bucket.tokens -= cost_here;
+        }
         Ok(())
     }
 }
@@ -385,13 +516,27 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
             let _ = respond(&stream, 503, &json!({"error": "busy"}), &[]);
             continue;
         }
+        // The client is known now, unless a trusted proxy will name it in the request head.
+        let client = stream.peer_addr().ok().map(|a| a.ip()).filter(|ip| !(shared.cfg.trust_proxy && ip.is_loopback())).map(ClientKey::of);
+        if client.is_some_and(|key| !shared.limiter.connect(key)) {
+            shared.connections.fetch_sub(1, Ordering::SeqCst);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            let _ = respond(&stream, 429, &json!({"error": "too many connections from this address"}), &[("Retry-After", "1".into())]);
+            continue;
+        }
         let s = shared.clone();
         let spawned = std::thread::Builder::new().name("public-rpc-conn".into()).stack_size(256 * 1024).spawn(move || {
-            connection(&s, stream);
+            connection(&s, stream, client.is_some());
             s.connections.fetch_sub(1, Ordering::SeqCst);
+            if let Some(key) = client {
+                s.limiter.disconnect(key);
+            }
         });
         if spawned.is_err() {
             shared.connections.fetch_sub(1, Ordering::SeqCst);
+            if let Some(key) = client {
+                shared.limiter.disconnect(key);
+            }
         }
     }
 }
@@ -514,9 +659,9 @@ impl Drop for LargeSlot<'_> {
 
 /// Serve one connection, then close it gracefully: stop sending, and read away (briefly,
 /// boundedly) what the client still sends, so a refused client receives the answer instead of
-/// a reset.
-fn connection(shared: &Shared, mut stream: TcpStream) {
-    serve_one(shared, &mut stream);
+/// a reset. `counted`: the connection is already counted against its client.
+fn connection(shared: &Shared, mut stream: TcpStream, counted: bool) {
+    serve_one(shared, &mut stream, counted);
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -530,7 +675,7 @@ fn connection(shared: &Shared, mut stream: TcpStream) {
     }
 }
 
-fn serve_one(shared: &Shared, stream: &mut TcpStream) {
+fn serve_one(shared: &Shared, stream: &mut TcpStream, counted: bool) {
     let cfg = &shared.cfg;
     let _ = stream.set_read_timeout(Some(cfg.io_timeout.min(cfg.header_timeout)));
     let _ = stream.set_write_timeout(Some(cfg.io_timeout));
@@ -561,6 +706,22 @@ fn serve_one(shared: &Shared, stream: &mut TcpStream) {
         return;
     }
     let key = ClientKey::of(client_ip(peer.ip(), &head, cfg.trust_proxy));
+    // Behind the proxy the connection counts against its client from here on.
+    struct Disconnect<'a>(&'a Limiter, ClientKey);
+    impl Drop for Disconnect<'_> {
+        fn drop(&mut self) {
+            self.0.disconnect(self.1);
+        }
+    }
+    let _connected = if counted {
+        None
+    } else {
+        if !shared.limiter.connect(key) {
+            let _ = respond(&stream, 429, &json!({"error": "too many connections from this address"}), &[("Retry-After", "1".into())]);
+            return;
+        }
+        Some(Disconnect(&shared.limiter, key))
+    };
     if shared.limiter.enter(key).is_err() {
         let _ = respond(&stream, 429, &json!({"error": "too many requests in flight from this address"}), &[("Retry-After", "1".into())]);
         return;
@@ -697,6 +858,100 @@ mod tests {
         l.debit(k, 30.0);
         assert!(matches!(l.charge(k, 1.0), Err(Refusal::RateLimited(_))));
         assert!(l.charge(other, 1.0).is_ok());
+    }
+
+    #[test]
+    fn one_ipv6_48_has_one_bound_for_all_its_64s() {
+        let cfg = PublicRpcConfig { rate_per_sec: 0.001, burst: 10.0, ..PublicRpcConfig::default() };
+        let l = Limiter::new(cfg);
+        let mut granted = 0;
+        for i in 0..2000u32 {
+            let k = ClientKey::of(format!("2001:db8:1:{i:x}::1").parse().unwrap());
+            if l.enter(k).is_ok() {
+                granted += usize::from(l.charge(k, 1.0).is_ok());
+                l.leave(k);
+            }
+        }
+        assert_eq!(granted, 40, "four client buckets for the whole /48");
+        assert!(l.tracked() <= 41, "refused clients take no table entry: {}", l.tracked());
+        // Another /48 and IPv4 clients have their own.
+        let other = ClientKey::of("2001:db8:2::1".parse().unwrap());
+        let v4 = ClientKey::of("192.0.2.1".parse().unwrap());
+        for k in [other, v4] {
+            assert!(l.enter(k).is_ok() && l.charge(k, 10.0).is_ok());
+            l.leave(k);
+        }
+        // The /48 also bounds requests in flight: four clients' worth.
+        let cfg = PublicRpcConfig { max_per_ip: 2, ..PublicRpcConfig::default() };
+        let l = Limiter::new(cfg);
+        let entered = (0..100u32).filter(|i| l.enter(ClientKey::of(format!("2001:db8:1:{i:x}::1").parse().unwrap())).is_ok()).count();
+        assert_eq!(entered, 8);
+    }
+
+    fn listener(tag: &str, cfg: PublicRpcConfig) -> (SocketAddr, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("z0public-unit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = Node::open_with(&dir, crate::NetworkParams::dev(1_700_000_000)).unwrap().0;
+        (spawn(Arc::new(Mutex::new(node)), "127.0.0.1:0", cfg, None).unwrap().addr, dir)
+    }
+
+    /// The status line of the answer, if one comes within 3 s.
+    fn status(mut s: &TcpStream) -> Option<String> {
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut buf = [0u8; 256];
+        let n = s.read(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf[..n]).lines().next()?.to_string())
+    }
+
+    fn request(addr: SocketAddr, forwarded: Option<&str>) -> Option<String> {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let body = r#"{"method":"getblockcount"}"#;
+        let from = forwarded.map(|f| format!("X-Forwarded-For: {f}\r\n")).unwrap_or_default();
+        // A refused connection may be closed before the request is written.
+        let _ = write!(s, "POST / HTTP/1.1\r\n{from}Content-Length: {}\r\n\r\n{body}", body.len());
+        status(&s)
+    }
+
+    #[test]
+    fn connections_are_capped_per_client_from_the_accept() {
+        let cfg = PublicRpcConfig { max_connections_per_ip: 3, header_timeout: Duration::from_secs(30), ..PublicRpcConfig::default() };
+        let (addr, dir) = listener("conn", cfg);
+        // Three connections that send nothing hold this client's share; the listener has room.
+        let mut idle: Vec<TcpStream> = (0..3).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        std::thread::sleep(Duration::from_millis(200));
+        let refused = TcpStream::connect(addr).unwrap();
+        assert_eq!(status(&refused).as_deref(), Some("HTTP/1.1 429 Too Many Requests"), "refused at once, nothing sent");
+        // A closed connection gives its place back.
+        idle.pop();
+        let start = Instant::now();
+        while request(addr, None).as_deref() != Some("HTTP/1.1 200 OK") {
+            assert!(start.elapsed() < Duration::from_secs(5), "the place of a closed connection is free again");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn behind_a_proxy_the_cap_is_per_forwarded_client() {
+        let cfg = PublicRpcConfig { trust_proxy: true, max_connections_per_ip: 2, header_timeout: Duration::from_secs(30), ..PublicRpcConfig::default() };
+        let (addr, dir) = listener("conn-proxy", cfg);
+        // The proxy's own connections all come from loopback: not capped as one client.
+        let _proxy: Vec<TcpStream> = (0..6).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        assert_eq!(request(addr, Some("203.0.113.1")).as_deref(), Some("HTTP/1.1 200 OK"));
+        // Two requests of one client wait for their bodies: its third is refused, another
+        // client's is served.
+        let held: Vec<TcpStream> = (0..2)
+            .map(|_| {
+                let mut s = TcpStream::connect(addr).unwrap();
+                write!(s, "POST / HTTP/1.1\r\nX-Forwarded-For: 203.0.113.1\r\nContent-Length: 26\r\n\r\n").unwrap();
+                s
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(request(addr, Some("203.0.113.1")).as_deref(), Some("HTTP/1.1 429 Too Many Requests"));
+        assert_eq!(request(addr, Some("203.0.113.2")).as_deref(), Some("HTTP/1.1 200 OK"));
+        drop(held);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

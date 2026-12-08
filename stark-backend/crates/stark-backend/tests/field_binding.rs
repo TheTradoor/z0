@@ -1,4 +1,4 @@
-//! z0 fork, security audit (docs/security-audit.md in the z0 project, recommendation R1):
+//! z0 fork, security audit:
 //! verifier field-binding mutation tests.
 //!
 //! The dusk-plonk and jf-plonk bugs were prover-supplied values that the verifier used but never

@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use stake_air::{
-    create::{build_create_m, build_create_with, encode_create_input, parse_create_input, CreateFields, CreateInput, CreateVerifier, KeyMode},
+    create::{build_create_m, build_create_with, encode_create_input, parse_create_input, setup_airs, CreateFields, CreateInput, CreateVerifier, KeyMode},
     layout::bond,
     prove::{decode_proof, encode_proof, Keys},
 };
@@ -543,4 +543,68 @@ fn bond_create_wide_7() {
 #[test]
 fn bond_create_wide_8() {
     wide(8)
+}
+
+/// One bond creation proof (one input, d2 owner binding, STAKE_NOTE=3) on the wire: size, cost,
+/// and refusal of changed bytes by the node entry.
+#[test]
+#[ignore]
+fn bond_create_wire_size() {
+    assert_eq!(note_version(), 3, "the d2 binding is a version 3 capability's");
+    let params = stake_params();
+    let base = with_d2(|| make(&spec(1)));
+    let built = build_create_m(&base.f, &base.ctx, &params, KeyMode::D2).expect("build");
+    let keys = Keys::new(&built.airs);
+    let shape = || keys.shape_verifier(stake_air::engine(20), &built.program, built.airs.len() - built.n_program_airs);
+    let t = std::time::Instant::now();
+    let inner = shape().with_prep(&setup_airs(1, note_version(), KeyMode::D2)).expect("the setup AIRs rebuild the key's preprocessed commitment");
+    let load_s = t.elapsed().as_secs_f64();
+    assert!(shape().with_prep(&setup_airs(1, note_version(), KeyMode::V1)).is_err() || cfg!(not(feature = "pqzk")), "v1 binding AIRs");
+    let v = CreateVerifier { inner, ids: built.ids.clone(), params };
+    let t = std::time::Instant::now();
+    let proof = keys.prove(built.traces).expect("proves");
+    let prove_s = t.elapsed().as_secs_f64();
+    let full = encode_proof(&proof);
+    let with_rows = payment_air::wire::encode(&v.inner.engine, &keys.vk, &proof, None).unwrap();
+    let bytes = v.inner.encode(&proof).unwrap();
+    let mut sv = stake_air::verifier::StakeVerifier::with_params(stake_params());
+    sv.create.push(v);
+    let t = std::time::Instant::now();
+    sv.verify_bond_create(&base.f.statement, &bytes, &base.ctx).expect("the creation verifies");
+    let verify_s = t.elapsed().as_secs_f64();
+    eprintln!(
+        "bond creation 1 input d2 {}: {} bytes on the wire ({} with the preprocessed rows, {} engine encoding), prove {prove_s:.1} s, \
+         verify from bytes {verify_s:.2} s, verifier load {load_s:.2} s, {}, {}",
+        payment_air::PARAMS_ID,
+        bytes.len(),
+        with_rows.len(),
+        full.len(),
+        peak_rss(),
+        bits(&keys.vk, &proof)
+    );
+    for b in changed_wire(&bytes, 48) {
+        assert!(sv.verify_bond_create(&base.f.statement, &b, &base.ctx).is_err());
+    }
+    if full != bytes {
+        assert!(sv.verify_bond_create(&base.f.statement, &full, &base.ctx).is_err(), "engine encoding on the wire");
+    }
+    if with_rows != bytes {
+        assert!(sv.verify_bond_create(&base.f.statement, &with_rows, &base.ctx).is_err(), "preprocessed rows on the wire");
+    }
+}
+
+#[test]
+fn setup_airs_have_the_preprocessed_traces_of_a_creation() {
+    let params = stake_params();
+    let mut cases = vec![(1, KeyMode::V1), (2, KeyMode::V1)];
+    if note_version() == 3 {
+        cases.extend([(1, KeyMode::D2), (2, KeyMode::D2)]);
+    }
+    for (n, mode) in cases {
+        let c = if mode == KeyMode::D2 { with_d2(|| make(&spec(n))) } else { make(&spec(n)) };
+        let built = build_create_m(&c.f, &c.ctx, &params, mode).expect("build");
+        let setup = setup_airs(n, note_version(), mode);
+        assert_eq!(setup.len(), built.airs.len());
+        assert!(preprocessed(&setup) == preprocessed(&built.airs), "{n} inputs {mode:?}");
+    }
 }

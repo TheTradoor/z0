@@ -352,7 +352,7 @@ impl VirtualMemoryPool {
     /// Coalesces adjacent free regions.
     ///
     /// The `StreamGuard` must be dropped by the caller AFTER releasing the memory manager lock.
-    /// Size and allocating stream of a live pool allocation (z0 fork).
+    /// Size and allocating stream of a live pool allocation (z0 fork, PA-4).
     #[cfg(feature = "zeroize-on-free")]
     pub(super) fn live_record(&self, ptr: *mut c_void) -> Option<(usize, crate::stream::cudaStream_t)> {
         self.malloc_regions.get(&(ptr as CUdeviceptr)).map(|r| (r.size, r.stream.as_raw()))

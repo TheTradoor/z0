@@ -1,0 +1,277 @@
+//! GUI settings (`<config dir>/wallet-gui.json`). No secrets: the RPC token stays in z0d's
+//! token file and is read from there each time; the passphrase is never stored.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use z0_wallet::store::write_private;
+use z0_wallet::sa2_prover::Sa2Config;
+use z0_wallet::{ProverConfig, WalletError};
+
+use crate::bundle::Bundle;
+use crate::platform;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    /// Follow the operating system.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn index(self) -> i32 {
+        match self {
+            Self::System => 0,
+            Self::Light => 1,
+            Self::Dark => 2,
+        }
+    }
+
+    pub fn from_index(i: i32) -> Self {
+        match i {
+            1 => Self::Light,
+            2 => Self::Dark,
+            _ => Self::System,
+        }
+    }
+}
+
+/// Where the node is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeConfig {
+    pub url: String,
+    /// z0d's `<data_dir>/rpc-token`.
+    pub token_file: PathBuf,
+    /// Light wallet: reach the chain through `public_urls` instead of the own node. Sending and
+    /// receiving work; staking needs an own node.
+    #[serde(default)]
+    pub public: bool,
+    /// Public light-wallet nodes (`z0d --public-rpc`), tried in order.
+    #[serde(default)]
+    pub public_urls: Vec<String>,
+    /// The built-in node: the wallet runs the z0d it ships with and uses the public nodes until
+    /// that node has synced. Takes precedence over `public`.
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+/// How the wallet reaches the chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeMode {
+    Builtin,
+    Public,
+    Own,
+}
+
+impl NodeConfig {
+    pub fn mode(&self) -> NodeMode {
+        match (self.builtin, self.public) {
+            (true, _) => NodeMode::Builtin,
+            (false, true) => NodeMode::Public,
+            _ => NodeMode::Own,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub node: NodeConfig,
+    /// The wallet opened last (offered on the sign-in screen).
+    pub wallet_path: Option<PathBuf>,
+    pub theme: ThemeMode,
+    /// The payment prover (Send is enabled only when it is configured).
+    pub prover: ProverConfig,
+    /// The stake prover (`sa2-prover`) for staking on a network with stake suites.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stake_prover: Option<Sa2Config>,
+    /// Register the short address with the first funds the wallet holds the keys for (sign-in,
+    /// or a payment), paying the registry burn and the fee floor.
+    pub auto_register: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            node: NodeConfig {
+                url: crate::default_node_url(),
+                token_file: platform::default_token_file(),
+                public: false,
+                public_urls: crate::public_nodes(),
+                builtin: true,
+            },
+            wallet_path: None,
+            theme: ThemeMode::System,
+            prover: ProverConfig::default(),
+            stake_prover: None,
+            auto_register: true,
+        }
+    }
+}
+
+impl Settings {
+    /// Use the provers shipped with the wallet where the settings name none that exists (a first
+    /// start, or a wallet moved to another folder). Proving keys are cached under `cache`.
+    pub fn with_bundle(mut self, bundle: &Bundle, cache: &Path) -> Self {
+        let kind = crate::network::Kind::of(crate::network());
+        if self.prover.check().is_err() {
+            if let Some(p) = bundle.payment_prover(kind, cache) {
+                self.prover = p;
+            }
+        }
+        if self.stake_prover.as_ref().is_none_or(|s| s.check().is_err()) {
+            self.stake_prover = bundle.stake_prover(kind, cache).or(self.stake_prover);
+        }
+        self
+    }
+
+    /// Load from `path`; a missing file gives the defaults, an unreadable one the defaults plus
+    /// a message for the user (the bad file is left alone until the next save).
+    pub fn load(path: &Path) -> (Self, Option<String>) {
+        match std::fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Self::default(), None),
+            Err(e) => (Self::default(), Some(format!("Could not read settings ({e}). Using defaults."))),
+            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
+                Ok(mut s) => {
+                    // Files from before the built-in node: the old default local node becomes the
+                    // built-in one, and an empty public list takes the defaults.
+                    let raw: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                    let n = &mut s.node;
+                    if raw["node"].get("builtin").is_none() && !n.public && n.url == crate::DEFAULT_NODE_URL {
+                        n.builtin = true;
+                    }
+                    if n.public_urls.is_empty() {
+                        n.public_urls = crate::public_nodes();
+                    }
+                    (s, None)
+                }
+                Err(e) => (Self::default(), Some(format!("Settings file is damaged ({e}). Using defaults."))),
+            },
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), WalletError> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        write_private(path, &serde_json::to_vec_pretty(self).expect("settings serialize"))
+    }
+}
+
+/// Normalise a node URL typed by the user: trims, adds `http://` when no scheme is given.
+pub fn normalize_url(url: &str) -> Result<String, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("Enter the node's RPC URL, for example http://127.0.0.1:9930.".into());
+    }
+    if url.chars().any(char::is_whitespace) {
+        return Err("The node URL must not contain spaces.".into());
+    }
+    let full = if url.contains("://") { url.to_string() } else { format!("http://{url}") };
+    if !(full.starts_with("http://") || full.starts_with("https://")) {
+        return Err("The node URL must start with http:// or https://.".into());
+    }
+    Ok(full)
+}
+
+/// The host part of an `http(s)://host[:port][/path]` URL.
+fn host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if let Some(v6) = authority.strip_prefix('[') {
+        return v6.split(']').next().unwrap_or(v6);
+    }
+    authority.split(':').next().unwrap_or(authority)
+}
+
+/// Whether the URL points at this computer. A remote node over plain HTTP would see the RPC
+/// token in transit, so the settings screen warns about it.
+pub fn is_local(url: &str) -> bool {
+    let h = host(url).to_ascii_lowercase();
+    h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The warning to show for `url`, if any.
+pub fn node_url_warning(url: &str) -> Option<String> {
+    let url = normalize_url(url).ok()?;
+    if is_local(&url) {
+        None
+    } else if url.starts_with("http://") {
+        Some("This node is not on this computer and the connection is not encrypted: the RPC token travels in clear. Prefer a local z0d.".into())
+    } else {
+        Some("This node is not on this computer. The wallet trusts its node for block validity. Use a node you run.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_normalisation() {
+        assert_eq!(normalize_url(" 127.0.0.1:9930 ").unwrap(), "http://127.0.0.1:9930");
+        assert_eq!(normalize_url("https://node.example:9930").unwrap(), "https://node.example:9930");
+        assert!(normalize_url("").is_err());
+        assert!(normalize_url("ftp://x").is_err());
+        assert!(normalize_url("http://a b").is_err());
+    }
+
+    #[test]
+    fn local_detection() {
+        assert!(is_local("http://127.0.0.1:9930"));
+        assert!(is_local("http://localhost:9930/"));
+        assert!(is_local("http://[::1]:9930"));
+        assert!(!is_local("http://10.0.0.2:9930"));
+        assert!(!is_local("http://127.0.0.1.evil.example:9930"), "a hostname that only starts with 127. digits");
+        assert!(node_url_warning("http://127.0.0.1:9930").is_none());
+        assert!(node_url_warning("http://192.168.1.5:9930").unwrap().contains("not encrypted"));
+        assert!(node_url_warning("https://node.example").unwrap().contains("not on this computer"));
+    }
+
+    #[test]
+    fn theme_index_roundtrip() {
+        for m in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+            assert_eq!(ThemeMode::from_index(m.index()), m);
+        }
+        assert_eq!(ThemeMode::from_index(99), ThemeMode::System);
+    }
+
+    #[test]
+    fn load_save_and_damaged_file() {
+        let d = std::env::temp_dir().join(format!("z0-gui-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let p = d.join("sub").join("wallet-gui.json");
+        let (s, warn) = Settings::load(&p);
+        assert_eq!(s, Settings::default());
+        assert!(warn.is_none());
+        let s2 = Settings { wallet_path: Some(d.join("w.json")), theme: ThemeMode::Dark, ..Settings::default() };
+        s2.save(&p).unwrap();
+        assert_eq!(Settings::load(&p).0, s2);
+        // Missing fields take defaults (forward compatible).
+        std::fs::write(&p, br#"{"theme":"light"}"#).unwrap();
+        let (s3, _) = Settings::load(&p);
+        assert_eq!(s3.theme, ThemeMode::Light);
+        assert_eq!(s3.node.url, crate::DEFAULT_NODE_URL);
+        assert_eq!(s3.node.mode(), NodeMode::Builtin, "a new install runs the built-in node");
+        assert_eq!(s3.node.public_urls, ["https://node1.z0.network", "https://node2.z0.network:9443"]);
+        // A settings file from before the built-in node: the old default moves to the built-in
+        // node, any other node stays the user's own.
+        std::fs::write(&p, br#"{"node":{"url":"http://127.0.0.1:9930","token_file":"t","public":false}}"#).unwrap();
+        let old = Settings::load(&p).0.node;
+        assert_eq!(old.mode(), NodeMode::Builtin);
+        assert_eq!(old.public_urls.len(), 2);
+        std::fs::write(&p, br#"{"node":{"url":"http://10.0.0.2:9930","token_file":"t","public":false}}"#).unwrap();
+        assert_eq!(Settings::load(&p).0.node.mode(), NodeMode::Own);
+        std::fs::write(&p, br#"{"node":{"url":"http://127.0.0.1:9930","token_file":"t","builtin":false}}"#).unwrap();
+        assert_eq!(Settings::load(&p).0.node.mode(), NodeMode::Own);
+        std::fs::write(&p, b"{not json").unwrap();
+        let (s4, warn) = Settings::load(&p);
+        assert_eq!(s4, Settings::default());
+        assert!(warn.is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

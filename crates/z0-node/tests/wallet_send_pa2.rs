@@ -79,7 +79,7 @@ fn wallet_sends_with_a_payment_air_proof() {
         let exe = PathBuf::from(var("Z0_PA2_PROVER"));
         let binding = |pk: &[u8]| z0_wallet::prover::owner_binding(&exe, &wallet_kind, pk);
         let make = |path: &std::path::Path| {
-            let form = if wallet_kind.starts_with("pa2-d2") { z0_wallet::CapabilityForm::V3(Some(&binding)) } else { z0_wallet::CapabilityForm::V3(None) };
+            let form = if wallet_kind.starts_with("pa2-d2") { z0_wallet::CapabilityForm::V3(Some((wallet_kind.as_str(), &binding))) } else { z0_wallet::CapabilityForm::V3(None) };
             let (w, _) = z0_wallet::Wallet::create_with_phrase_as("z0-dev", PASS, z0_wallet::KdfParams::insecure_for_tests(), form).unwrap();
             w.save_new(path).unwrap();
             w
@@ -106,7 +106,7 @@ fn wallet_sends_with_a_payment_air_proof() {
     assert_eq!(mine(&node, "someone-else"), 1, "the template carries the payment");
     eprintln!("block with the suite-2 payment connected in {:?} (the ledger verifies again)", t.elapsed());
     check_after_mining(&node, &mut a, &mut b, &sent, input);
-    finalize(&node, &mut a, &mut b);
+    settle(&node, &mut a, &mut b);
     eprintln!("A: {:?}\nB: {:?}", a.balance(), b.balance());
     let _ = std::fs::remove_dir_all(&d);
 }

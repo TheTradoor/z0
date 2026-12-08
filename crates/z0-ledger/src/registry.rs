@@ -18,6 +18,11 @@
 //! * the payment's public fee is at least `count x burn`. That part is burned, not paid to the
 //!   miner: the ledger takes it out of the block's fees and adds it to the burned counter.
 //!
+//! **Miner registration.** A block whose miner opening carries the full capability registers
+//! it for free, after the block's payments, when the handle is new and the block has room
+//! under `max_per_block` (`RegistryState::stage_miner`). One per block, paid for with the
+//! block's proof of work.
+//!
 //! Anyone may register any valid capability. A handle is the hash of the capability, so the
 //! entry is the same whoever pays for it.
 //!
@@ -47,7 +52,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use z0_relation::{ChainId, CommitmentFrontier, Digest64, PaymentAttachment, RegistryHandle, MAX_FRONTIER_BATCH};
+use z0_relation::{ChainId, CommitmentFrontier, Digest64, PaymentAttachment, RecipientCapability, RegistryHandle, MAX_FRONTIER_BATCH, TAGGED_CAPABILITY_VERSION};
 
 /// Registry rules of a chain. Set once, before any block (`Ledger::set_registry`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +93,9 @@ pub enum BurnKind {
     Output,
     /// The burn part of a registering payment's fee.
     Registration,
+    /// The fee floors of one block's payments (`FeeFloor`), as one record with a zero
+    /// `payment`.
+    Fee,
 }
 
 /// One burn on the active branch.
@@ -151,11 +159,13 @@ pub(crate) struct RegistryStage {
     pub(crate) fee_burned: u64,
     /// Atoms of the block's burn outputs.
     pub(crate) output_burned: u64,
+    /// The part of `fee_burned` that is fee floors.
+    floor_burned: u64,
 }
 
 pub(crate) struct RegistryUndo {
     handles: Vec<RegistryHandle>,
-    tree: Option<CommitmentFrontier>,
+    tree: Option<Box<CommitmentFrontier>>,
     burns_before: usize,
 }
 
@@ -173,6 +183,13 @@ impl RegistryStage {
     /// Everything the block burns.
     pub(crate) fn burned(&self) -> Option<u64> {
         self.fee_burned.checked_add(self.output_burned)
+    }
+
+    /// Burn a payment's fee floor out of its fee. `None`: overflow.
+    pub(crate) fn add_fee_floor(&mut self, atoms: u64) -> Option<()> {
+        self.fee_burned = self.fee_burned.checked_add(atoms)?;
+        self.floor_burned = self.floor_burned.checked_add(atoms)?;
+        Some(())
     }
 }
 
@@ -273,6 +290,27 @@ impl RegistryState {
         Ok(())
     }
 
+    /// Stage the free registration of a block's miner: the capability of its full miner
+    /// opening, after the block's payments, no burn. Skipped below the activation height, for
+    /// a capability that is not a version 3 capability of this chain, for a handle registered
+    /// on the branch or staged by a payment of the block, and when the block's registrations
+    /// already reach `max_per_block`. Returns whether it was staged.
+    pub(crate) fn stage_miner(&self, params: Option<&RegistryParams>, chain_id: ChainId, height: u64, capability: &RecipientCapability, stage: &mut RegistryStage) -> bool {
+        let Some(params) = params.filter(|p| height >= p.activation_height) else {
+            return false;
+        };
+        if capability.version() != TAGGED_CAPABILITY_VERSION || capability.chain_id() != chain_id || stage.new.len() >= params.max_per_block as usize {
+            return false;
+        }
+        let h = capability.registry_handle();
+        if self.entries.contains_key(&h) || stage.seen.contains(&h) {
+            return false;
+        }
+        stage.seen.insert(h);
+        stage.new.push((h, capability.to_bytes()));
+        true
+    }
+
     /// Apply a block's staged registrations and burns. Cannot fail on a staged block: the tree
     /// holds 2^32 leaves and a block adds at most `max_per_block`. On an error nothing changed.
     pub(crate) fn apply(&mut self, height: u64, stage: RegistryStage) -> Result<RegistryUndo, &'static str> {
@@ -293,9 +331,12 @@ impl RegistryState {
                 undo.handles.push(h);
                 index += 1;
             }
-            undo.tree = Some(before);
+            undo.tree = Some(Box::new(before));
         }
         self.burns.extend(stage.burns.into_iter().map(|(payment, kind, amount)| BurnRecord { height, payment, kind, amount }));
+        if stage.floor_burned != 0 {
+            self.burns.push(BurnRecord { height, payment: [0; 64], kind: BurnKind::Fee, amount: stage.floor_burned });
+        }
         Ok(undo)
     }
 
@@ -304,7 +345,7 @@ impl RegistryState {
             self.entries.remove(h);
         }
         if let Some(tree) = undo.tree {
-            self.tree = tree;
+            self.tree = *tree;
         }
         self.burns.truncate(undo.burns_before);
     }
@@ -314,6 +355,12 @@ impl RegistryState {
 pub fn leaf(handle: &RegistryHandle, capability: &[u8], height: u64) -> Digest64 {
     crate::hash(b"z0.ledger.registry-leaf.v1", &[handle, capability, &height.to_be_bytes()])
 }
+
+crate::snap_struct!(RegistryState { entries, tree, burns });
+crate::snap_struct!(RegistryUndo { handles, tree, burns_before });
+crate::snap_struct!(RegistryEntry { capability, height, index });
+crate::snap_struct!(BurnRecord { height, payment, kind, amount });
+crate::snap_units!(BurnKind { Output, Registration, Fee });
 
 #[cfg(test)]
 mod tests {

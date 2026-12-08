@@ -10,10 +10,10 @@ members = [
     "crates/z0-node",
     "crates/z0-address",
     "crates/z0-wallet",
+    "crates/z0-wallet-gui",
     "crates/z0-explorer",
 ]
-# The proof circuits and the stark-backend fork are their own workspaces.
-exclude = ["circuits", "stark-backend", "vendor"]
+exclude = ["circuits", "stark-backend"]
 resolver = "2"
 
 [workspace.package]
@@ -24,10 +24,11 @@ publish = false
 license = "MIT"
 repository = "https://github.com/z0-Network/z0"
 
-# The fork's vendored Plonky3 field crates: upstream p3-baby-bear / p3-monty-31 0.4.3 plus the
+# The z0 fork's vendored Plonky3 field crates: upstream p3-baby-bear / p3-monty-31 0.4.3 plus the
 # BabyBear^6 / BabyBear^10 extensions behind their `z0-pq-ext` feature (off for every upstream
 # user, so the upstream payment-air / stake-air builds are unchanged). Needed by z0-node's `pqzk`
-# feature (the zero-knowledge suites).
+# feature (the zero-knowledge suites); cargo resolves patches for every build, so the fork
+# snapshot must be present at ../zk-backend-m5 (sibling layout, like ../payment-air).
 [patch.crates-io]
 p3-baby-bear = { path = "stark-backend/vendor/p3-baby-bear" }
 p3-monty-31 = { path = "stark-backend/vendor/p3-monty-31" }

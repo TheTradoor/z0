@@ -52,14 +52,14 @@ pub(crate) fn hash_rows_packed_p24(
     num_leaves: usize,
     salts: &[BabyBear],
     salt_width: usize,
-    query_stride: usize,
+    salt_group: impl Fn(usize) -> usize + Sync,
 ) -> Vec<D16> {
     let sponge = leaf_sponge();
     let pack_width = P::WIDTH;
     let mut digests = vec![[BabyBear::ZERO; P24_DIGEST_SIZE]; num_leaves];
     let elem = |row: usize, col: usize| -> BabyBear {
         if col >= width {
-            salts[(row % query_stride) * salt_width + (col - width)]
+            salts[salt_group(row) * salt_width + (col - width)]
         } else if row < codeword_height {
             rm_vals[row * width + col]
         } else {
@@ -122,9 +122,13 @@ fn compress_layer(sponge: &P24Sponge, n: usize, pair: impl Fn(usize) -> (D16, D1
 /// Packed Merkle digest layers; same layout as `merkle::build_digest_layers_scalar`.
 pub(crate) fn build_digest_layers_packed_p24(row_hashes: Vec<D16>, rows_per_query: usize) -> Vec<Vec<D16>> {
     let _span = tracing::info_span!("p24_packed_layers", lanes = P::WIDTH).entered();
+    upper_layers_p24(group_digests_p24(row_hashes, rows_per_query))
+}
+
+/// The digest of each query group `y`: rows `y + t * qs`, `qs = row_hashes.len() / rows_per_query`.
+pub(crate) fn group_digests_p24(row_hashes: Vec<D16>, rows_per_query: usize) -> Vec<D16> {
     let sponge = node_sponge();
-    let num_leaves = row_hashes.len();
-    let qs = num_leaves / rows_per_query;
+    let qs = row_hashes.len() / rows_per_query;
     let mut prev = row_hashes;
     for _ in 0..log2_strict_usize(rows_per_query) {
         let p = &prev;
@@ -134,7 +138,13 @@ pub(crate) fn build_digest_layers_packed_p24(row_hashes: Vec<D16>, rows_per_quer
         });
         prev = next;
     }
-    let mut layers = vec![prev];
+    prev
+}
+
+/// The layers from the query-group digests up to the root.
+pub(crate) fn upper_layers_p24(leaves: Vec<D16>) -> Vec<Vec<D16>> {
+    let sponge = node_sponge();
+    let mut layers = vec![leaves];
     while layers.last().unwrap().len() > 1 {
         let p = layers.last().unwrap();
         let next = compress_layer(&sponge, p.len() / 2, |i| (p[2 * i], p[2 * i + 1]));

@@ -25,6 +25,12 @@ struct Cli {
     /// Without it the history lives in memory and restarts with the process.
     #[arg(long)]
     history_file: Option<PathBuf>,
+    /// The pools listed on the pool share pages and their payouts (docs/explorer.md).
+    #[arg(long)]
+    pool_share: Option<PathBuf>,
+    /// Status file of scripts/pool-share.sh --status-out, instead of `status_file` in the config.
+    #[arg(long)]
+    pool_status: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -49,7 +55,24 @@ fn main() -> ExitCode {
         },
         None => z0_explorer::history::History::memory(),
     };
-    match serve(Arc::new(Explorer::with_history(factory, history)), &cli.listen) {
+    let mut explorer = Explorer::with_history(factory, history);
+    if let Some(path) = &cli.pool_share {
+        match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| z0_explorer::pools::Config::parse(&t)) {
+            Ok(mut c) => {
+                if let Some(s) = &cli.pool_status {
+                    c.status_file = Some(s.clone());
+                } else if let Some(s) = c.status_file.take() {
+                    c.status_file = Some(path.parent().unwrap_or(std::path::Path::new(".")).join(s));
+                }
+                explorer = explorer.with_pool_share(c)
+            }
+            Err(e) => {
+                eprintln!("z0-explorer: {}: {e}", path.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    match serve(Arc::new(explorer), &cli.listen) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("z0-explorer: {e}");

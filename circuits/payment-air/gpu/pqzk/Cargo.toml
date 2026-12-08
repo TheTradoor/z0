@@ -3,9 +3,10 @@ name = "z0-gpu-pqzk"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Suite PA2-D2-PQZK on the GPU: the gpu/ sources (bench, diff, pa2-prover) built with payment-air feature pqzk against the stark-backend fork (feature zk)"
+description = "Suite PA2-D2-PQZK on the GPU: the z0-gpu-bench sources (bench, diff, pa2-prover) built with payment-air feature pqzk against the z0 fork at M4 (feature zk; nvcc cannot build from a UNC path, so it builds from a Windows copy of the checkouts)"
 
-# Own workspace and lockfile; the sources are ../src (cfg feature `pqzk`). See ../README.md.
+# Own workspace and lockfile; the sources are ../src (cfg feature `pqzk`). Built on Windows from a copy
+# of this directory beside the z0-gpu-bench copy (README.md); nvcc cannot build from a UNC path.
 [workspace]
 members = []
 

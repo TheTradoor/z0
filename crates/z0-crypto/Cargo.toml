@@ -1,6 +1,6 @@
 [package]
 name = "z0-crypto"
-description = "Isolated primitive integration and measurement for z0 research"
+description = "z0 post-quantum primitives: ML-DSA-87 authorization keys, ML-KEM-1024 note envelopes, encrypted seed backups"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -264,7 +264,7 @@ fn decoy_witness_through_the_public_node() {
     let n = node.lock().unwrap();
     let ledger = n.chain().ledger();
     let anchor_height = w["anchor_height"].as_u64().unwrap();
-    assert_eq!(anchor_height, ledger.finalized_height());
+    assert_eq!(anchor_height, ledger.branch_final_height(ledger.tip_height()));
     let np = &inputs[0]["note_path"];
     let siblings: Vec<[u8; 64]> = np["siblings"].as_array().unwrap().iter().map(|s| hex::decode(s.as_str().unwrap()).unwrap().try_into().unwrap()).collect();
     let path = MerklePath::new(np["leaf_index"].as_u64().unwrap(), siblings).unwrap();

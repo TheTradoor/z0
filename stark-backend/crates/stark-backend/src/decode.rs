@@ -149,9 +149,10 @@ pub(crate) fn decode_preamble<SC: DecodableConfig, R: Read>(
     mvk: Option<&MultiStarkVerifyingKey0<SC>>,
 ) -> Result<ProofPreamble<SC>> {
     let codec_version = u32::decode(reader)?;
-    if codec_version != PROOF_WIRE_VERSION {
+    let expected = PROOF_WIRE_VERSION | SC::DECODE_WIRE_FLAGS;
+    if codec_version != expected {
         return Err(Error::other(format!(
-            "CODEC_VERSION mismatch, expected: {PROOF_WIRE_VERSION}, actual: {codec_version}"
+            "CODEC_VERSION mismatch, expected: {expected}, actual: {codec_version}"
         )));
     }
     let common_main_commit = SC::decode_digest(reader)?;
@@ -434,9 +435,15 @@ pub(crate) fn decode_whir_proof<SC: DecodableConfig, R: Read>(
         let mut queries = vec_with_capped_capacity(opened.len());
         // Empty query lists may use the zero-depth sentinel.
         if !opened.is_empty() {
-            let depth = first_depth
-                .checked_sub(idx)
-                .ok_or_else(|| invalid("WHIR Merkle depth underflow"))?;
+            // z0 fork: depth zero in the first round means no paths in any round (the body of
+            // `pruned_paths`); the verifier's shape check refuses such a proof as it stands.
+            let depth = if first_depth == 0 {
+                0
+            } else {
+                first_depth
+                    .checked_sub(idx)
+                    .ok_or_else(|| invalid("WHIR Merkle depth underflow"))?
+            };
             let limit_depth = limit.map(|l| l.initial_depth - idx - 1);
             check_len(depth, limit_depth, "WHIR non-initial Merkle depth")?;
             #[cfg(feature = "compact-proof")]
@@ -652,10 +659,10 @@ fn decode_extension_arrays<SC: DecodableConfig, R: Read, const N: usize>(
 ) -> Result<Vec<[SC::EF; N]>> {
     let mut result = vec_with_capped_capacity(len);
     for _ in 0..len {
-        let mut values = [SC::EF::default(); N];
-        for value in &mut values {
-            *value = SC::decode_extension_field(reader)?;
-        }
+        // one sequence per array, as the encoder writes it
+        let values: [SC::EF; N] = SC::decode_extension_field_n(reader, N)?
+            .try_into()
+            .map_err(|_| Error::other("extension field array length"))?;
         result.push(values);
     }
     Ok(result)

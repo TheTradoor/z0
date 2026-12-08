@@ -34,10 +34,10 @@ use payment_air::{
 };
 
 use crate::{
-    attest::{attestation_program_v, parse_attestation_input, AttestationVerifier},
-    create::{create_program_m, parse_create_input, CreateVerifier, KeyMode, NOTE_V2, NOTE_V3},
-    exit::{exit_program_v, parse_exit_input, ExitVerifier},
-    unbond::{parse_unbond_input, unbond_program, UnbondVerifier},
+    attest::{self, attestation_program_v, parse_attestation_input, AttestationVerifier},
+    create::{self, create_program_m, parse_create_input, CreateVerifier, KeyMode, NOTE_V2, NOTE_V3},
+    exit::{self, exit_program_v, parse_exit_input, ExitVerifier},
+    unbond::{self, parse_unbond_input, unbond_program, UnbondVerifier},
     verifier::StakeVerifier,
 };
 
@@ -235,27 +235,49 @@ pub fn add_verifier(
     vk: openvm_stark_backend::keygen::types::MultiStarkVerifyingKey<payment_air::SC>,
     log_stacked_height: usize,
 ) -> Result<(), String> {
+    add_verifier_cached(v, program, vk, log_stacked_height, None)
+}
+
+/// [`add_verifier`] with the preprocessed commitment cached in the directory `cache` (pqzk
+/// build, see `payment_air::prep_cache`).
+pub fn add_verifier_cached(
+    v: &mut StakeVerifier,
+    program: StakeProgram,
+    vk: openvm_stark_backend::keygen::types::MultiStarkVerifyingKey<payment_air::SC>,
+    log_stacked_height: usize,
+    cache: Option<&Path>,
+) -> Result<(), String> {
     let engine = payment_air::engine(log_stacked_height);
+    let file = cache.map(|c| c.join(format!("prep_{}.bin", program.name())));
+    let cache = file.as_deref();
+    // the preprocessed commitment is rebuilt from the program's AIRs and must be the key's
     match program {
         StakeProgram::Attest => {
             let (p, ids) = attestation_program_v(v.params.open_bonds());
-            v.attestation = Some(AttestationVerifier { inner: ShapeVerifier::from_vk(engine, p, vk)?, ids });
+            let open = v.params.open_bonds();
+            let inner = ShapeVerifier::from_vk(engine, p, vk)?.with_prep_cached(|| Ok(attest::setup_airs(open)), cache)?;
+            v.attestation = Some(AttestationVerifier { inner, ids });
         }
         StakeProgram::Unbond => {
             if !v.params.open_bonds() {
                 return Err("an unbond key in a key set without open-ended bonds (note version 2)".into());
             }
             let (p, ids) = unbond_program();
-            v.unbond = Some(UnbondVerifier { inner: ShapeVerifier::from_vk(engine, p, vk)?, ids, params: v.params });
+            let inner = ShapeVerifier::from_vk(engine, p, vk)?.with_prep_cached(|| Ok(unbond::setup_airs()), cache)?;
+            v.unbond = Some(UnbondVerifier { inner, ids, params: v.params });
         }
         StakeProgram::Exit => {
             let (p, ids) = exit_program_v(v.params.note_version);
-            v.exit = Some(ExitVerifier { inner: ShapeVerifier::from_vk(engine, p, vk)?, ids, params: v.params });
+            let nv = v.params.note_version;
+            let inner = ShapeVerifier::from_vk(engine, p, vk)?.with_prep_cached(|| exit::setup_airs(nv), cache)?;
+            v.exit = Some(ExitVerifier { inner, ids, params: v.params });
         }
         StakeProgram::Create(n) => {
             let (p, ids) = create_program_m(n, v.params.note_version, v.key_mode);
+            let (nv, km) = (v.params.note_version, v.key_mode);
+            let inner = ShapeVerifier::from_vk(engine, p, vk)?.with_prep_cached(|| Ok(create::setup_airs(n, nv, km)), cache)?;
             v.create.retain(|c| c.ids.n_in != n);
-            v.create.push(CreateVerifier { inner: ShapeVerifier::from_vk(engine, p, vk)?, ids, params: v.params });
+            v.create.push(CreateVerifier { inner, ids, params: v.params });
         }
     }
     Ok(())
@@ -266,6 +288,13 @@ pub fn add_verifier(
 /// matches its manifest digest. Programs absent from the manifest stay absent (their proofs
 /// are refused).
 pub fn load(dir: &Path, manifest_sha3_512: &str, log_stacked_height: usize) -> Result<StakeVerifier, String> {
+    load_cached(dir, manifest_sha3_512, log_stacked_height, None)
+}
+
+/// [`load`] with the preprocessed commitments cached in `cache`, in a directory per manifest.
+pub fn load_cached(dir: &Path, manifest_sha3_512: &str, log_stacked_height: usize, cache: Option<&Path>) -> Result<StakeVerifier, String> {
+    let pin = manifest_sha3_512.trim().to_ascii_lowercase();
+    let cache = cache.map(|c| c.join(format!("sa2-{}", &pin[..32.min(pin.len())])));
     let (params, mode, entries) = manifest_with_mode(dir, manifest_sha3_512)?;
     let mut v = StakeVerifier::with_params(params);
     v.key_mode = mode;
@@ -274,7 +303,7 @@ pub fn load(dir: &Path, manifest_sha3_512: &str, log_stacked_height: usize) -> R
         if sha3_hex(&bytes) != digest {
             return Err(format!("key file {file} differs from its manifest digest"));
         }
-        add_verifier(&mut v, program, decode_vk(&bytes)?, log_stacked_height)?;
+        add_verifier_cached(&mut v, program, decode_vk(&bytes)?, log_stacked_height, cache.as_deref())?;
     }
     Ok(v)
 }

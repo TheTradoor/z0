@@ -14,7 +14,7 @@ use crate::{
     calculate_n_logup,
     dft::Radix2BowersSerial,
     poly_common::{eq_uni_poly, UnivariatePoly},
-    proof::{column_openings_by_rot, BatchConstraintProof, GkrProof},
+    proof::{column_openings_by_rot_cols, BatchConstraintProof, GkrProof},
     prover::{
         error::LogupZerocheckError,
         fractional_sumcheck_gkr::{fractional_sumcheck, Frac},
@@ -562,14 +562,14 @@ where
 
     // Observe common main openings first, and then preprocessed/cached
     for (helper, openings) in prover.eval_helpers.iter().zip(column_openings.iter()) {
-        for (claim, claim_rot) in column_openings_by_rot(&openings[0], helper.needs_next) {
+        for (claim, claim_rot) in column_openings_by_rot_cols(&openings[0], &helper.rot[0]).expect("openings") {
             transcript.observe_ext(claim);
             transcript.observe_ext(claim_rot);
         }
     }
     for (helper, openings) in prover.eval_helpers.iter().zip(column_openings.iter()) {
-        for part in openings.iter().skip(1) {
-            for (claim, claim_rot) in column_openings_by_rot(part, helper.needs_next) {
+        for (part, rot) in openings.iter().zip(&helper.rot).skip(1) {
+            for (claim, claim_rot) in column_openings_by_rot_cols(part, rot).expect("openings") {
                 transcript.observe_ext(claim);
                 transcript.observe_ext(claim_rot);
             }

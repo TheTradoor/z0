@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use z0_mining::parents::ProofFamily;
 use z0_mining::treasury::TreasuryParams;
 use z0_mining::Seal;
-use z0_node::p2p::{Msg, Network, PeerConn, PeerTarget, WireBlock};
+use z0_node::p2p::{Msg, Network, PeerConn, PeerLimits, PeerTarget, WireBlock, SERVED_PATIENCE};
 use z0_node::transport::Identity;
 use z0_node::store::StoredBlock;
 use z0_node::{NetworkParams, Node};
@@ -134,15 +134,15 @@ fn invalid_blocks_and_foreign_networks_are_refused() {
     let t0 = now();
     let good = mine(&a, &net_a, t0 + 1, 1);
     let addr = net_a.listen("127.0.0.1:0").unwrap();
-    let genesis = hex::encode(a.lock().unwrap().chain().ledger().genesis_id());
-    let hello = Msg::Hello { network: "z0-dev".into(), genesis: genesis.clone(), height: 0 };
+    let genesis = a.lock().unwrap().chain().ledger().genesis_id();
+    let hello = Msg::Hello { network: "z0-dev".into(), genesis, height: 0 };
 
     // A block whose seal pays a non-treasury Quantus author: consensus-invalid.
     let bad = {
         let node = a.lock().unwrap();
         let t = node.template(ProofFamily::QuantusQpow, "evil", t0 + 2).unwrap();
         let s = z0_qpow::mine(z0_qpow::test_header(7, [0x55; 32]), t.commitment, &t.target_be, 1 << 24).unwrap();
-        WireBlock { header: hex::encode(t.header.to_bytes()), seal: hex::encode(Seal::Qpow(s).to_bytes()), body: hex::encode(Node::encode_body(&t.body)) }
+        WireBlock { header: t.header.to_bytes().to_vec(), seal: Seal::Qpow(s).to_bytes(), body: Node::encode_body(&t.body) }
     };
     let size_before = std::fs::metadata(dir.join("blocks.z0")).unwrap().len();
     let s = raw_peer(addr, &[hello.clone(), Msg::NewBlock { block: bad }]);
@@ -158,12 +158,15 @@ fn invalid_blocks_and_foreign_networks_are_refused() {
     // Another network's node is refused at Hello.
     let s = raw_peer(addr, &[Msg::Hello { network: "other".into(), genesis, height: 9 }]);
     assert!(is_disconnected(s));
-    let s = raw_peer(addr, &[Msg::Hello { network: "z0-dev".into(), genesis: hex::encode([1u8; 64]), height: 9 }]);
+    let s = raw_peer(addr, &[Msg::Hello { network: "z0-dev".into(), genesis: [1u8; 64], height: 9 }]);
     assert!(is_disconnected(s));
 
-    // A malformed message inside a valid record: dropped.
+    // A malformed message inside a valid record: dropped. So is a valid one with a byte more.
     let mut s = raw_peer(addr, &[]);
     s.send_raw(b"{not json").unwrap();
+    assert!(is_disconnected(s));
+    let mut s = raw_peer(addr, &[]);
+    s.send_raw(&[z0_node::wire::encode(&Msg::GetBlocks { locator: vec![] }), vec![0]].concat()).unwrap();
     assert!(is_disconnected(s));
     // A tampered record (valid length, garbage ciphertext): fails authentication, dropped.
     let mut s = raw_peer(addr, &[]);
@@ -172,10 +175,34 @@ fn invalid_blocks_and_foreign_networks_are_refused() {
     assert!(is_disconnected(s));
     // A pre-transport node (plain length-prefixed JSON Hello): refused at the first bytes.
     let mut s = TcpStream::connect(addr).unwrap();
-    let j = serde_json::to_vec(&Msg::Hello { network: "z0-dev".into(), genesis: "00".into(), height: 0 }).unwrap();
+    let j = serde_json::to_vec(&serde_json::json!({"Hello": {"network": "z0-dev", "genesis": "00", "height": 0}})).unwrap();
     s.write_all(&(j.len() as u32).to_be_bytes()).unwrap();
     s.write_all(&j).unwrap();
     assert!(plain_is_disconnected(s));
+}
+
+#[test]
+fn a_peer_that_was_sent_blocks_gets_time_to_validate_them() {
+    let (a, net_a, dir) = node("served");
+    mine(&a, &net_a, now(), 1);
+    let idle = Duration::from_millis(500);
+    net_a.set_limits(PeerLimits { ping_interval: Duration::from_millis(200), idle_timeout: idle, ..PeerLimits::default() });
+    let addr = net_a.listen("127.0.0.1:0").unwrap();
+    // Asks for blocks, gets one, and reads nothing more (as a node busy validating a batch).
+    let mut syncing = raw_peer(addr, &[Msg::GetBlocks { locator: vec![] }]);
+    syncing.stream().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    loop {
+        if let Msg::Blocks { blocks, .. } = syncing.recv().unwrap() {
+            assert_eq!(blocks.len(), 1);
+            break;
+        }
+    }
+    let start = Instant::now();
+    std::thread::sleep(idle * 4);
+    assert_eq!(net_a.peer_count(), 1, "kept beyond the plain idle timeout");
+    wait_for("the patience to end", || net_a.peer_count() == 0);
+    assert!(start.elapsed() >= idle * (SERVED_PATIENCE - 1), "{:?}", start.elapsed());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -184,8 +211,8 @@ fn large_frames_pass_and_oversized_messages_disconnect() {
     let addr = net_a.listen("127.0.0.1:0").unwrap();
     // A 40 MiB payment message (this node refuses payments: not a reason to disconnect) splits
     // into 40 records and arrives whole; the connection then keeps working.
-    let big = "ab".repeat(20 << 20);
-    let mut s = raw_peer(addr, &[Msg::NewPayment { statement: "00".into(), proof: big, reference_height: 0, proof_suite: 1 }]);
+    let big = vec![0xab; 40 << 20];
+    let mut s = raw_peer(addr, &[Msg::NewPayment { statement: vec![0], proof: big, reference_height: 0, proof_suite: 1 }]);
     s.send(&Msg::GetBlocks { locator: vec![] }).unwrap();
     s.stream().set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     loop {
@@ -195,9 +222,9 @@ fn large_frames_pass_and_oversized_messages_disconnect() {
         }
     }
     // Over this node's 64 MiB cap: dropped.
-    let huge = "ab".repeat(33 << 20);
+    let huge = vec![0xab; 65 << 20];
     let mut s = raw_peer(addr, &[]);
-    let _ = s.send(&Msg::NewPayment { statement: "00".into(), proof: huge, reference_height: 0, proof_suite: 1 }); // the node hangs up mid-message
+    let _ = s.send(&Msg::NewPayment { statement: vec![0], proof: huge, reference_height: 0, proof_suite: 1 }); // the node hangs up mid-message
     assert!(is_disconnected(s));
 }
 
@@ -272,6 +299,35 @@ fn a_different_transport_version_is_refused_cleanly() {
     assert_eq!(u16::from_be_bytes([answer[4], answer[5]]), z0_node::transport::PROTOCOL_VERSION);
     assert_eq!(answer[6], 1, "status: refused");
     assert_eq!(answer.len(), 7, "nothing else is said");
+    assert_eq!(net_a.peer_count(), 0);
+}
+
+#[test]
+fn a_node_of_the_json_protocol_is_refused_both_ways() {
+    use z0_node::transport::{MAGIC, PROTOCOL_VERSION};
+    assert_eq!(PROTOCOL_VERSION, 2);
+    let (_a, net_a, _) = node("json-peer");
+    // It dials this node.
+    let addr = net_a.listen("127.0.0.1:0").unwrap();
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(&[MAGIC.as_slice(), &1u16.to_be_bytes()].concat()).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut answer = Vec::new();
+    s.read_to_end(&mut answer).unwrap();
+    assert_eq!(answer, [MAGIC.as_slice(), &2u16.to_be_bytes(), &[1]].concat());
+    // This node dials it, and it answers as a version 1 node does.
+    let old = TcpListener::bind("127.0.0.1:0").unwrap();
+    let old_addr = old.local_addr().unwrap();
+    let answering = std::thread::spawn(move || {
+        let (mut s, _) = old.accept().unwrap();
+        let mut head = [0u8; 6];
+        s.read_exact(&mut head).unwrap();
+        s.write_all(&[MAGIC.as_slice(), &1u16.to_be_bytes(), &[1]].concat()).unwrap();
+        head
+    });
+    let e = net_a.connect(old_addr).unwrap_err();
+    assert!(e.to_string().contains("version"), "{e}");
+    assert_eq!(answering.join().unwrap(), *[MAGIC.as_slice(), &2u16.to_be_bytes()].concat());
     assert_eq!(net_a.peer_count(), 0);
 }
 

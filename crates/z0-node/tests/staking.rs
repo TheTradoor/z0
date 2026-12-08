@@ -106,7 +106,7 @@ fn create(node: &Mutex<Node>, bond: &Bond, coin: &Coin) -> StakeTx {
     let c = net(&n);
     let l = n.chain().ledger();
     let r = n.height();
-    let a = l.finalized_height().min(r);
+    let a = l.branch_final_height(r).min(r);
     let commitment = coin.commitment(c.chain, c.protocol);
     let (leaf_index, siblings) = note_path(&n, &commitment, a);
     let o = n.leaves().unwrap().origin_path(l, &commitment, r).unwrap();
@@ -120,7 +120,7 @@ fn exit(node: &Mutex<Node>, bond: &Bond) -> StakeTx {
     let c = net(&n);
     let l = n.chain().ledger();
     let r = n.height();
-    let a = l.finalized_height().min(r);
+    let a = l.branch_final_height(r).min(r);
     let (leaf_index, siblings) = note_path(&n, &bond.commitment(&c), a);
     let context = l.bond_exit_context(l.note_root_at(a).unwrap(), r).unwrap();
     bond_exit(&c, bond, leaf_index, siblings, &context, FEE).0

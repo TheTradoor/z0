@@ -39,10 +39,10 @@ use payment_air::{
     mldsa_air::{add_mldsa_program, build_mldsa_airs, MldsaIn, MldsaNative, MldsaObjs, NTT_OUT, SIGNATURE_CONTEXT},
     mldsa_v1key::{add_v1_key_program, build_v1_key_airs, V1KeyObjs},
     ntt::{ntt_air, range_bus, ModParams, Q_DSA},
-    program::{build, evaluate, ObjId, Program, Seg, Witness},
+    program::{build, evaluate, Native, ObjId, Program, Seg, Witness},
     programs::{MERKLE_LEAF_DOMAIN, MERKLE_NODE_DOMAIN},
     sponge::{RATE_SHA3_512, SHA3_DOMAIN},
-    verifier::{ExpectedStatement, ShapeVerifier, VerifyError},
+    verifier::{zero_witness, ExpectedStatement, ShapeVerifier, VerifyError},
     F, SC,
 };
 use z0_core::Amount;
@@ -513,7 +513,21 @@ pub fn build_attestation_for_duty(
         w.bits.extend((0..DEPTH).map(|l| (ef.index >> l) & 1 == 1));
     }
     let nv = evaluate(&p, &w);
-    let built = build(&p, &nv);
+    Ok(assemble(p, ids, &nv, &key, &nat))
+}
+
+/// The AIRs of the attestation program (`open`: with the ended-set path) without a witness, in
+/// key order; a verifier rebuilds the preprocessed commitment of the key from them.
+pub fn setup_airs(open: bool) -> Vec<AirRef<SC>> {
+    let (p, ids) = attestation_program_v(open);
+    let nv = evaluate(&p, &zero_witness(&p));
+    let key = D2Key::from_pk(&[0; PK_BYTES]);
+    let nat = MldsaNative::new(&key.a_hat, &key.t1_2d_hat, &[0; SIG_BYTES]);
+    assemble(p, ids, &nv, &key, &nat).airs
+}
+
+fn assemble(p: Program, ids: AttestIds, nv: &Native, key: &D2Key, nat: &MldsaNative) -> BuiltStake<AttestIds> {
+    let built = build(&p, nv);
     let n_program_airs = built.airs.len();
     let tally = built.byte_tally.clone();
     let mult = move |o: u32, off: usize| *tally.get(&(o, off)).unwrap_or(&0);
@@ -523,7 +537,7 @@ pub fn build_attestation_for_duty(
     airs.extend(a);
     traces.extend(t);
     let stream = nv.vals[ids.dsa.stream as usize].clone();
-    let din = MldsaIn { u: 0, objs: &ids.dsa, nat: &nat, a_hat: &key.a_hat, t1_2d_hat: &key.t1_2d_hat, stream: &stream };
+    let din = MldsaIn { u: 0, objs: &ids.dsa, nat, a_hat: &key.a_hat, t1_2d_hat: &key.t1_2d_hat, stream: &stream };
     let (a, t, trs) = build_mldsa_airs(&[din], &mult, &rc, NTT_OUT);
     airs.extend(a);
     traces.extend(t);
@@ -536,7 +550,7 @@ pub fn build_attestation_for_duty(
     traces.push((nt, vec![]));
     traces.push((rc.generate_trace::<F>(), vec![]));
     airs.push(Arc::new(rc.air));
-    Ok(BuiltStake { program: p, ids, airs, traces, n_program_airs })
+    BuiltStake { program: p, ids, airs, traces, n_program_airs }
 }
 
 // ------------------------------------------------------------------------------------------
@@ -553,7 +567,10 @@ impl AttestationVerifier {
     /// is deterministic, so this equals the pinned key of a reviewed build.
     pub fn new(engine: payment_air::Engine, setup: &BuiltStake<AttestIds>) -> Self {
         let extra = setup.airs[setup.n_program_airs..].to_vec();
-        Self { inner: ShapeVerifier::new(engine, setup.program.clone(), extra), ids: setup.ids.clone() }
+        let inner = ShapeVerifier::new(engine, setup.program.clone(), extra)
+            .with_prep(&setup.airs)
+            .expect("the setup build's preprocessed commitment is its key's");
+        Self { inner, ids: setup.ids.clone() }
     }
 
     /// The checkpoint attestation (duty `checkpoint_duty_id()`).
@@ -569,10 +586,25 @@ impl AttestationVerifier {
         ctx: &TransportAttestationContext,
         duty: &[u8; 32],
     ) -> Result<(), VerifyError> {
+        self.inner.verify(proof, &self.expected(statement_bytes, ctx, duty)?)
+    }
+
+    /// [`Self::verify_for_duty`] for proof bytes off the wire.
+    pub fn verify_bytes_for_duty(
+        &self,
+        proof: &[u8],
+        statement_bytes: &[u8],
+        ctx: &TransportAttestationContext,
+        duty: &[u8; 32],
+    ) -> Result<(), VerifyError> {
+        self.inner.verify_bytes(proof, &self.expected(statement_bytes, ctx, duty)?)
+    }
+
+    fn expected(&self, statement_bytes: &[u8], ctx: &TransportAttestationContext, duty: &[u8; 32]) -> Result<ExpectedStatement, VerifyError> {
         let pubs = public_attestation(statement_bytes, ctx, duty).map_err(VerifyError::Statement)?;
         if pubs.ended_root.is_some() != self.ids.ended.is_some() {
             return Err(VerifyError::Statement("statement version differs from the verifier's program".into()));
         }
-        self.inner.verify(proof, &expected_statement(&self.ids, &pubs))
+        Ok(expected_statement(&self.ids, &pubs))
     }
 }

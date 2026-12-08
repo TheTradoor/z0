@@ -182,12 +182,6 @@ where
     ) -> Result<(StackingProof<SC>, WhirProof<SC>), RefProverError> {
         let params = self.params();
 
-        let need_rot_per_trace = ctx
-            .per_trace
-            .iter()
-            .map(|(air_idx, _)| mpk.per_air[*air_idx].vk.params.need_rot)
-            .collect_vec();
-
         // Currently alternates between preprocessed and cached pcs data
         #[cfg(not(feature = "shared-preprocessed"))]
         let pre_cached_pcs_data_per_commit: Vec<_> = ctx
@@ -247,29 +241,8 @@ where
             );
         }
 
-        let mut need_rot_per_commit = vec![need_rot_per_trace];
-        #[cfg(feature = "shared-preprocessed")]
-        {
-            let prep_rot: Vec<bool> = ctx
-                .per_trace
-                .iter()
-                .filter(|(air_idx, _)| mpk.per_air[*air_idx].preprocessed_data.is_some())
-                .map(|(air_idx, _)| mpk.per_air[*air_idx].vk.params.need_rot)
-                .collect();
-            if !prep_rot.is_empty() {
-                need_rot_per_commit.push(prep_rot);
-            }
-        }
-        for (air_idx, trace_ctx) in &ctx.per_trace {
-            let need_rot = mpk.per_air[*air_idx].vk.params.need_rot;
-            #[cfg(not(feature = "shared-preprocessed"))]
-            if mpk.per_air[*air_idx].preprocessed_data.is_some() {
-                need_rot_per_commit.push(vec![need_rot]);
-            }
-            for _ in &trace_ctx.cached_mains {
-                need_rot_per_commit.push(vec![need_rot]);
-            }
-        }
+        let present = ctx.per_trace.iter().map(|(air_idx, _)| &mpk.per_air[*air_idx].vk).collect_vec();
+        let need_rot_per_commit = crate::keygen::types::rot_columns_per_commit(&present);
         let (stacking_proof, u_prisma) =
             prove_stacked_opening_reduction_with::<SC, _, _, _, StackedReductionCpu<SC>>(
                 self,

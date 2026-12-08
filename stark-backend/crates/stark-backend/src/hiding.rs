@@ -2,7 +2,7 @@
 //!
 //! z0 zero-knowledge hardening, milestone 1. Not a zero-knowledge proof system by itself: openings
 //! of committed rows, sumcheck messages, GKR claims and WHIR values still depend on the witness
-//! (milestones 3-5 of `docs/zk-engine-plan.md` in the z0 project).
+//! (milestones 3-5).
 //!
 //! Construction. A commitment to a matrix with `rows_per_query = 2^k` rows per Merkle query is a
 //! tree whose bottom digest layer has one digest per *query group* `i in 0..query_stride`, the
@@ -92,8 +92,7 @@ where
     salts
         .try_reserve_exact(count)
         .map_err(|_| StackedPcsError::HidingSaltAllocationFailed)?;
-    let mut master = StdRng::try_from_os_rng()
-        .map_err(|_| StackedPcsError::HidingSaltEntropyUnavailable)?;
+    let mut master = master_rng()?;
     for _ in 0..num_streams {
         let mut seed = [0u8; 32];
         master.fill_bytes(&mut seed);
@@ -110,6 +109,14 @@ where
             }
         });
     Ok(salts)
+}
+
+fn master_rng() -> Result<StdRng, StackedPcsError> {
+    #[cfg(all(feature = "test-utils", feature = "zk"))]
+    if let Some(seed) = crate::zk::protocol::test_hooks::salt_seed() {
+        return Ok(StdRng::seed_from_u64(seed));
+    }
+    StdRng::try_from_os_rng().map_err(|_| StackedPcsError::HidingSaltEntropyUnavailable)
 }
 
 /// Exactly uniform element of a prime field by rejection sampling on the bit length of `p`.

@@ -27,6 +27,66 @@ pub const ELIGIBLE: u64 = 123_456 * COIN;
 pub const DEPTH: usize = 32;
 pub const _EPOCH: u64 = EPOCH_BLOCKS;
 
+/// Peak resident memory of this process (the VmHWM line), for size reports.
+pub fn peak_rss() -> String {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    s.lines().find(|l| l.starts_with("VmHWM")).unwrap_or("VmHWM unknown").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Queries, estimator bits of the key and widths of the round 0 commitments of a proof, for size
+/// reports.
+#[cfg(feature = "pqzk")]
+pub fn bits(
+    vk: &openvm_stark_backend::keygen::types::MultiStarkVerifyingKey<payment_air::SC>,
+    proof: &openvm_stark_backend::proof::Proof<payment_air::SC>,
+) -> String {
+    use openvm_stark_backend::soundness::pq::{PqEstimate, PqTarget};
+    let e = PqEstimate::estimate_for_vk(vk, openvm_stark_sdk::config::pq::p24_hash_spec(), PqTarget::QROM_128);
+    let q: Vec<usize> = vk.inner.params.whir.rounds.iter().map(|r| r.num_queries).collect();
+    let widths: Vec<usize> = proof.whir_proof.initial_round_opened_rows.iter().map(|c| c[0][0].len()).collect();
+    format!(
+        "queries {q:?}, final 2^{}, {:?}, rbr {:.2}, security {:.2}, target met {}, widths {widths:?}",
+        vk.inner.params.log_final_poly_len(),
+        vk.inner.params.whir.proximity,
+        e.rbr_bits,
+        e.security_bits,
+        e.meets_target()
+    )
+}
+
+#[cfg(not(feature = "pqzk"))]
+pub fn bits<V, P>(_: &V, _: &P) -> String {
+    String::new()
+}
+
+/// The preprocessed trace of each AIR; asserts that at least one AIR has one.
+pub fn preprocessed(airs: &[openvm_stark_backend::AirRef<payment_air::SC>]) -> Vec<Option<Vec<payment_air::F>>> {
+    let t: Vec<_> = airs
+        .iter()
+        .map(|a| openvm_stark_backend::p3_air::BaseAir::<payment_air::F>::preprocessed_trace(a.as_ref()).map(|t| t.values))
+        .collect();
+    assert!(t.iter().any(Option::is_some), "no preprocessed trace");
+    t
+}
+
+/// Wire bytes of a valid proof changed at `n` places spread over the encoding (one bit each),
+/// truncated by one byte, and extended by one byte.
+pub fn changed_wire(bytes: &[u8], n: usize) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = (0..n)
+        .map(|i| {
+            let mut b = bytes.to_vec();
+            let at = 4 + i * (b.len() - 5) / (n - 1);
+            b[at] ^= 1 << (i % 8);
+            b
+        })
+        .collect();
+    out.push(bytes[..bytes.len() - 1].to_vec());
+    let mut longer = bytes.to_vec();
+    longer.push(0);
+    out.push(longer);
+    out
+}
+
 /// The note version of this test run: `STAKE_NOTE=3` runs the bond creation and exit suites
 /// with version 3 notes (every capability the fixtures build is then a version 3 capability, so
 /// every note is a version 3 note), anything else with version 2.

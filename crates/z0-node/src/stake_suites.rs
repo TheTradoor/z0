@@ -1,6 +1,6 @@
 //! Stake proof suites beyond suite 1 (AG-1; network.json `stake_suites`), the stake counterpart
-//! of `payment_suites`. Suite 1 stays the verifier of `stake_verifier.rs` (OpenVM pins,
-//! dev-native or none) and is encoded nowhere, so blocks and journals without other suites keep
+//! of `payment_suites`. Suite 1 stays the verifier of `stake_verifier.rs` (dev-native
+//! or none) and is encoded nowhere, so blocks and journals without other suites keep
 //! their exact bytes.
 //!
 //! Two kinds, the same stake-air programs: `sa2-v1` (dedicated AIRs on openvm-stark-backend
@@ -61,7 +61,7 @@ impl StakeSuitePins {
     pub fn check(&self) -> Result<(), String> {
         let who = format!("stake_suites[suite {}]", self.suite);
         if self.suite < 2 {
-            return Err(format!("{who}: suite ids below 2 are reserved (1 = staking_proofs / dev-native)"));
+            return Err(format!("{who}: suite ids below 2 are reserved (1 = dev-native)"));
         }
         let Some(want_params) = stake_kind_params_id(&self.kind) else {
             return Err(format!("{who}: unknown kind `{}`", self.kind));
@@ -102,6 +102,7 @@ impl NodeStakeSuite {
 /// The stake-air verifier: pinned keys per program, a rebuild of every public value from the
 /// statement and the ledger's context; the upstream build (`sa2-v1`) or the zero-knowledge build
 /// (`sa2-pqzk`).
+#[cfg(any(feature = "stake-air", feature = "pqzk"))]
 macro_rules! stake_air_suite {
     ($krate:ident, $name:ident, $load:ident, $feature:literal) => {
         struct $name($krate::verifier::StakeVerifier);
@@ -143,7 +144,7 @@ macro_rules! stake_air_suite {
                 )));
             }
             let keys = dir.join(&pins.keys);
-            let v = $krate::suite::load(&keys, &pins.manifest_sha3_512, 20)
+            let v = $krate::suite::load_cached(&keys, &pins.manifest_sha3_512, 20, Some(&dir.join(crate::node::VERIFIER_CACHE)))
                 .map_err(|e| NodeError::Params(format!("stake_suites[suite {}] {}: {e}; refusing to start", pins.suite, keys.display())))?;
             Ok(Box::new($name(v)))
         }
@@ -171,7 +172,7 @@ fn pqzk_suite_verifier(pins: &StakeSuitePins, _: &Path) -> Result<Box<dyn StakeP
     )))
 }
 
-fn suite_verifier(pins: &StakeSuitePins, dir: &Path) -> Result<Box<dyn StakeProofVerifier>, NodeError> {
+pub(crate) fn suite_verifier(pins: &StakeSuitePins, dir: &Path) -> Result<Box<dyn StakeProofVerifier>, NodeError> {
     if pins.kind == "sa2-pqzk" {
         pqzk_suite_verifier(pins, dir)
     } else {

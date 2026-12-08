@@ -1,11 +1,12 @@
 //! z0 fork, ZK milestones 3.4-3.6 (feature `zk`): the masked protocol in the real SWIRL prover and
-//! verifier. Design: docs/zk-engine-plan.md sections 13.10-13.12 in the z0 project.
+//! verifier.
 //!
 //! **Randomness of one proof** (sampled from the OS CSPRNG before the common-main commitment):
 //!
 //! * the EF *mask vector* (blocks, in order): ZK-GKR masks ([`ZkGkrMasks`]); `2T` per-AIR LogUp
 //!   offsets; the batch-constraint Libra mask (a [`SkipMask`] whose univariate part has the
-//!   blinded round-0 degree); one *blinder* cell per column claim and rotation (M3.5); fresh
+//!   blinded round-0 degree); one *blinder* cell per column claim and rotation (M3.5, zero for
+//!   the public preprocessed columns); fresh
 //!   random padding up to a power of two (at least the main WHIR's initial query footprint,
 //!   **[CR]** pre-M4 heuristic);
 //! * two random base-field columns `R_1, R_2` of the stacked height (M3.6, masks the stacked
@@ -42,7 +43,7 @@ use p3_maybe_rayon::prelude::*;
 use rand::{rngs::StdRng, RngCore, SeedableRng};
 
 use super::{
-    gkr::{leaf_mask_offset, mask_vector_len, prove_zk_gkr_steps, verify_zk_gkr_steps, ZkGkrError, ZkGkrMasks, ZkGkrOutput, ZkGkrStep},
+    gkr::{leaf_mask_offset, mask_vector_len, prove_zk_gkr_steps, prove_zk_gkr_steps_owned, verify_zk_gkr_steps, ZkGkrError, ZkGkrMasks, ZkGkrOutput, ZkGkrStep},
     mask_vector::LinearClaim,
     masked_skip_sumcheck::{skip_domain, SkipMask},
     masked_sumcheck::{uniform_ext, MaskPoly},
@@ -74,6 +75,8 @@ pub struct ZkTraceShape {
     pub has_preprocessed: bool,
     /// Part widths in opening order: common main, preprocessed (if any), cached mains.
     pub parts: Vec<usize>,
+    /// Per part, per column: the column has a rotation claim (read on the next row).
+    pub rot: Vec<Vec<bool>>,
 }
 
 impl ZkTraceShape {
@@ -88,6 +91,7 @@ impl ZkTraceShape {
             need_rot: vk.params.need_rot,
             has_preprocessed: w.preprocessed.is_some(),
             parts,
+            rot: vk.rot_columns(),
         }
     }
 }
@@ -405,12 +409,13 @@ impl ZkLayout {
         let zd = r0.exp_power_of_2(self.l_skip) - EF::ONE;
         let r0_pows: Vec<EF> = r0.powers().take(self.blind_deg).collect();
         let mut lam = EF::ONE;
-        // Claims in t_claims order: claim j has weight lambda^{2j} (plain) and lambda^{2j+1} (rot).
+        // Claims in t_claims order: claim j has weight lambda^{2j} (plain) and lambda^{2j+1} (rot);
+        // a rotation claim exists only for a column read on the next row.
         let mut need_rot = vec![false; self.num_claims];
         for (trace, t) in self.traces.iter().enumerate() {
             for p in 0..t.parts.len() {
                 for c in 0..t.parts[p] {
-                    need_rot[self.claim_index(trace, p, c)] = t.need_rot;
+                    need_rot[self.claim_index(trace, p, c)] = t.rot[p][c];
                 }
             }
         }
@@ -537,6 +542,7 @@ pub mod test_hooks {
         static ZERO: RefCell<bool> = const { RefCell::new(false) };
         static SCALE: RefCell<u64> = const { RefCell::new(1) };
         static BLINDERS: RefCell<Option<u64>> = const { RefCell::new(None) };
+        static SALTS: RefCell<u64> = const { RefCell::new(0) };
     }
 
     /// Draw the blinder cells from this seed, independently of the other randomness and of the
@@ -549,9 +555,21 @@ pub mod test_hooks {
         BLINDERS.with(|s| *s.borrow())
     }
 
-    /// Seed the ZK RNG of the next proofs on this thread (`None`: OS CSPRNG).
+    /// Seed the ZK RNG and the Merkle salts of the next proofs on this thread (`None`: OS
+    /// CSPRNG).
     pub fn set_mask_seed(seed: Option<u64>) {
         SEED.with(|s| *s.borrow_mut() = seed);
+        SALTS.with(|s| *s.borrow_mut() = 0);
+    }
+
+    pub(crate) fn salt_seed() -> Option<u64> {
+        let seed = seed()?;
+        let n = SALTS.with(|s| {
+            let mut s = s.borrow_mut();
+            *s += 1;
+            *s
+        });
+        Some(seed ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15))
     }
 
     /// All ZK randomness zero (the unmasked control).
@@ -849,7 +867,6 @@ impl<SC: StarkProtocolConfig> ZkProver<'_, SC> {
         let mut rng = zk_rng();
         let factor = SC::F::from_u64(rand_factor());
         let ef_factor = SC::EF::from(factor);
-        #[allow(unused_mut)]
         let mut vector: Vec<SC::EF> = (0..layout.table_len())
             .map(|_| uniform_ext::<SC::F, SC::EF>(&mut rng) * ef_factor)
             .collect();
@@ -858,6 +875,14 @@ impl<SC: StarkProtocolConfig> ZkProver<'_, SC> {
             let mut b = StdRng::seed_from_u64(seed);
             for v in &mut vector[layout.blind_offset()..layout.len()] {
                 *v = uniform_ext::<SC::F, SC::EF>(&mut b);
+            }
+        }
+        // preprocessed traces are public: no blinder, so a verifier can evaluate their openings
+        for (trace, t) in layout.traces.iter().enumerate().filter(|(_, t)| t.has_preprocessed) {
+            for c in 0..t.parts[1] {
+                let j = layout.claim_index(trace, 1, c);
+                vector[layout.blinder_cell(j, false)] = SC::EF::ZERO;
+                vector[layout.blinder_cell(j, true)] = SC::EF::ZERO;
             }
         }
         let h = layout.stacked_height();
@@ -962,6 +987,16 @@ impl<SC: StarkProtocolConfig> ZkProver<'_, SC> {
         leaves: &[Frac<SC::EF>],
     ) -> Result<Vec<SC::EF>, String> {
         self.prove_gkr_with(ts, leaves.len(), |ts, masks| prove_zk_gkr_steps::<SC, TS>(ts, masks, leaves))
+    }
+
+    /// [`Self::prove_gkr`] on owned leaves, freed as soon as they are read.
+    pub fn prove_gkr_owned<TS: FiatShamirTranscript<SC>>(
+        &mut self,
+        ts: &mut TS,
+        leaves: Vec<Frac<SC::EF>>,
+    ) -> Result<Vec<SC::EF>, String> {
+        let n = leaves.len();
+        self.prove_gkr_with(ts, n, |ts, masks| prove_zk_gkr_steps_owned::<SC, TS>(ts, masks, leaves))
     }
 
     /// [`Self::prove_gkr`] with device-supplied ZK-GKR steps (e.g. a GPU implementation of

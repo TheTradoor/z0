@@ -66,6 +66,15 @@ pub struct StridedColMajorMatrixView<'a, F> {
 }
 
 impl<F> ColMajorMatrix<F> {
+    /// A matrix without entries.
+    pub(crate) fn empty() -> Self {
+        Self {
+            values: Vec::new(),
+            width: 0,
+            height: 0,
+        }
+    }
+
     pub fn new(values: Vec<F>, width: usize) -> Self {
         assert_eq!(values.len() % width, 0);
         let height = values.len() / width;

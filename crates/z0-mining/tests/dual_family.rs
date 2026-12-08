@@ -35,6 +35,7 @@ fn params() -> WorkParams {
         block_spacing: z0_mining::work::SPACING,
         half_life: z0_mining::work::HALF_LIFE,
         future_limit: z0_mining::work::FUTURE_LIMIT,
+        family_min_spacing: 0,
         treasury: z0_mining::treasury::TreasuryParams::dev(),
     }
 }
@@ -82,12 +83,10 @@ fn both_families_mine_one_chain_at_120s_each() {
     let tip = balanced_prefix(&mut c);
     assert_eq!(c.tip_family_blocks(), vec![10, 10]);
     assert_eq!(c.ledger().tip_height(), 20);
-    // Each family is on its own 120 s schedule. The first SHA block counted one active family
-    // (60 s, QPoW had not mined yet), so SHA is 60 s behind its schedule: 2^(60/HALF_LIFE)
-    // above its initial target, within 0.03%.
+    // Each family is on its own 120 s schedule from the genesis: both count as active
+    // before their first block, so SHA is exactly on schedule.
     let next_sha = c.template(&tip, SHA, &BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![] }, G + 1260).unwrap();
-    let t = next_sha.target_value();
-    assert!(t > U320::pow2(250) && t < U320::pow2(250).checked_add(U320::pow2(239)).unwrap(), "{t:?}");
+    assert_eq!(next_sha.target_value(), U320::pow2(250));
     assert_eq!(next_sha.family, 0);
 }
 
@@ -136,14 +135,13 @@ fn chain_stays_live_when_one_family_disappears() {
         tip = mine_on(&mut c, tip, SHA, (i % 250) as u8, t).unwrap().0;
     }
     assert_eq!(c.tip_family_blocks(), vec![10 + n, 10]);
-    // SHA stayed on its schedule (target near initial); QPoW got ~4x easier with chain time.
-    // QPoW's schedule is anchored at its first block (G + 60), so it is 60 s short of two
-    // half-lives behind: just under 2^249 x 4 = 2^251.
+    // SHA stayed near its schedule. QPoW was on schedule when it left: the first half-life of
+    // chain time halves its work, the second ten more times, so it is at the easiest target.
     let sha = c.template(&tip, SHA, &empty(), t + 60).unwrap().target_value();
     let qpow = c.template(&tip, QPOW, &empty(), t + 60).unwrap().target_value();
     assert!(sha.bits() == 250 || sha.bits() == 251, "sha target bits {}", sha.bits());
-    assert!(qpow > U320::pow2(250).checked_add(U320::pow2(249)).unwrap() && qpow < U320::pow2(251), "qpow target {qpow:?}");
-    // The last QPoW block is now outside the 2880-block window: SHA alone spaces for one family.
+    assert_eq!(qpow, U320::pow2(255));
+    // The last QPoW block is now outside the activity window: SHA alone spaces for one family.
     assert_eq!(c.tip_active_families(), 1);
     assert_eq!(c.tip_family_spacing(), vec![60, 120]);
     // And a returning GPU block is accepted.
@@ -151,31 +149,26 @@ fn chain_stays_live_when_one_family_disappears() {
 }
 
 #[test]
-fn one_family_attacker_needs_more_than_its_share() {
-    // Common balanced prefix, then: honest branch adds SHA + QPoW; attacker branch adds only SHA.
+fn one_family_alone_does_not_outweigh_two() {
+    // Common balanced prefix, then the honest branch adds four blocks, SHA and QPoW in turn.
+    // A block weighs the same whichever family mined it, although the QPoW target (2^249)
+    // takes twice the work of the SHA target (2^250).
     let mut c = chain();
     let p = balanced_prefix(&mut c);
-    let (h1, _) = mine_on(&mut c, p, SHA, 201, G + 1260).unwrap();
-    let (h2, how) = mine_on(&mut c, h1, QPOW, 202, G + 1320).unwrap();
-    assert_eq!(how, Submitted::Extended);
-    // Attacker: two SHA blocks (2^250 targets) against one SHA + one QPoW (2^249 target, twice
-    // the work). Score: honest (12w)(24w) = 288 w^2 > attacker (13w)(22w) = 286 w^2.
-    let (a1, how) = mine_on(&mut c, p, SHA, 101, G + 1260).unwrap();
-    assert_eq!(how, Submitted::SideBranch);
-    let (a2, how) = mine_on(&mut c, a1, SHA, 102, G + 1380).unwrap();
-    assert_eq!(how, Submitted::SideBranch, "two one-family blocks must not beat one block of each family");
-    assert_eq!(c.ledger().tip_id(), h2);
-    // Enough extra one-family work does win (the rule is a weighting, not a hard requirement).
-    let mut tip = a2;
-    let mut reorganized = false;
+    let mut honest = p;
     for k in 0..4u64 {
-        let (id, how) = mine_on(&mut c, tip, SHA, 103 + k as u8, G + 1500 + 120 * k).unwrap();
-        tip = id;
-        if how == Submitted::Reorganized {
-            reorganized = true;
-            break;
-        }
+        let (id, how) = mine_on(&mut c, honest, if k % 2 == 0 { SHA } else { QPOW }, 201 + k as u8, G + 1260 + 60 * k).unwrap();
+        assert_eq!(how, Submitted::Extended);
+        honest = id;
     }
-    assert!(reorganized);
-    assert_eq!(c.ledger().tip_id(), tip);
+    // Attacker: SHA only. In the prefix SHA holds 5 of the latest 11 blocks, so the first
+    // block of the branch carries full weight and every later one a quarter: ten blocks do
+    // not outweigh four.
+    let mut tip = p;
+    for k in 0..10u64 {
+        let (id, how) = mine_on(&mut c, tip, SHA, 101 + k as u8, G + 1261 + 60 * k).unwrap();
+        assert_eq!(how, Submitted::SideBranch, "block {}", k + 1);
+        tip = id;
+    }
+    assert_eq!(c.ledger().tip_id(), honest);
 }

@@ -114,6 +114,23 @@ impl CommitmentFrontier {
         }
     }
 
+    /// Leaf count, subtree nodes and root, for [`Self::from_parts`].
+    pub fn parts(&self) -> (u64, [Digest64; FRONTIER_DEPTH], Digest64) {
+        (self.leaf_count, self.nodes, self.root)
+    }
+
+    /// The frontier with these parts; `None` unless the nodes give the root.
+    pub fn from_parts(chain_id: ChainId, leaf_count: u64, nodes: [Digest64; FRONTIER_DEPTH], root: Digest64) -> Option<Self> {
+        if leaf_count > FRONTIER_CAPACITY {
+            return None;
+        }
+        let mut f = Self::new(chain_id);
+        f.leaf_count = leaf_count;
+        f.nodes = nodes;
+        f.root = root;
+        (leaf_count == FRONTIER_CAPACITY || f.padded_root() == root).then_some(f)
+    }
+
     pub(crate) fn staging_copy(&self) -> Self {
         Self {
             chain_id: self.chain_id,

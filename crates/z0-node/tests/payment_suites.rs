@@ -69,6 +69,19 @@ fn suite_without_the_feature_refuses_to_start() {
     assert!(format!("{err:?}").contains("payment-air"), "{err:?}");
 }
 
+/// A z0d built without `pqzk` cannot check main proofs, so it refuses the main payment suite
+/// instead of starting on a network whose blocks it would not verify.
+#[cfg(not(feature = "pqzk"))]
+#[test]
+fn the_main_suite_without_pqzk_refuses_to_start() {
+    let dir = tmp("nopqzk");
+    let mut p = NetworkParams::dev(1_700_000_000);
+    let (suite, kind) = z0_node::profile::rules::PAYMENT_SUITE;
+    p.payment_suites = vec![PaymentSuitePins { suite, kind: kind.into(), params_id: z0_node::profile::rules::PARAMS_ID.into(), ..pins(suite) }];
+    let err = Node::open_with(&dir, p).err().expect("refused");
+    assert!(format!("{err:?}").contains("without the `pqzk` feature"), "{err:?}");
+}
+
 /// With the feature: a real key directory (`Z0_PA2_KEYS`, made by payment-air
 /// `examples/export_keys`) and its manifest digest (`Z0_PA2_MANIFEST`).
 #[cfg(feature = "payment-air")]

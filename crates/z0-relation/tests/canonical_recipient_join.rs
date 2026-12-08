@@ -1,4 +1,4 @@
 #![forbid(unsafe_code)]
 
-#[path = "../../../testdata/canonical-recipient-join/join.rs"]
+#[path = "../../../research/canonical-recipient-join/join.rs"]
 mod join;

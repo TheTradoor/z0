@@ -160,6 +160,56 @@ fn with_bond(base: &Exit, f: impl FnOnce(&mut BondBytes)) -> Exit {
 }
 
 #[test]
+fn setup_airs_have_the_preprocessed_traces_of_an_exit() {
+    let e = standard();
+    let built = build_exit_with(&e.f, &e.ctx, &stake_params()).expect("build");
+    let setup = stake_air::exit::setup_airs(note_version()).expect("setup AIRs");
+    assert_eq!(setup.len(), built.airs.len());
+    assert!(preprocessed(&setup) == preprocessed(&built.airs));
+}
+
+/// One bond exit proof on the wire: size, cost, and refusal of changed bytes by the node entry.
+#[test]
+#[ignore]
+fn bond_exit_wire_size() {
+    let e = standard();
+    let built = build_exit_with(&e.f, &e.ctx, &stake_params()).expect("build");
+    let keys = Keys::new(&built.airs);
+    let t = std::time::Instant::now();
+    let inner = keys
+        .shape_verifier(stake_air::engine(20), &built.program, built.airs.len() - built.n_program_airs)
+        .with_prep(&stake_air::exit::setup_airs(note_version()).expect("setup AIRs"))
+        .expect("the setup AIRs rebuild the key's preprocessed commitment");
+    let load_s = t.elapsed().as_secs_f64();
+    let v = ExitVerifier { inner, ids: built.ids.clone(), params: stake_params() };
+    let t = std::time::Instant::now();
+    let proof = keys.prove(built.traces).expect("proves");
+    let prove_s = t.elapsed().as_secs_f64();
+    let full = encode_proof(&proof);
+    let bytes = v.inner.encode(&proof).unwrap();
+    let report = bits(&keys.vk, &proof);
+    let mut sv = stake_air::verifier::StakeVerifier::with_params(stake_params());
+    sv.exit = Some(v);
+    let t = std::time::Instant::now();
+    sv.verify_bond_exit(&e.f.statement, &bytes, &e.ctx).expect("the exit verifies");
+    let verify_s = t.elapsed().as_secs_f64();
+    eprintln!(
+        "bond exit {}: {} bytes on the wire ({} engine encoding), prove {prove_s:.1} s, verify from bytes {verify_s:.2} s, \
+         verifier load {load_s:.2} s, {}, {report}",
+        payment_air::PARAMS_ID,
+        bytes.len(),
+        full.len(),
+        peak_rss()
+    );
+    for b in changed_wire(&bytes, 48) {
+        assert!(sv.verify_bond_exit(&e.f.statement, &b, &e.ctx).is_err());
+    }
+    if full != bytes {
+        assert!(sv.verify_bond_exit(&e.f.statement, &full, &e.ctx).is_err(), "engine encoding on the wire");
+    }
+}
+
+#[test]
 fn exit_transport_matches_stake_dev_encoder() {
     let e = standard();
     let k = e.f.k;

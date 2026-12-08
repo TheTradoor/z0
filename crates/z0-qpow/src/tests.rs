@@ -5,13 +5,25 @@ fn bytes(seed: u8, n: usize) -> Vec<u8> {
     (0..n).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed).rotate_left(3)).collect()
 }
 
+const QUANTUS_VECTORS: &str = include_str!("../testdata/quantus-vectors.txt");
+
+fn vectors(kind: &str) -> Vec<Vec<String>> {
+    QUANTUS_VECTORS
+        .lines()
+        .filter(|l| l.starts_with(kind))
+        .map(|l| l.split_whitespace().skip(1).map(str::to_string).collect())
+        .collect()
+}
+
 #[test]
 fn hash_matches_upstream_qpow_math_exactly() {
-    for seed in 0..64u8 {
+    let v = vectors("hash ");
+    assert_eq!(v.len(), 64);
+    for row in v {
+        let seed: u8 = row[0].parse().unwrap();
         let pre: [u8; 32] = bytes(seed, 32).try_into().unwrap();
         let nonce: [u8; 64] = bytes(seed ^ 0x5a, 64).try_into().unwrap();
-        let ours = U512::from_big_endian(&nonce_hash(&pre, &nonce));
-        assert_eq!(ours, qpow_math::get_nonce_hash(pre, nonce), "seed {seed}");
+        assert_eq!(hex::encode(nonce_hash(&pre, &nonce)), row[1], "seed {seed}");
     }
 }
 
@@ -25,8 +37,9 @@ fn mined_seal_is_also_quantus_valid_at_equivalent_difficulty() {
     let seal = mine(header, commitment, &target, 10_000).expect("found");
     assert_eq!(seal.check(&commitment, &target), Ok(()));
     // Same work under Quantus' rule with difficulty 8 (target MAX/8 > z0 target region).
-    let (ok, _) = qpow_math::is_valid_nonce(pre, seal.nonce, U512::from(8u32));
-    assert!(ok);
+    let v = vectors("seal ");
+    assert_eq!((hex::encode(seal.nonce).as_str(), v[0][1].as_str()), (v[0][0].as_str(), "true"));
+    assert!(crate::relay::meets_difficulty(&pre, &seal.nonce, U512::from(8u32)));
     assert_eq!(QuantusSeal::from_bytes(&seal.to_bytes()), Some(seal));
 }
 

@@ -424,7 +424,7 @@ fn double_and_surround_votes_on_chain_and_as_evidence() {
     let other = VoteLink { target_id: [0xEE; 64], ..l12 };
     let sig_a = signer(0).sign(&NET.chain, &l02).unwrap();
     let sig_b = signer(0).sign(&NET.chain, &other).unwrap();
-    let ev = VoteEvidence { first: (l02, sig_a.clone()), second: (other, sig_b.clone()), registration: registration(0) };
+    let ev = VoteEvidence { first: (l02, sig_a.clone()), second: (other, sig_b.clone()), registration: registration(0), second_registration: None };
     // Not an offence: the same link twice (two signatures of one message).
     let same = VoteEvidence { second: (l02, signer(0).sign(&NET.chain, &l02).unwrap()), ..ev.clone() };
     assert_eq!(vote_error(h.try_block(vec![same.to_tx(vec![])])), VoteReject::NotAnOffence);
@@ -456,6 +456,7 @@ fn double_and_surround_votes_on_chain_and_as_evidence() {
         first: (l23, k.sign(&NET.chain, &l23).unwrap()),
         second: (VoteLink { source_slot: ROOT + 1, ..x }, k.sign(&NET.chain, &VoteLink { source_slot: ROOT + 1, ..x }).unwrap()),
         registration: att.statement.clone(),
+        second_registration: None,
     };
     assert_eq!(vote_error(h.try_block(vec![ev2.to_tx(vec![])])), VoteReject::BadRegistration, "no proof for a foreign registration");
     h.block(vec![ev2.to_tx(att.proof.clone())]);
@@ -621,7 +622,7 @@ fn hourly_key_periods_registrations_offline_bonds_and_pruning() {
     let tx = reg(&h, 2, 0xD8, P0 + 24);
     h.block(vec![tx]);
     assert_eq!(h.l.vote_keys(P0 + 24).len(), 1);
-    assert_eq!(h.l.vote_denominator(P0 + 24), 3 * D1000, "max of W_elig(10) and W_elig(11)");
+    assert_eq!(h.l.vote_denominator(P0 + 24), 3 * D1000, "W_elig(10), its registration epoch");
     let refused = h.try_block(vec![reg(&h, 2, 0xD9, P0 + 24)]);
     assert!(matches!(refused, Err(LedgerError::Stake { reason: StakeReject::VoteNullifierUsed, .. })), "{refused:?}");
     let refused = h.try_block(vec![reg(&h, 1, 0xB0, P0 + 26)]);
@@ -648,6 +649,116 @@ fn hourly_key_periods_registrations_offline_bonds_and_pruning() {
     assert_eq!(h.l.vote_keys(P0 + 2).len(), 2);
 }
 
+/// Tallies, per-key links and registrations stay bounded over a long run: each is pruned once
+/// it is below the finalized height and can no longer take a vote. A restart from the journal
+/// gives the same state, a reorg above the final height still votes, and evidence against a
+/// pruned registration inside the evidence window is accepted with the registration's proof.
+#[test]
+fn vote_state_stays_bounded_over_a_long_run() {
+    let mut h = setup(&[D1000, D1000, D1000]);
+    let seed = |i: usize, q: u64| if q == P0 { fresh(i) } else { 0xA0 + 24 * i as u8 + q.saturating_sub(P0 + 2) as u8 };
+    let end = (P0 + 25) * K + 20;
+    let (mut most_tallies, mut most_keys) = (0, 0);
+    let mut ctx10 = None;
+    while h.tip() < end {
+        let next = h.tip() + 1;
+        let mut txs = vec![];
+        if next == A + 60 {
+            ctx10 = Some(h.l.attestation_context().unwrap());
+        }
+        if let (Some(ctx), true) = (&ctx10, (A + 60..A + 84).contains(&next)) {
+            let q = P0 + 2 + next - (A + 60);
+            for i in 0..3 {
+                let (li, sibs) = h.note_path(&bond(i, D1000).commitment(&NET), 10 * L);
+                txs.push(register(&NET, &bond(i, D1000), li, sibs, ctx, seed(i, q), q).0);
+            }
+        }
+        if next % 10 == 1 {
+            if let Some(l) = h.l.vote_target() {
+                let keys = h.l.vote_keys(l.period);
+                let own: Vec<(u32, VoteSigner)> = (0..3)
+                    .map(|i| VoteSigner::from_seed(&Zeroizing::new([seed(i, l.period); 32])))
+                    .filter_map(|s| keys.iter().find(|k| k.key_id == z0_ledger::finality::key_id(&s.public_key())).map(|k| (k.index, s)))
+                    .collect();
+                if !own.is_empty() {
+                    txs.push(batch_by(&l, &own));
+                }
+            }
+        }
+        h.tracked(&[], txs);
+        most_tallies = most_tallies.max(h.l.link_tallies().len());
+        most_keys = most_keys.max((P0..=P0 + 26).map(|q| h.l.vote_keys(q).len()).sum::<usize>());
+    }
+    let justified = h.l.justified_slots().len();
+    assert!(justified > 120, "{justified} justified slots");
+    assert!(h.l.final_slot().unwrap() >= end / 10 - 2);
+    assert!(most_tallies <= 20, "at most (depth + V)/N + 2 tallies, not one per slot: {most_tallies}");
+    assert!(most_keys <= 3 * 24 + 3, "{most_keys}");
+    assert_eq!(h.l.link_tally(ROOT, ROOT + 1).count, 0, "pruned");
+    assert!(h.l.justified_slots().iter().any(|(s, _)| *s == ROOT + 1), "justification stays");
+    assert!(h.l.vote_keys(P0 + 2).is_empty() && h.l.key_links(P0 + 2, 0).is_empty());
+    assert_eq!(h.l.vote_keys(P0 + 25).len(), 3);
+
+    // A restart: the journal replays the pruning with the finalizations.
+    let dir = std::env::temp_dir().join(format!("z0-finality-prune-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ledger.journal");
+    let _ = std::fs::remove_file(&path);
+    let open = |p: &std::path::Path| DurableLedger::open_configured(p, new_ledger(Some(finality()))).unwrap().0;
+    let mut dl = open(&path);
+    for op in &h.log {
+        match op {
+            Op::Accept(parent, b, stake) => {
+                dl.accept_block_full(*parent, b.clone(), stake.clone()).unwrap();
+            }
+            Op::Finalize(height) => dl.finalize(*height).unwrap(),
+        }
+    }
+    assert_eq!(dl.ledger().state_digest(), h.l.state_digest());
+    drop(dl);
+    let dl = open(&path);
+    let l = dl.ledger();
+    assert_eq!((l.state_digest(), l.link_tallies(), l.justified_slots()), (h.l.state_digest(), h.l.link_tallies(), h.l.justified_slots()));
+    assert_eq!((l.final_slot(), l.finalized_height()), (h.l.final_slot(), h.l.finalized_height()));
+    drop(dl);
+    std::fs::remove_dir_all(&dir).ok();
+
+    // A reorg above the final height: the newer slots revert and are voted again.
+    let fork = h.l.block_at(end - 5).unwrap();
+    let mut parent = fork;
+    for height in end - 4..=end + 2 {
+        parent = h.l.accept_block_full(parent, body(height, 0xCD, &[]), vec![]).unwrap().0;
+    }
+    h.l.reorganize_to(parent).unwrap();
+    assert_eq!(h.l.justified_slot(), Some(end / 10 - 1));
+    let l = h.l.vote_target().unwrap();
+    assert_eq!((l.source_slot, l.target_slot), (end / 10 - 1, end / 10));
+    let keys: Vec<(u32, VoteSigner)> = (0..3).map(|i| (i as u32, VoteSigner::from_seed(&Zeroizing::new([seed(i, l.period); 32])))).collect();
+    h.block(vec![batch_by(&l, &keys)]);
+    assert_eq!(h.l.final_slot(), Some(end / 10 - 1));
+
+    // Evidence for period 240 (epoch 10) in epoch 11: its registration is pruned, so the
+    // evidence carries the proof.
+    let l01 = VoteLink {
+        sig_suite: SIG_SUITE_ML_DSA_87,
+        period: P0,
+        source_slot: ROOT,
+        source_id: h.l.slot_checkpoint_id(ROOT).unwrap(),
+        target_slot: ROOT + 1,
+        target_id: h.l.slot_checkpoint_id(ROOT + 1).unwrap(),
+    };
+    let other = VoteLink { target_id: [0xEE; 64], ..l01 };
+    let ev = VoteEvidence {
+        first: (l01, signer(0).sign(&NET.chain, &l01).unwrap()),
+        second: (other, signer(0).sign(&NET.chain, &other).unwrap()),
+        registration: h.atts[0].0.statement.clone(),
+        second_registration: None,
+    };
+    assert_eq!(vote_error(h.try_block(vec![ev.to_tx(vec![])])), VoteReject::BadRegistration);
+    h.block(vec![ev.to_tx(h.atts[0].0.proof.clone())]);
+    assert!(h.l.is_ejected(&z0_ledger::finality::key_id(&signer(0).public_key())));
+}
+
 /// Vote verification cost of a full block for a node that verifies but does not stake. Run:
 /// `cargo test --release -p z0-ledger --test finality bench -- --ignored --nocapture`.
 #[test]
@@ -671,4 +782,259 @@ fn bench_vote_verification_per_block() {
     }
     let sign = t.elapsed() / 16;
     println!("BENCH votes/block={per_block} verify/sig={per:?} verify/full-block={:?} sign={sign:?}", per * per_block as u32);
+}
+
+/// A key period takes registrations from one staking epoch only, so a bond that is eligible in
+/// two consecutive epochs still has one session key and one weight in the period.
+#[test]
+fn one_bond_has_one_key_per_period_across_an_epoch_boundary() {
+    let mut h = setup(&[D1000, D1000, D1000]);
+    // Period 266 (15960..16020): its lead of 24 periods starts at 14520, in epoch 10, and ends
+    // in epoch 11.
+    let q = P0 + 26;
+    let b0 = bond(0, D1000);
+    h.tracked_to(A + 119);
+    let ctx10 = h.l.attestation_context().unwrap();
+    assert_eq!(ctx10.epoch, 10);
+    let early = h.register(&b0, &ctx10, 0xB4, q).0;
+    let early = h.try_block(vec![early]);
+    h.tracked_to(11 * L + 59);
+    let ctx11 = h.l.attestation_context().unwrap();
+    assert_eq!(ctx11.epoch, 11);
+    let late = h.register(&b0, &ctx11, 0xB8, q).0;
+    let late = h.try_block(vec![late]);
+    // Bond 0 votes with every key it got into the period: 1k of W_elig = 3k is no quorum.
+    h.mine_to(q * K + 11);
+    let justified = h.l.justified_slot().unwrap();
+    let t = q * K / 10 + 1;
+    let l = h.link(justified, t);
+    assert_eq!(l.period, q);
+    let keys = h.l.vote_keys(q);
+    let own: Vec<(u32, VoteSigner)> = [0xB4u8, 0xB8]
+        .iter()
+        .filter_map(|f| {
+            let s = VoteSigner::from_seed(&Zeroizing::new([*f; 32]));
+            let id = z0_ledger::finality::key_id(&s.public_key());
+            keys.iter().find(|k| k.key_id == id).map(|k| (k.index, s))
+        })
+        .collect();
+    h.block(vec![batch_by(&l, &own)]);
+    assert_eq!(h.l.justified_slot(), Some(justified), "one 1k bond justified a checkpoint against W_elig = 3k");
+    assert_eq!(h.l.link_tally(justified, t).weight, D1000);
+    assert_eq!(keys.len(), 1);
+    // Epoch 11 registers for period 266; epoch 10 does not, although its blocks are in the lead.
+    assert!(matches!(early, Err(LedgerError::Stake { reason: StakeReject::WrongDuty, .. })), "{early:?}");
+    assert!(late.is_ok(), "{late:?}");
+    assert_eq!(h.l.vote_denominator(q), 3 * D1000);
+    let again = h.register(&b0, &ctx11, 0xBC, q + 1).0;
+    h.block(vec![again]);
+    assert_eq!(h.l.vote_keys(q + 1).len(), 1, "the next period is registered while 266 runs");
+}
+
+/// Over the accepted parameter sets: the blocks that take a registration for a period are
+/// exactly `registration_heights_for`, all in the period's one registration epoch, and every
+/// voting period past the first epoch has at least min(K, L - 60) of them.
+#[test]
+fn every_period_registers_in_exactly_one_epoch() {
+    use z0_ledger::finality::{default_registration_lead_for, min_registration_lead, session_key_duty_id};
+    use z0_ledger::stake::ATTESTATION_START_OFFSET as OFFSET;
+    // The ledger's rule for a registration of period q in a block at height h (epoch length l).
+    let accepts = |p: &FinalityParams, q: u64, h: u64, l: u64| h / l > 0 && h % l >= OFFSET && p.registration_period(&session_key_duty_id(q), h, l) == Some(q);
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = |below: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % below
+    };
+    let (mut sets, mut periods) = (0, 0);
+    for l in [120, 360, 1440, 2880, 10_080] {
+        for n in [1, 10, 60] {
+            let mut ks = vec![n, 20, 60, 90, 120, 360, 720, 1440, l];
+            ks.sort_unstable();
+            ks.dedup();
+            for k in ks.into_iter().filter(|k| l % k == 0 && l / k <= 48) {
+                let min = min_registration_lead(k);
+                let mut rs = vec![min, min + 1, default_registration_lead_for(k, l), l / k + min];
+                rs.sort_unstable();
+                rs.dedup();
+                for (r, a) in rs.into_iter().flat_map(|r| [l, 2 * l, 5 * l].map(|a| (r, a))) {
+                    let p = FinalityParams { checkpoint_interval: n, key_period_blocks: k, registration_lead_periods: r, ..FinalityParams::dev(a) };
+                    if p.validate_for(l).is_err() {
+                        continue;
+                    }
+                    sets += 1;
+                    for q in 1..=(a + 3 * l) / k {
+                        let epoch = p.registration_epoch_for(q, l);
+                        let heights = p.registration_heights_for(q, l);
+                        let inside = |h: u64| heights.is_some_and(|(first, last)| first <= h && h <= last);
+                        let (lead_first, lead_end) = (q.saturating_sub(r) * k, q * k);
+                        if let Some((first, last)) = heights {
+                            periods += 1;
+                            assert!(lead_first <= first && last < lead_end, "{p:?} L {l} q {q}");
+                            assert_eq!((Some(first / l), Some(last / l)), (epoch, epoch), "{p:?} L {l} q {q}");
+                            assert!(first % l >= OFFSET && last + 1 - first >= k.min(l - OFFSET), "{p:?} L {l} q {q}");
+                        }
+                        // Every voting period that starts K + 60 blocks into epoch 1 or later
+                        // can be registered.
+                        if p.period_votes(q) && (q - 1) * k >= l + OFFSET {
+                            assert!(heights.is_some(), "{p:?} L {l} q {q}");
+                        }
+                        // Probes: the ends of the lead in each epoch it touches, the ends of
+                        // the registration heights and their neighbours, and random heights.
+                        let mut probes = vec![lead_first.saturating_sub(1), lead_first, lead_end - 1, lead_end];
+                        for e in lead_first / l..=(lead_end - 1) / l {
+                            probes.extend([e * l, e * l + OFFSET - 1, e * l + OFFSET, (e + 1) * l - 1]);
+                        }
+                        if let Some((first, last)) = heights {
+                            probes.extend([first - 1, first, last, last + 1]);
+                        }
+                        probes.extend((0..8).map(|_| lead_first + random(lead_end - lead_first)));
+                        for h in probes {
+                            assert_eq!(accepts(&p, q, h, l), inside(h), "{p:?} L {l} q {q} h {h}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(sets > 100 && periods > 10_000, "{sets} parameter sets, {periods} periods");
+    // Main: K = 360, L = 2880, R = 8. Epoch E registers the 8 periods 8E + 2 ..= 8E + 9.
+    let main = FinalityParams { key_period_blocks: 360, registration_lead_periods: default_registration_lead_for(360, 2880), ..FinalityParams::dev(10 * 2880) };
+    main.validate_for(2880).unwrap();
+    assert_eq!(main.registration_lead(), 8);
+    assert_eq!(main.registration_heights_for(79, 2880), None, "no vote before activation");
+    assert_eq!(main.registration_heights_for(80, 2880), Some((9 * 2880 + 60, 10 * 2880 - 1)));
+    assert_eq!(main.registration_heights_for(81, 2880), Some((9 * 2880 + 360, 10 * 2880 - 1)));
+    assert_eq!(main.registration_heights_for(82, 2880), Some((10 * 2880 + 60, 82 * 360 - 1)));
+    assert_eq!(main.registration_heights_for(88, 2880), Some((10 * 2880 + 60, 88 * 360 - 1)));
+    assert_eq!(main.registration_heights_for(89, 2880), Some((10 * 2880 + 360, 11 * 2880 - 1)));
+    assert_eq!(main.registration_heights_for(90, 2880), Some((11 * 2880 + 60, 90 * 360 - 1)));
+}
+
+/// A quorum of a stake that is small against the supply justifies nothing: with a floor the
+/// votes are counted, but no checkpoint is justified or final until enough stake is eligible.
+#[test]
+fn a_quorum_below_the_stake_floor_justifies_nothing() {
+    let floor = |num, den| FinalityParams { stake_floor_numerator: num, stake_floor_denominator: den, ..finality() };
+    assert!(floor(1, 10).validate().is_ok() && floor(0, 1).validate().is_ok());
+    assert!(floor(2, 1).validate().is_err() && floor(1, 0).validate().is_err());
+
+    // Three 1k bonds are nearly all that was issued (the rest is fees): above 9/10 of the
+    // supply, below all of it.
+    let mut h = setup_with(&[D1000, D1000, D1000], Some(floor(1, 1)));
+    let issued = h.l.issued_at(9 * L).unwrap();
+    assert!(3 * D1000 < issued && 10 * 3 * D1000 > 9 * issued, "{issued}");
+    assert!(!h.l.stake_floor_met(P0));
+    h.mine_to(A + 10);
+    let l = h.link(ROOT, ROOT + 1);
+    h.block(vec![batch(&l, &[0, 1, 2])]);
+    assert_eq!(h.l.link_tally(ROOT, ROOT + 1).weight, 3 * D1000, "the votes are valid and counted");
+    assert_eq!((h.l.justified_slot(), h.l.final_slot(), h.l.checkpoint_final_height()), (Some(ROOT), None, None));
+
+    // The same votes with the floor met.
+    let mut h = setup_with(&[D1000, D1000, D1000], Some(floor(9, 10)));
+    assert!(h.l.stake_floor_met(P0));
+    h.mine_to(A + 10);
+    let l = h.link(ROOT, ROOT + 1);
+    h.block(vec![batch(&l, &[0, 1, 2])]);
+    assert_eq!((h.l.justified_slot(), h.l.final_slot(), h.l.checkpoint_final_height()), (Some(ROOT + 1), Some(ROOT), Some(A)));
+}
+
+/// Two blocks at one checkpoint height. Both gather a quorum only if a key votes for both, and
+/// those two votes are the evidence that ejects it. Once one of them is final its rival's
+/// branch is refused, whatever its length.
+#[test]
+fn conflicting_checkpoints_need_a_double_vote_and_the_final_one_stands() {
+    let mut h = setup(&[D1000, D1000, D1000]);
+    h.depth = None;
+    h.mine_to(A + 9);
+    let fork = h.l.tip_id();
+    // Branch X: its block at the checkpoint height, justified by keys 0 and 1.
+    h.mine_to(A + 10);
+    let x = h.link(ROOT, ROOT + 1);
+    let x_tip = h.block(vec![batch(&x, &[0, 1])]);
+    assert_eq!((h.l.justified_slot(), h.l.final_slot()), (Some(ROOT + 1), Some(ROOT)));
+
+    // Branch Y from below the checkpoint: another block at the same height.
+    let mut parent = fork;
+    for height in A + 10..=A + 12 {
+        parent = h.l.accept_block_full(parent, body(height, 0xCD, &[]), vec![]).unwrap().0;
+    }
+    h.l.reorganize_to(parent).unwrap();
+    let y = h.link(ROOT, ROOT + 1);
+    assert_eq!((x.source_id, x.target_slot), (y.source_id, y.target_slot));
+    assert_ne!(x.target_id, y.target_id);
+    // The one key that did not vote for X is no quorum.
+    h.block(vec![batch(&y, &[2])]);
+    assert_eq!(h.l.justified_slot(), Some(ROOT));
+    // Key 1 signs the rival as well. This branch has not seen its first vote and counts it.
+    h.block(vec![batch(&y, &[1])]);
+    assert_eq!(h.l.justified_slot(), Some(ROOT + 1));
+    // The two signatures are the evidence, valid on either branch.
+    let ev = VoteEvidence {
+        first: (x, signer(1).sign(&NET.chain, &x).unwrap()),
+        second: (y, signer(1).sign(&NET.chain, &y).unwrap()),
+        registration: h.atts[1].0.statement.clone(),
+        second_registration: None,
+    };
+    assert_eq!(offence(&x, &y), Some(Offence::Double));
+    h.block(vec![ev.to_tx(vec![])]);
+    let y_tip = h.l.tip_id();
+    assert!(h.l.is_ejected(&h.l.vote_keys(P0)[1].key_id));
+    assert_eq!(h.l.ejected_keys().len(), 1);
+
+    // X goes on and finalizes its checkpoint. The node finalizes that height.
+    h.l.reorganize_to(x_tip).unwrap();
+    assert!(h.l.ejected_keys().is_empty(), "the evidence was on the other branch");
+    h.block(vec![ev.to_tx(vec![])]);
+    h.mine_to(A + 20);
+    let next = h.link(ROOT + 1, ROOT + 2);
+    h.block(vec![batch(&next, &[0, 2])]);
+    assert_eq!(h.l.checkpoint_final_height(), Some(A + 10));
+    h.l.finalize(A + 10).unwrap();
+    let tip = h.l.tip_id();
+
+    // The rival checkpoint is below the final height: its branch is gone for this node.
+    assert!(matches!(h.l.reorganize_to(y_tip), Err(LedgerError::UnknownBlock | LedgerError::AtOrBelowFinalized)));
+    assert!(matches!(h.l.accept_block_full(fork, body(A + 10, 0xCD, &[]), vec![]), Err(LedgerError::AtOrBelowFinalized)));
+    assert_eq!((h.l.tip_id(), h.l.finalized_height()), (tip, A + 10));
+}
+
+/// A checkpoint every 5 blocks: a block is final 6 to 10 blocks after it, and a checkpoint
+/// that got no quorum costs one interval.
+#[test]
+fn five_block_checkpoints_are_final_within_ten_blocks() {
+    let mut h = setup_with(&[D1000, D1000, D1000], Some(FinalityParams { checkpoint_interval: 5, ..finality() }));
+    let r = A / 5;
+    // `H::link` assumes ten blocks per slot; the key period of slot t here is t * 5 / K.
+    let link = |h: &H, s: u64, t: u64| VoteLink { period: t * 5 / K, ..h.link(s, t) };
+    // Blocks A+1 ..= A+5 belong to checkpoint r+1 at height A+5.
+    h.mine_to(A + 5);
+    h.block(vec![batch(&link(&h, r, r + 1), &[0, 1, 2])]);
+    assert_eq!((h.l.justified_slot(), h.l.checkpoint_final_height()), (Some(r + 1), Some(A)));
+    h.mine_to(A + 10);
+    h.block(vec![batch(&link(&h, r + 1, r + 2), &[0, 1, 2])]);
+    // At height A+11 the block A+1 is final after 10 blocks, the block A+5 after 6.
+    assert_eq!((h.tip(), h.l.checkpoint_final_height()), (A + 11, Some(A + 5)));
+
+    // Checkpoint r+3 gets no vote at all. The honest link skips it and finality goes on.
+    h.mine_to(A + 20);
+    let skip = link(&h, r + 2, r + 4);
+    assert_eq!(h.l.vote_target(), Some(skip));
+    h.block(vec![batch(&skip, &[0, 1, 2])]);
+    assert_eq!((h.l.justified_slot(), h.l.checkpoint_final_height()), (Some(r + 4), Some(A + 5)));
+    h.mine_to(A + 25);
+    h.block(vec![batch(&link(&h, r + 4, r + 5), &[0, 1, 2])]);
+    assert_eq!((h.tip(), h.l.checkpoint_final_height()), (A + 26, Some(A + 20)));
+}
+
+/// Vote sizes behind the block limit: one vote is 4,631 bytes, a batch header 153.
+#[test]
+fn vote_bytes_per_checkpoint() {
+    use z0_ledger::finality::{MAX_BLOCK_VOTE_BYTES, VOTE_ENTRY_BYTES, VOTE_HEADER_BYTES};
+    assert_eq!((VOTE_ENTRY_BYTES, VOTE_HEADER_BYTES, MAX_BLOCK_VOTE_BYTES), (4631, 153, 1 << 20));
+    assert_eq!((MAX_BLOCK_VOTE_BYTES - VOTE_HEADER_BYTES) / VOTE_ENTRY_BYTES, 226);
+    // Bytes on chain for one checkpoint when every key votes (2/3 justify it, the rest follow).
+    for (keys, bytes) in [(10usize, 46_467usize), (100, 463_257), (300, 1_389_457)] {
+        assert_eq!(VoteBatch::encoded_len(keys), bytes);
+    }
 }

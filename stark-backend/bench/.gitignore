@@ -1,0 +1,7 @@
+.openvm-copy/
+target-*/
+target/
+guest/openvm/
+profile/guest/openvm/
+profile/inputs/
+run.log

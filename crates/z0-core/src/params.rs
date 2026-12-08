@@ -85,8 +85,14 @@ pub struct EmissionParams {
     pub founders: [RecipientSlot; 2],
     /// Staking epoch length in blocks (24 h on main; the dev profile keeps 1440 blocks).
     pub staking_epoch_blocks: u64,
-    /// Reward-origin maturity in blocks (one week).
+    /// Reward-origin maturity in blocks: a week on the dev and on main, a day on test. Staking
+    /// claims are reward notes and mature with it.
     pub reward_maturity_blocks: u64,
+    /// A bond created in epoch `c` first attests epoch `c + staking_activation_epochs`.
+    pub staking_activation_epochs: u64,
+    /// The evidence window: a bond exits no earlier than this many epochs after its last
+    /// attested epoch. At most the reward maturity in epochs.
+    pub staking_unlock_lag_epochs: u64,
 }
 
 const DEV: EmissionParams = EmissionParams {
@@ -105,7 +111,19 @@ const DEV: EmissionParams = EmissionParams {
     founders: [RecipientSlot::None, RecipientSlot::None],
     staking_epoch_blocks: 1440,
     reward_maturity_blocks: 10_080,
+    staking_activation_epochs: 2,
+    staking_unlock_lag_epochs: 7,
 };
+
+/// Main's reward maturity and staking activation and unlock lag (blocks, epochs, epochs). The
+/// `one-day` build runs main with test's: the test launch under the main identity.
+#[cfg(not(feature = "one-day"))]
+const MAIN_TIMING: (u64, u64, u64) = (20_160, 2, 7);
+#[cfg(feature = "one-day")]
+const MAIN_TIMING: (u64, u64, u64) = (2880, 1, 1);
+
+/// Whether this build runs main with the one-day timing (feature `one-day`).
+pub const ONE_DAY: bool = cfg!(feature = "one-day");
 
 const MAIN: EmissionParams = EmissionParams {
     name: "main",
@@ -127,7 +145,9 @@ const MAIN: EmissionParams = EmissionParams {
         RecipientSlot::Placeholder("main founder 2 (genesis.json)"),
     ],
     staking_epoch_blocks: 2880,
-    reward_maturity_blocks: 20_160,
+    reward_maturity_blocks: MAIN_TIMING.0,
+    staking_activation_epochs: MAIN_TIMING.1,
+    staking_unlock_lag_epochs: MAIN_TIMING.2,
 };
 
 const TEST: EmissionParams = EmissionParams {
@@ -137,6 +157,9 @@ const TEST: EmissionParams = EmissionParams {
         RecipientSlot::Placeholder("test founder 1 (genesis.json)"),
         RecipientSlot::Placeholder("test founder 2 (genesis.json)"),
     ],
+    reward_maturity_blocks: 2880,
+    staking_activation_epochs: 1,
+    staking_unlock_lag_epochs: 1,
     ..MAIN
 };
 
@@ -154,7 +177,8 @@ impl EmissionParams {
         &MAIN
     }
 
-    /// `main()` under the test network's name.
+    /// The test network: `main()` with rewards maturing in a day and one-epoch staking
+    /// activation and unbond lag.
     pub const fn test() -> &'static Self {
         &TEST
     }
@@ -398,3 +422,15 @@ const _: () = assert!(
     MAIN.genesis_premine_atoms + 2 * MAIN.founder_reward_atoms + 5_859_000_000_000_000
         == ISSUANCE_CAP_ATOMIC
 );
+
+// The unlock lag fits in the reward maturity on every profile.
+const _: () = {
+    let profiles = [&DEV, &MAIN, &TEST];
+    let mut i = 0;
+    while i < profiles.len() {
+        let p = profiles[i];
+        assert!(p.staking_activation_epochs >= 1 && p.staking_unlock_lag_epochs >= 1);
+        assert!(p.staking_unlock_lag_epochs * p.staking_epoch_blocks <= p.reward_maturity_blocks);
+        i += 1;
+    }
+};

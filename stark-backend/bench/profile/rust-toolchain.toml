@@ -1,0 +1,3 @@
+[toolchain]
+# z0-crypto needs rustc >= 1.94.1 (the guest itself is built by cargo-openvm's nightly).
+channel = "stable"

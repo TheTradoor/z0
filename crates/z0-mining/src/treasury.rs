@@ -4,6 +4,10 @@
 //! buybacks); miners are rewarded only in z0, through the pools. z0 consensus enforces it on
 //! every z0 block: a parent block that does not pay the treasury is not a valid z0 seal.
 //!
+//! With anchoring on, the parent is always a registry chain and its per-chain rule
+//! (`anchor::check_treasury`, R5) replaces this one. The rule below applies to seals without
+//! anchors (networks without anchoring, blocks below `required_from`).
+//!
 //! **AuxPoW parents (SHA256d: eCash and the open SHA256d library; Scrypt: Litecoin and the open
 //! Scrypt library).** The seal carries the full parent coinbase, merkle-bound to the parent
 //! header, so z0 reads its outputs. The treasury output(s) must carry at least `share_ppm` of

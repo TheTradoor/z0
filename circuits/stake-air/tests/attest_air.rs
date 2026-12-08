@@ -11,7 +11,7 @@ mod common;
 
 use common::*;
 use stake_air::{
-    attest::{build_attestation, parse_attestation_input, AttestationVerifier, AttestIds},
+    attest::{build_attestation, parse_attestation_input, setup_airs, AttestationVerifier, AttestIds},
     layout::{bond, hash_fields},
     prove::{decode_proof, encode_proof, Keys},
 };
@@ -425,4 +425,60 @@ fn attestation_without_an_air_is_refused() {
         assert!(matches!(r, Err(VerifyError::AirAbsent { air }) if air == i), "AIR {i}: {r:?}");
     }
     eprintln!("attestation: TagAir is AIR {tag}; every one of {} AIRs is required", built.airs.len());
+}
+
+/// One attestation proof on the wire: size, cost, and refusal of changed bytes by the node entry.
+#[test]
+#[ignore]
+fn attestation_wire_size() {
+    let Harness { keys, mut v, .. } = Harness::new();
+    let base = attest(&AttestSpec::default());
+    let f = parse_attestation_input(&base.bytes()).unwrap();
+    let built = build_attestation(&f, &base.ctx).expect("build");
+    let open = built.ids.ended.is_some();
+    let t = std::time::Instant::now();
+    v.inner = v.inner.with_prep(&setup_airs(open)).expect("the setup AIRs rebuild the key's preprocessed commitment");
+    let load_s = t.elapsed().as_secs_f64();
+    let other = keys.shape_verifier(stake_air::engine(20), &built.program, built.airs.len() - built.n_program_airs);
+    assert!(other.with_prep(&setup_airs(!open)).is_err() || cfg!(not(feature = "pqzk")), "the other program's AIRs");
+    let t = std::time::Instant::now();
+    let proof = keys.prove(built.traces).expect("proves");
+    let prove_s = t.elapsed().as_secs_f64();
+    let full = encode_proof(&proof);
+    let with_rows = payment_air::wire::encode(&v.inner.engine, &keys.vk, &proof, None).unwrap();
+    let bytes = v.inner.encode(&proof).unwrap();
+    let mut sv = stake_air::verifier::StakeVerifier::default();
+    sv.attestation = Some(v);
+    let t = std::time::Instant::now();
+    sv.verify_attestation(&f.statement, &bytes, &base.ctx).expect("the attestation verifies");
+    let verify_s = t.elapsed().as_secs_f64();
+    eprintln!(
+        "attestation {}: {} bytes on the wire ({} with the preprocessed rows, {} engine encoding), prove {prove_s:.1} s, \
+         verify from bytes {verify_s:.2} s, verifier load {load_s:.2} s, {}, {}",
+        payment_air::PARAMS_ID,
+        bytes.len(),
+        with_rows.len(),
+        full.len(),
+        peak_rss(),
+        bits(&keys.vk, &proof)
+    );
+    for b in changed_wire(&bytes, 48) {
+        assert!(sv.verify_attestation(&f.statement, &b, &base.ctx).is_err());
+    }
+    if full != bytes {
+        assert!(sv.verify_attestation(&f.statement, &full, &base.ctx).is_err(), "engine encoding on the wire");
+    }
+    if with_rows != bytes {
+        assert!(sv.verify_attestation(&f.statement, &with_rows, &base.ctx).is_err(), "preprocessed rows on the wire");
+    }
+}
+
+#[test]
+fn setup_airs_have_the_preprocessed_traces_of_an_attestation() {
+    let a = attest(&AttestSpec::default());
+    let f = parse_attestation_input(&a.bytes()).unwrap();
+    let built = build_attestation(&f, &a.ctx).expect("build");
+    let setup = setup_airs(built.ids.ended.is_some());
+    assert_eq!(setup.len(), built.airs.len());
+    assert!(preprocessed(&setup) == preprocessed(&built.airs));
 }

@@ -28,7 +28,7 @@
 use std::sync::Arc;
 
 use openvm_circuit_primitives::var_range::VariableRangeCheckerChip;
-use openvm_stark_backend::proof::Proof;
+use openvm_stark_backend::{proof::Proof, AirRef};
 pub use payment_air::payment::KeyMode;
 use payment_air::{
     checks::{build_checks, opening, record, register_checks_v, ChecksSpec},
@@ -38,10 +38,10 @@ use payment_air::{
     mldsa_air::{add_mldsa_program, build_d2_commit_air, build_mldsa_airs, MldsaIn, MldsaNative, MldsaObjs, NTT_OUT, SIGNATURE_CONTEXT},
     mldsa_v1key::{add_v1_key_program, build_v1_key_airs, V1KeyObjs},
     ntt::{ntt_air, range_bus, ModParams, Q_DSA},
-    program::{build, evaluate, ObjId, Program, Seg, Witness},
+    program::{build, evaluate, Native, ObjId, Program, Seg, Witness},
     programs::{MERKLE_LEAF_DOMAIN, MERKLE_NODE_DOMAIN, ORIGIN_NODE_DOMAIN},
     sponge::{RATE_SHA3_512, SHA3_DOMAIN},
-    verifier::{ExpectedStatement, ShapeVerifier, VerifyError},
+    verifier::{zero_witness, ExpectedStatement, ShapeVerifier, VerifyError},
     F, SC,
 };
 use z0_relation::{NoteOpening, NullifierSecret, RecipientCapability, RecoveryContext, NATIVE_ASSET_ID};
@@ -240,8 +240,8 @@ pub fn public_create_with(statement_bytes: &[u8], ctx: &TransportBondCreateConte
     if !term_ok {
         return Err("term not in the menu".into());
     }
-    let activation = st.activation_epoch().map_err(|e| format!("{e:?}"))?;
-    let unlock = st.unlock_epoch().map_err(|e| format!("{e:?}"))?;
+    let activation = st.activation_epoch(params).map_err(|e| format!("{e:?}"))?;
+    let unlock = st.unlock_epoch(params).map_err(|e| format!("{e:?}"))?;
     let total = st.denomination.checked_add(st.native_fee).map_err(|_| "D + fee overflows")?;
     if ctx.origin_count > 1u64 << INDEX_BITS {
         return Err("origin count above capacity".into());
@@ -549,7 +549,22 @@ pub fn build_create_m(f: &CreateFields, expected: &TransportBondCreateContext, p
     w.bits = bits;
     w.count = Some(pubs.origin_count);
     let nv = evaluate(&p, &w);
-    let built = build(&p, &nv);
+    Ok(assemble(p, ids, &nv, mode, &keys, &nats))
+}
+
+/// The AIRs of the bond creation program for `n_in` inputs of `note_version` under `mode`,
+/// without a witness, in key order; a verifier rebuilds the preprocessed commitment of the key
+/// from them.
+pub fn setup_airs(n_in: usize, note_version: u16, mode: KeyMode) -> Vec<AirRef<SC>> {
+    let (p, ids) = create_program_m(n_in, note_version, mode);
+    let nv = evaluate(&p, &zero_witness(&p));
+    let keys = vec![D2Key::from_pk(&[0; PK_BYTES]); n_in];
+    let nats: Vec<MldsaNative> = keys.iter().map(|k| MldsaNative::new(&k.a_hat, &k.t1_2d_hat, &[0; SIG_BYTES])).collect();
+    assemble(p, ids, &nv, mode, &keys, &nats).airs
+}
+
+fn assemble(p: Program, ids: CreateIds, nv: &Native, mode: KeyMode, keys: &[D2Key], nats: &[MldsaNative]) -> BuiltStake<CreateIds> {
+    let built = build(&p, nv);
     let n_program_airs = built.airs.len();
     let tally = built.byte_tally.clone();
     let mult = move |o: u32, off: usize| *tally.get(&(o, off)).unwrap_or(&0);
@@ -566,7 +581,7 @@ pub fn build_create_m(f: &CreateFields, expected: &TransportBondCreateContext, p
             NTT_OUT
         }
         KeyMode::D2 => {
-            let ks: Vec<_> = ids.ins.iter().zip(&keys).enumerate().map(|(u, (i, k))| (u, k, i.ca, i.ct_d2)).collect();
+            let ks: Vec<_> = ids.ins.iter().zip(keys).enumerate().map(|(u, (i, k))| (u, k, i.ca, i.ct_d2)).collect();
             let (a, t) = build_d2_commit_air(&ks, &mult, &rc);
             airs.push(Arc::new(a));
             traces.push((t, vec![]));
@@ -574,7 +589,7 @@ pub fn build_create_m(f: &CreateFields, expected: &TransportBondCreateContext, p
         }
     };
     let streams: Vec<Vec<u8>> = ids.ins.iter().map(|i| nv.vals[i.dsa.stream as usize].clone()).collect();
-    let dins: Vec<MldsaIn<'_>> = (0..pubs.n_in)
+    let dins: Vec<MldsaIn<'_>> = (0..ids.n_in)
         .map(|u| MldsaIn { u, objs: &ids.ins[u].dsa, nat: &nats[u], a_hat: &keys[u].a_hat, t1_2d_hat: &keys[u].t1_2d_hat, stream: &streams[u] })
         .collect();
     let (a, t, trs) = build_mldsa_airs(&dins, &mult, &rc, t_stage);
@@ -592,7 +607,7 @@ pub fn build_create_m(f: &CreateFields, expected: &TransportBondCreateContext, p
     traces.push((nt, vec![]));
     traces.push((rc.generate_trace::<F>(), vec![]));
     airs.push(Arc::new(rc.air));
-    Ok(BuiltStake { program: p, ids, airs, traces, n_program_airs })
+    BuiltStake { program: p, ids, airs, traces, n_program_airs }
 }
 
 pub struct CreateVerifier {
@@ -606,10 +621,22 @@ impl CreateVerifier {
     pub fn new(engine: payment_air::Engine, setup: &BuiltStake<CreateIds>) -> Self {
         let extra = setup.airs[setup.n_program_airs..].to_vec();
         let params = StakeParams::DEV.with_note_version(setup.ids.note_version);
-        Self { inner: ShapeVerifier::new(engine, setup.program.clone(), extra), ids: setup.ids.clone(), params }
+        let inner = ShapeVerifier::new(engine, setup.program.clone(), extra)
+            .with_prep(&setup.airs)
+            .expect("the setup build's preprocessed commitment is its key's");
+        Self { inner, ids: setup.ids.clone(), params }
     }
 
     pub fn verify(&self, proof: &Proof<SC>, statement_bytes: &[u8], ctx: &TransportBondCreateContext) -> Result<(), VerifyError> {
+        self.inner.verify(proof, &self.expected(statement_bytes, ctx)?)
+    }
+
+    /// [`Self::verify`] for proof bytes off the wire.
+    pub fn verify_bytes(&self, proof: &[u8], statement_bytes: &[u8], ctx: &TransportBondCreateContext) -> Result<(), VerifyError> {
+        self.inner.verify_bytes(proof, &self.expected(statement_bytes, ctx)?)
+    }
+
+    fn expected(&self, statement_bytes: &[u8], ctx: &TransportBondCreateContext) -> Result<ExpectedStatement, VerifyError> {
         let pubs = public_create_with(statement_bytes, ctx, &self.params).map_err(VerifyError::Statement)?;
         if pubs.n_in != self.ids.n_in {
             return Err(VerifyError::Statement("input count differs from the verifier's".into()));
@@ -617,6 +644,6 @@ impl CreateVerifier {
         if self.params.note_version != self.ids.note_version {
             return Err(VerifyError::Statement("note version differs from the verifier's program".into()));
         }
-        self.inner.verify(proof, &expected_statement(&self.ids, &pubs))
+        Ok(expected_statement(&self.ids, &pubs))
     }
 }

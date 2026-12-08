@@ -48,9 +48,10 @@ const KIND_ACCEPT: u8 = 1;
 const KIND_REORG: u8 = 2;
 const KIND_FINALIZE: u8 = 3;
 /// Upper bound on one record, checked before allocating.
-const MAX_RECORD_BYTES: u64 = 1 + 64 + 64 + 4 + 64 * MAX_BLOCK_REWARD_OUTPUTS as u64
+const MAX_RECORD_BYTES: u64 = 1 + 64 + 64 + 4 + 64 * crate::MAX_BLOCK_REWARD_COMMITMENTS as u64
     + 4 + MAX_BLOCK_PAYMENTS as u64 * (8 + 65_536 + 8 + MAX_PROOF_BYTES as u64 + 8)
     + 4 + MAX_BLOCK_REWARD_OUTPUTS as u64 * (4 + crate::issuance::MAX_REWARD_OPENING_BYTES as u64)
+    + (crate::MAX_BLOCK_REWARD_OPENINGS - MAX_BLOCK_REWARD_OUTPUTS) as u64 * (4 + crate::issuance::CLAIM_OPENING_BYTES as u64)
     + 4 + MAX_BLOCK_STAKE_TXS as u64 * (1 + 8 + MAX_ANY_STAKE_STATEMENT_BYTES as u64 + 8 + MAX_STAKE_PROOF_BYTES as u64 + 8)
     + 2 * (8 + 6 * MAX_BLOCK_STAKE_TXS as u64)
     + 64;
@@ -423,7 +424,7 @@ fn decode_accept(bytes: &[u8]) -> Option<(BlockId, BlockBody, Vec<StakeTx>)> {
     let parent: BlockId = r.take(64)?.try_into().ok()?;
     let header_commitment: [u8; 64] = r.take(64)?.try_into().ok()?;
     let n_rewards = u32::from_be_bytes(r.take(4)?.try_into().ok()?) as usize;
-    if n_rewards > MAX_BLOCK_REWARD_OUTPUTS {
+    if n_rewards > crate::MAX_BLOCK_REWARD_COMMITMENTS {
         return None;
     }
     let mut reward_outputs = Vec::with_capacity(n_rewards);
@@ -444,7 +445,7 @@ fn decode_accept(bytes: &[u8]) -> Option<(BlockId, BlockBody, Vec<StakeTx>)> {
         payments.push(PaymentTx::new(statement, proof, reference_height));
     }
     let n_openings = u32::from_be_bytes(r.take(4)?.try_into().ok()?) as usize;
-    if n_openings > MAX_BLOCK_REWARD_OUTPUTS {
+    if n_openings > crate::MAX_BLOCK_REWARD_OPENINGS {
         return None;
     }
     let mut reward_openings = Vec::with_capacity(n_openings);

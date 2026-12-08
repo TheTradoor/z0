@@ -6,7 +6,7 @@ use z0_relation::{
     RecipientCapability, RecoveryContext,
 };
 
-const VECTORS: &str = include_str!("../../../testdata/relations/recipient_vectors.csv");
+const VECTORS: &str = include_str!("../../../research/relations/recipient_vectors.csv");
 
 fn bytes(name: &str) -> Vec<u8> {
     let text = VECTORS

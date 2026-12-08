@@ -80,6 +80,9 @@ fn blocks_survive_restart_through_full_replay() {
     assert_eq!(node.chain().ledger().state_digest(), digest);
     assert_eq!(node.chain().tip_family_blocks(), fams);
     assert_eq!(fams, vec![2, 4, 2]);
+    // Only genesis and the newest bodies stay in memory; the rest is read from the store.
+    let held = node.memory()["ledger"]["bodies_held"].as_u64().unwrap();
+    assert_eq!(held, 1 + z0_node::node::BODIES_HELD);
 }
 
 #[test]
@@ -149,6 +152,13 @@ fn torn_final_record_is_truncated_but_middle_damage_refuses() {
     let mut bad = good.clone();
     bad[16 + 8 + 30] ^= 1;
     std::fs::write(&path, &bad).unwrap();
+    // The checkpoint the last open wrote covers that record: it opens, but the record is
+    // refused when read. Without the checkpoint the full replay refuses to open.
+    let (node, report) = Node::open_with(&d, test_params(T0)).unwrap();
+    assert_eq!((report.checkpoint, report.replayed, node.height()), (Some(3), 0, 3));
+    assert!(node.best_block_at(1).is_none() && node.best_block_at(2).is_some());
+    drop(node);
+    std::fs::remove_file(d.join(z0_node::checkpoint::CHECKPOINT_FILE)).unwrap();
     assert!(Node::open_with(&d, test_params(T0)).is_err());
 }
 

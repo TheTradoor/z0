@@ -1,29 +1,34 @@
 //! The node: chain + store, templates and submission.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sha3::{Digest, Sha3_512};
 
 use z0_ledger::issuance::{EmissionIssuance, SplitIssuance};
 use z0_ledger::{
-    block_id_full, decode_block_body, encode_block_body, encode_body, BlockBody, BlockId, ChainParams, PaymentProofVerifier,
-    PaymentTx, RewardPolicy, StakeTx,
+    block_id_full, block_id_of_digest, decode_block_body, encode_block_body, encode_body, BlockBody, BlockId, BodyDigest, ChainParams,
+    BodySource, LedgerError, PaymentProofVerifier, PaymentTx, RewardPolicy, StakeTx,
 };
-use z0_mining::header::ChildHeader;
+use z0_mining::header::{ChildHeader, TxDigests};
 use z0_mining::parents::ProofFamily;
 use z0_mining::relay::RelayBatch;
 use z0_mining::{BlockSeal, Chain, ChainError, Submitted};
-use z0_relation::TransportContext;
+use z0_relation::{Digest64, TransportContext};
 
 use crate::mempool::{Checked, Mempool, MempoolLimits, PaymentId, PaymentRefusal};
 use crate::params::NetworkParams;
 use crate::stake_gate::Deferring;
 use crate::staking::{StakePool, StakePoolLimits, StakeRefusal};
-use crate::store::{BlockReader, BlockRef, BlockStore, StoreError, StoredBlock};
+use crate::stall::{FeedState, Refused};
+use crate::store::{ArchivedRefs, BlockIndex, BlockReader, BlockRef, BlockStore, Opened, PendingSync, Record, StoreBodies, StoreError, StoredBlock};
+use crate::checkpoint::{self, NodeParts, CHECKPOINT_EVERY};
 use crate::witness::LeafIndex;
 
-/// Payments are refused until a payment proof verifier is configured (network.json
-/// `payment_suites`).
+/// Suite 1 payments are refused unless a test hook installs a verifier.
 struct NoPaymentsYet;
 impl PaymentProofVerifier for NoPaymentsYet {
     fn verify(&self, _: &[u8], _: &[u8], _: &TransportContext) -> Result<(), String> {
@@ -38,13 +43,225 @@ pub fn is_address_text(text: &str) -> bool {
     z0_address::KNOWN_HRPS.iter().any(|hrp| t.starts_with(&format!("{hrp}1")))
 }
 
-use crate::votes::{apply_finality, VotePool};
+use crate::votes::{apply_finality, prune_reorg_data, VotePool};
+
+thread_local! {
+    static REPLAYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True while this thread replays the block store at open. Every stored block passed full
+/// validation, proofs included, before it was written, so replay rebuilds the state without
+/// verifying its proofs again; every other rule is checked as before.
+pub(crate) fn replaying() -> bool {
+    REPLAYING.with(std::cell::Cell::get)
+}
 
 /// One verifier shared by the ledger (block connection) and the mempool (admission).
 struct SharedVerifier(Arc<dyn PaymentProofVerifier>);
 impl PaymentProofVerifier for SharedVerifier {
     fn verify(&self, statement: &[u8], proof: &[u8], context: &TransportContext) -> Result<(), String> {
+        if replaying() {
+            return Ok(());
+        }
         self.0.verify(statement, proof, context)
+    }
+
+    fn verify_hashed(&self, statement: &[u8], proof: &[u8], digests: (&Digest64, &Digest64), context: &TransportContext) -> Result<(), String> {
+        if replaying() {
+            return Ok(());
+        }
+        self.0.verify_hashed(statement, proof, digests, context)
+    }
+}
+
+/// Resident and peak resident bytes of this process (Linux; zeros elsewhere).
+pub fn process_memory() -> (u64, u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = |key: &str| {
+        status.lines().find_map(|l| l.strip_prefix(key)).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok()).unwrap_or(0) * 1024
+    };
+    (kb("VmRSS:"), kb("VmHWM:"))
+}
+
+/// Proof verifications running at once in the process, whoever asked (blocks, peers' payments,
+/// RPC): each holds a proof and the verifier's working memory.
+pub fn verify_slots() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, PROOF_THREADS)
+}
+
+static SLOTS: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+/// Run one proof verification `f` in a free slot ([`verify_slots`]).
+pub(crate) fn in_verify_slot<T>(f: impl FnOnce() -> T) -> T {
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            *SLOTS.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+            SLOTS.1.notify_one();
+        }
+    }
+    let max = verify_slots();
+    let mut busy = SLOTS.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *busy >= max {
+        busy = SLOTS.1.wait(busy).unwrap_or_else(|e| e.into_inner());
+    }
+    *busy += 1;
+    drop(busy);
+    let _slot = Slot;
+    f()
+}
+
+/// Proofs remembered per generation of [`Remembering`]; two generations at most.
+const REMEMBERED_GENERATION: usize = 4096;
+
+/// A payment verifier that remembers what it accepted, so a proof the mempool verified is not
+/// verified again when its block is connected. A remembered call is one the real verifier
+/// accepted with exactly these statement and proof bytes against exactly this context; a
+/// refusal is never remembered. One per verifier: a proof accepted under one suite says
+/// nothing about another.
+pub struct Remembering {
+    inner: Arc<dyn PaymentProofVerifier>,
+    accepted: Mutex<(HashSet<Digest64>, HashSet<Digest64>)>,
+}
+
+impl Remembering {
+    pub fn new(inner: Arc<dyn PaymentProofVerifier>) -> Self {
+        Self { inner, accepted: Mutex::default() }
+    }
+
+    fn key(digests: &TxDigests, context: &TransportContext) -> Digest64 {
+        let mut h = Sha3_512::new();
+        h.update(b"z0.node.payment-proof.v1");
+        h.update(digests.statement);
+        h.update(digests.proof);
+        h.update(z0_ledger::encode_context(context));
+        h.finalize().into()
+    }
+
+    /// Whether the proof with these digests was accepted against `context`.
+    pub fn accepted(&self, digests: &TxDigests, context: &TransportContext) -> bool {
+        let key = Self::key(digests, context);
+        let seen = self.accepted.lock().unwrap_or_else(|e| e.into_inner());
+        seen.0.contains(&key) || seen.1.contains(&key)
+    }
+}
+
+impl PaymentProofVerifier for Remembering {
+    fn verify(&self, statement: &[u8], proof: &[u8], context: &TransportContext) -> Result<(), String> {
+        let d = TxDigests::of(statement, proof);
+        self.verify_hashed(statement, proof, (&d.statement, &d.proof), context)
+    }
+
+    /// The digests must be those of `statement` and `proof`; the ledger passes the ones its
+    /// block id was computed from.
+    fn verify_hashed(&self, statement: &[u8], proof: &[u8], digests: (&Digest64, &Digest64), context: &TransportContext) -> Result<(), String> {
+        let key = Self::key(&TxDigests { statement: *digests.0, proof: *digests.1 }, context);
+        {
+            let seen = self.accepted.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.0.contains(&key) || seen.1.contains(&key) {
+                return Ok(());
+            }
+        }
+        in_verify_slot(|| self.inner.verify(statement, proof, context))?;
+        let mut seen = self.accepted.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.0.len() >= REMEMBERED_GENERATION {
+            seen.1 = std::mem::take(&mut seen.0);
+        }
+        seen.0.insert(key);
+        Ok(())
+    }
+}
+
+/// Header commitments of the most recently stored blocks (oldest forgotten first): lets the
+/// peer network drop an announcement of a block this node has without rebuilding it.
+const RECENT_HEADERS: usize = 4096;
+
+#[derive(Default)]
+struct RecentHeaders {
+    set: HashSet<[u8; 64]>,
+    order: VecDeque<[u8; 64]>,
+}
+
+impl RecentHeaders {
+    fn insert(&mut self, commitment: [u8; 64]) {
+        if !self.set.insert(commitment) {
+            return;
+        }
+        self.order.push_back(commitment);
+        if self.order.len() > RECENT_HEADERS {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+    }
+}
+
+/// One payment proof of a block to verify before the block is connected: position in the
+/// block, verifier and the ledger's context.
+type ProofJob = (usize, Arc<Remembering>, TransportContext);
+
+/// `body` without its proofs (what the witness index reads).
+fn strip_proofs(body: &BlockBody) -> BlockBody {
+    let payments = body.payments.iter().map(|p| PaymentTx { statement: p.statement.clone(), proof: vec![], ..*p }).collect();
+    BlockBody { header_commitment: body.header_commitment, reward_outputs: body.reward_outputs.clone(), payments, reward_openings: body.reward_openings.clone() }
+}
+
+/// Active blocks below the tip whose bodies the ledger keeps in memory; older ones are read
+/// back from the block store when a reorganization needs them.
+pub const BODIES_HELD: u64 = 2;
+
+/// Directory, under the node directory, of the cached verifier commitments.
+pub const VERIFIER_CACHE: &str = "verifier-cache";
+
+/// Proofs of a block verified at once, outside the node lock.
+const PROOF_THREADS: usize = 4;
+
+/// The proofs of a block on top of the tip that are not yet known to verify
+/// ([`Node::block_proofs`]). Run them without the node lock; `submit_incoming` then finds them
+/// remembered. A proof that fails here fails there again, and the ledger's verdict is the one
+/// that counts.
+#[derive(Default)]
+pub struct ProofWork {
+    payments: Vec<ProofJob>,
+    stake: Vec<crate::stake_gate::Job>,
+}
+
+impl ProofWork {
+    pub fn is_empty(&self) -> bool {
+        self.payments.is_empty() && self.stake.is_empty()
+    }
+
+    /// Verify every proof of `block`, up to [`PROOF_THREADS`] at a time.
+    pub fn run(&self, block: &Incoming) {
+        let total = self.payments.len() + self.stake.len();
+        if total == 0 {
+            return;
+        }
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..total.min(PROOF_THREADS) {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if let Some((index, verifier, context)) = self.payments.get(i) {
+                        let (tx, d) = (&block.body.payments[*index], &block.digest.payments[*index]);
+                        let _ = verifier.verify_hashed(&tx.statement, &tx.proof, (&d.statement, &d.proof), context);
+                    } else if let Some(job) = self.stake.get(i - self.payments.len()) {
+                        let _ = job.run();
+                    } else {
+                        break;
+                    }
+                });
+            }
+        });
+    }
+
+    /// Submit `block` with the stake calls verified by [`ProofWork::run`] taken as verified.
+    pub fn submit(&self, node: &mut Node, block: Incoming, now: u64) -> Result<(Submitted, PendingSync), NodeError> {
+        if self.stake.is_empty() {
+            node.submit_incoming(block, now)
+        } else {
+            crate::stake_gate::with_remembered(|| node.submit_incoming(block, now))
+        }
     }
 }
 
@@ -73,6 +290,7 @@ impl NodeSuite {
 
 /// The payment-air suite verifier, pinned keys per shape: the upstream build (`pa2-d2` /
 /// `pa2-v1`) or the zero-knowledge build (`pa2-d2-pqzk` / `pa2-v1-pqzk`).
+#[cfg(any(feature = "payment-air", feature = "pqzk"))]
 macro_rules! payment_air_suite {
     ($krate:ident, $name:ident, $load:ident, $feature:literal) => {
         struct $name($krate::suite::SuiteVerifier);
@@ -99,7 +317,7 @@ macro_rules! payment_air_suite {
             }
             let mode = if pins.kind.starts_with("pa2-d2") { $krate::payment::KeyMode::D2 } else { $krate::payment::KeyMode::V1 };
             let keys = dir.join(&pins.keys);
-            let v = $krate::suite::SuiteVerifier::load(&keys, &pins.manifest_sha3_512, mode, 20)
+            let v = $krate::suite::SuiteVerifier::load_cached(&keys, &pins.manifest_sha3_512, mode, 20, Some(&dir.join(VERIFIER_CACHE)))
                 .map_err(|e| NodeError::Params(format!("payment_suites[suite {}] {}: {e}; refusing to start", pins.suite, keys.display())))?;
             if v.maturity != maturity {
                 return Err(NodeError::Params(format!(
@@ -140,7 +358,7 @@ fn pqzk_suite_verifier(pins: &crate::params::PaymentSuitePins, _: &Path, _: u64,
 }
 
 /// The verifier of a checked suite: the zero-knowledge build for the `-pqzk` kinds.
-fn suite_verifier(pins: &crate::params::PaymentSuitePins, dir: &Path, maturity: u64, note_version: u16) -> Result<Arc<dyn PaymentProofVerifier>, NodeError> {
+pub(crate) fn suite_verifier(pins: &crate::params::PaymentSuitePins, dir: &Path, maturity: u64, note_version: u16) -> Result<Arc<dyn PaymentProofVerifier>, NodeError> {
     if crate::params::payment_kind_params_id(&pins.kind) == Some(crate::params::PQZK_PARAMS_ID) {
         pqzk_suite_verifier(pins, dir, maturity, note_version)
     } else {
@@ -173,14 +391,13 @@ fn configured_suites(params: &NetworkParams, dir: &Path) -> Result<Vec<NodeSuite
     Ok(out)
 }
 
-/// The legacy OpenVM `payments` pins of network.json. This z0d has no OpenVM verifier, so it
-/// refuses to start when they are set.
+/// Suite 1 has no verifier in z0d: network.json `payments` (the old OpenVM pins) is refused.
 fn configured_verifier(params: &NetworkParams, _: &Path) -> Result<Option<Arc<dyn PaymentProofVerifier>>, NodeError> {
     match params.payments {
         None => Ok(None),
         // Refusing to start beats silently rejecting blocks with payments that peers accept.
         Some(_) => Err(NodeError::Params(
-            "network.json configures `payments` but this z0d has no OpenVM verifier; refusing to start".into(),
+            "network.json configures `payments` (the OpenVM verifier), which z0d no longer supports; use payment_suites; refusing to start".into(),
         )),
     }
 }
@@ -221,6 +438,25 @@ impl Issuance {
         }
     }
 
+    /// As `rewards_for_budget_with_fees`, with the miner amount split over `payouts`
+    /// (capability, atoms) and the rest to `miner`. The dev rule pays one miner note.
+    pub fn rewards_for_budget_with_payouts(
+        &self,
+        height: u64,
+        budget: &z0_ledger::z0_core::BlockBudget,
+        fees: u64,
+        miner: &[u8],
+        payouts: &[(Vec<u8>, u64)],
+        credits: &[(z0_relation::RegistryHandle, u64)],
+        seed: &[u8],
+    ) -> Result<(Vec<z0_relation::Digest64>, Vec<Vec<u8>>), String> {
+        match self {
+            Self::Dev(r) if payouts.is_empty() && credits.is_empty() => r.rewards_for_budget_with_fees(height, budget, fees, miner, seed),
+            Self::Dev(_) => Err("this network pays one miner note per block".into()),
+            Self::V2(r) => r.rewards_for_budget_with_credits(height, budget, fees, miner, payouts, credits, seed),
+        }
+    }
+
     pub fn into_policy(self) -> Box<dyn RewardPolicy> {
         match self {
             Self::Dev(r) => Box::new(r),
@@ -229,7 +465,7 @@ impl Issuance {
     }
 }
 
-fn issuance(params: &NetworkParams) -> Result<Issuance, NodeError> {
+pub fn issuance(params: &NetworkParams) -> Result<Issuance, NodeError> {
     Issuance::for_params(params)
 }
 
@@ -251,6 +487,12 @@ pub fn genesis_chain(
     }
     if let Some(r) = &params.registry {
         chain.set_registry(r.params()).map_err(|e| NodeError::Params(format!("registry: {e:?}")))?;
+    }
+    if let Some(f) = &params.fee_floor {
+        chain.set_fee_floor(f.params()).map_err(|e| NodeError::Params(format!("fee_floor: {e:?}")))?;
+    }
+    if let Some(a) = &params.reward_accounts {
+        chain.set_reward_accounts(a.params()).map_err(|e| NodeError::Params(format!("reward_accounts: {e:?}")))?;
     }
     chain.set_block_limits(crate::profile::block_limits(params)).map_err(|e| NodeError::Params(format!("block limits: {e:?}")))?;
     // Anchor eligibility uses the depth rule on each block's own branch (consensus), the same
@@ -282,6 +524,11 @@ pub enum NodeError {
     Rejected(ChainError),
     /// A disk write failed after the chain accepted a block; restart to resync from disk.
     Poisoned,
+    /// The checkpoint cannot be used (opening falls back to a full replay).
+    Checkpoint(String),
+    /// The conflicting finality alarm is raised: no block is followed until the operator
+    /// clears it (`conflict`).
+    FinalityConflict,
 }
 
 impl From<StoreError> for NodeError {
@@ -307,6 +554,17 @@ pub struct TemplateInfo {
     pub relay: Vec<RelayBatch>,
     /// Parent anchoring: declared anchors (kind 0 parent / 1 co-child, registry id).
     pub declared: Vec<(u8, u8)>,
+    /// Payouts left out of this block because their address is not registered.
+    pub skipped: Vec<SkippedPayout>,
+}
+
+/// A `payouts` entry the template does not pay: the caller pays it another way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedPayout {
+    pub to: String,
+    pub atoms: u64,
+    pub credit: bool,
+    pub reason: String,
 }
 
 impl TemplateInfo {
@@ -316,20 +574,48 @@ impl TemplateInfo {
     }
 }
 
+/// Reorganizations since start (`getfinality.reorg`). Depth is not finality, so one deeper
+/// than the depth hint is possible; it is counted here for operators to alarm on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReorgStats {
+    pub count: u64,
+    /// Reorganizations deeper than the depth hint.
+    pub deep_count: u64,
+    pub deepest: u64,
+    pub last: Option<z0_mining::Reorg>,
+    /// Blocks refused because their branch forks below the reorg horizon.
+    pub beyond_horizon: u64,
+}
+
 pub struct Node {
     params: NetworkParams,
     chain: Chain,
+    /// A branch that beats the tip while the ledger lacks some of its bodies.
+    following: Option<BlockId>,
+    /// Peers are to be asked for the blocks after this one (`take_refetch`).
+    refetch: Option<BlockId>,
+    reorgs: ReorgStats,
     store: BlockStore,
     last_time: u64,
     poisoned: bool,
     /// Every stored block by id: its height and where it lives in the block store. Bodies stay
     /// on disk and are read back through `reader`.
-    blocks: HashMap<BlockId, (u64, BlockRef)>,
+    blocks: BlockIndex,
+    /// Where the archived best-chain blocks are stored, by height.
+    refs: ArchivedRefs,
+    /// What a checkpoint is bound to, and the tip height of the last one written.
+    binding: z0_relation::Digest64,
+    checkpointed: u64,
+    checkpoint_every: u64,
+    dir: std::path::PathBuf,
     reader: Arc<BlockReader>,
     /// Suite 1 verifier. `None`: suite-1 payments refused (no verifier configured).
-    verifier: Option<Arc<dyn PaymentProofVerifier>>,
+    verifier: Option<Arc<Remembering>>,
     /// Payment suites >= 2 (network.json `payment_suites`).
     suites: Vec<NodeSuite>,
+    /// The verifiers of `suites`, same order (each `NodeSuite::verifier` is this object).
+    suite_verifiers: Vec<Arc<Remembering>>,
+    recent_headers: RecentHeaders,
     /// Stake suites >= 2 (network.json `stake_suites`), as registered in the ledger.
     stake_suites: Vec<crate::stake_suites::NodeStakeSuite>,
     mempool: Mempool,
@@ -344,11 +630,21 @@ pub struct Node {
     /// Parent anchoring: admitted relay headers per anchor chain (the node's header feed,
     /// `submitparentheaders`), offered to templates until relayed on the tip.
     relay_pool: HashMap<u8, Vec<Vec<u8>>>,
+    /// Handles whose reward account a template should claim (`request_claim`).
+    claim_requests: std::collections::BTreeSet<z0_relation::RegistryHandle>,
+    /// What the header feed of each anchor chain last did, and the last block refused per
+    /// family index (`stall`).
+    feeds: HashMap<u8, FeedState>,
+    block_refusals: Vec<Option<Refused>>,
+    /// The conflicting finality alarm (`conflict`).
+    watch: crate::conflict::ConflictWatch,
 }
 
 pub struct OpenReport {
     pub replayed: usize,
     pub truncated_tail: bool,
+    /// Tip height of the checkpoint opening started from.
+    pub checkpoint: Option<u64>,
 }
 
 impl Node {
@@ -370,12 +666,27 @@ impl Node {
     }
 
     /// As `open`, creating `network.json` from `initial` if it does not exist yet.
-    /// Payments are enabled only if network.json has `payments` pins (not supported by this z0d).
+    /// Payments are enabled only if network.json has `payment_suites`.
     pub fn open_with(dir: &Path, initial: NetworkParams) -> Result<(Self, OpenReport), NodeError> {
         let params = Self::load_params(dir, initial)?;
         let verifier = configured_verifier(&params, dir)?;
-        let (chain, rewards) = (params.chain(), issuance(&params)?.into_policy());
-        Self::open_parts(dir, params, chain, verifier, rewards)
+        Self::open_checkpointed(dir, params, verifier)
+    }
+
+    /// Open from the checkpoint if it can be used, else by a full replay.
+    fn open_checkpointed(dir: &Path, params: NetworkParams, verifier: Option<Arc<dyn PaymentProofVerifier>>) -> Result<(Self, OpenReport), NodeError> {
+        let attempt = |from_checkpoint| {
+            let (chain, rewards) = (params.chain(), issuance(&params)?.into_policy());
+            Self::open_parts(dir, params.clone(), chain, verifier.clone(), rewards, from_checkpoint)
+        };
+        match attempt(true) {
+            Err(NodeError::Checkpoint(why)) => {
+                eprintln!("z0d: checkpoint not used ({why}); replaying the block store");
+                checkpoint::remove(dir);
+                attempt(false)
+            }
+            r => r,
+        }
     }
 
     /// As `open_with`, with payments verified by `verifier` instead of network.json pins (for
@@ -386,8 +697,7 @@ impl Node {
         verifier: Arc<dyn PaymentProofVerifier>,
     ) -> Result<(Self, OpenReport), NodeError> {
         let params = Self::load_params(dir, initial)?;
-        let (chain, rewards) = (params.chain(), issuance(&params)?.into_policy());
-        Self::open_parts(dir, params, chain, Some(verifier), rewards)
+        Self::open_checkpointed(dir, params, Some(verifier))
     }
 
     /// TEST HOOK (feature `test-hooks`, never in z0d): open with overridden ledger chain
@@ -403,7 +713,8 @@ impl Node {
     ) -> Result<(Self, OpenReport), NodeError> {
         let params = Self::load_params(dir, initial)?;
         let verifier = configured_verifier(&params, dir)?;
-        Self::open_parts(dir, params, chain, verifier, rewards)
+        checkpoint::remove(dir);
+        Self::open_parts(dir, params, chain, verifier, rewards, false)
     }
 
     fn load_params(dir: &Path, initial: NetworkParams) -> Result<NetworkParams, NodeError> {
@@ -425,12 +736,20 @@ impl Node {
         chain_params: ChainParams,
         verifier: Option<Arc<dyn PaymentProofVerifier>>,
         rewards: Box<dyn RewardPolicy>,
+        from_checkpoint: bool,
     ) -> Result<(Self, OpenReport), NodeError> {
+        // The mempool and the ledger share each verifier, so a proof verified at admission
+        // is remembered when its block is connected.
+        let verifier = verifier.map(|v| Arc::new(Remembering::new(v)));
         let ledger_verifier: Box<dyn PaymentProofVerifier> = match &verifier {
             Some(v) => Box::new(SharedVerifier(v.clone())),
             None => Box::new(NoPaymentsYet),
         };
-        let suites = configured_suites(&params, dir)?;
+        let mut suites = configured_suites(&params, dir)?;
+        let suite_verifiers: Vec<Arc<Remembering>> = suites.iter().map(|s| Arc::new(Remembering::new(s.verifier.clone()))).collect();
+        for (s, v) in suites.iter_mut().zip(&suite_verifiers) {
+            s.verifier = v.clone() as Arc<dyn PaymentProofVerifier>;
+        }
         let protocol_version = chain_params.protocol_version;
         let mut chain = genesis_chain(&params, chain_params, ledger_verifier, rewards)?;
         if !suites.is_empty() {
@@ -488,45 +807,126 @@ impl Node {
             chain.set_governance(g.params().map_err(NodeError::Params)?, Some(codec)).map_err(|e| NodeError::Params(format!("governance: {e:?}")))?;
         }
         let mut last_time = params.genesis_time;
-        let mut by_id = HashMap::new();
+        let by_id = BlockIndex::default();
+        let path = dir.join("blocks.z0");
+        chain.set_body_source(Box::new(StoreBodies { index: by_id.clone(), path: path.clone() }), BODIES_HELD);
+        let store_err = |e: std::io::Error| NodeError::Store(StoreError::Io(e));
+        let archive = dir.join("archive");
+        let witness = dir.join("witness");
+        let binding = checkpoint::binding(&params);
+        let saved = if from_checkpoint { checkpoint::read(dir, &binding).map_err(NodeError::Checkpoint)? } else { None };
+        let mut leaves = LeafIndex::default();
+        let mut refs;
+        let mut from = crate::store::MAGIC.len() as u64;
+        let mut restored = None;
+        match saved {
+            Some(cp) => {
+                let fail = |e: String| NodeError::Checkpoint(e);
+                std::fs::create_dir_all(&archive).map_err(store_err)?;
+                chain.restore(&cp.chain, &archive).map_err(fail)?;
+                refs = ArchivedRefs::open(&archive.join("refs.col")).map_err(|e| fail(e.to_string()))?;
+                refs.truncate(cp.refs).map_err(|e| fail(e.to_string()))?;
+                if refs.len() != chain.ledger().archive_base() {
+                    return Err(fail("block refs differ from the ledger".into()));
+                }
+                leaves = LeafIndex::from_parts(chain.ledger(), cp.leaves, &witness).map_err(fail)?;
+                for (id, h, r) in cp.blocks {
+                    by_id.insert(id, h, r);
+                }
+                last_time = cp.last_time;
+                from = cp.store_end;
+                restored = Some(chain.ledger().tip_height());
+            }
+            None => {
+                chain.set_archive(&archive).map_err(|e| NodeError::Params(format!("archive: {e:?}")))?;
+                refs = ArchivedRefs::open(&archive.join("refs.col")).map_err(store_err)?;
+                refs.truncate(0).map_err(store_err)?;
+                leaves.set_dir(&witness);
+            }
+        }
+        let mut recent_headers = RecentHeaders::default();
+        // The witness index is built during replay from the bodies in hand (statements only).
+        let mut leaves_error = None;
+        let disk = StoreBodies { index: by_id.clone(), path: path.clone() };
+        let mut replayed = 0usize;
         // Streamed: one stored block in memory at a time.
-        let (store, truncated_tail) = BlockStore::open_with(&dir.join("blocks.z0"), |r, b| {
-            let index = by_id.len();
-            let header = ChildHeader::from_bytes(&b.header).ok_or(NodeError::BadEncoding("stored header"))?;
-            let seal = BlockSeal::from_bytes(&b.seal).ok_or(NodeError::BadEncoding("stored seal"))?;
-            let (body, stake) = decode_block_body(&b.body).ok_or(NodeError::BadEncoding("stored body"))?;
+        REPLAYING.with(|r| r.set(true));
+        let opened = BlockStore::open_from(&path, from, |r, b| {
+            let index = replayed;
+            replayed += 1;
+            let Opened { header, seal, body, stake, digest } = b;
+            let statements = (strip_proofs(&body), stake.iter().map(|t| StakeTx { proof: vec![], ..t.clone() }).collect::<Vec<_>>());
+            let seal = BlockSeal::from_bytes(&seal).ok_or(NodeError::BadEncoding("stored seal"))?;
             // Replay uses the block's own time as "local time": the future-time quarantine is
             // a local policy that already passed when the block was first accepted.
-            let (id, _) = chain.submit_block(&header, &seal, body, stake, header.time).map_err(|error| NodeError::Replay { index, error })?;
-            // Same finality rule as when the block was first accepted.
-            apply_finality(&mut chain, params.finality_depth);
+            let (id, _) = chain.submit_block_digested(&header, &seal, body, stake, digest, header.time).map_err(|error| NodeError::Replay { index, error })?;
+            // Same finality rule as when the block was first accepted. Side bodies stay until
+            // the end: every stored block had its parent's body when it was accepted.
+            apply_finality(&mut chain);
+            prune_reorg_data(&mut chain, None);
             last_time = last_time.max(header.time);
-            by_id.insert(id, (header.height, r));
+            by_id.insert(id, header.height, r);
+            recent_headers.insert(header.commitment());
+            if leaves_error.is_none() {
+                let load = |at: &BlockId| if *at == id { Some(statements.clone()) } else { disk.load(at) };
+                leaves_error = leaves.update(chain.ledger(), load).err();
+            }
+            refs.catch_up(chain.ledger(), &by_id).map_err(store_err)?;
             Ok::<(), NodeError>(())
-        })?;
-        let replayed = by_id.len();
+        });
+        REPLAYING.with(|r| r.set(false));
+        let (store, truncated_tail) = match opened {
+            Err(e) if restored.is_some() => return Err(NodeError::Checkpoint(format!("replay after it: {e:?}"))),
+            r => r?,
+        };
+        if restored.is_some() && leaves_error.is_some() {
+            return Err(NodeError::Checkpoint(format!("witness index after it: {}", leaves_error.unwrap_or_default())));
+        }
+        chain.set_side_depth(params.finality_depth);
+        prune_reorg_data(&mut chain, params.finality_depth);
         let mempool_limits = MempoolLimits::for_block_limits(chain.ledger().block_limits());
+        let stake_limits = StakePoolLimits::for_block_limits(chain.ledger().block_limits());
         let reader = store.reader();
         let mut node = Self {
             params,
             chain,
+            following: None,
+            refetch: None,
+            reorgs: ReorgStats::default(),
             store,
             last_time,
             poisoned: false,
             blocks: by_id,
+            refs,
+            binding,
+            checkpointed: 0,
+            checkpoint_every: CHECKPOINT_EVERY,
+            dir: dir.to_path_buf(),
             reader,
             verifier,
             suites,
+            suite_verifiers,
+            recent_headers,
             stake_suites,
             mempool: Mempool::new(mempool_limits),
-            stake_pool: StakePool::new(StakePoolLimits::default()),
+            stake_pool: StakePool::new(stake_limits),
             vote_pool: VotePool::default(),
-            leaves: LeafIndex::default(),
-            leaves_error: None,
+            leaves,
+            leaves_error,
             relay_pool: HashMap::new(),
+            claim_requests: std::collections::BTreeSet::new(),
+            feeds: HashMap::new(),
+            block_refusals: Vec::new(),
+            watch: crate::conflict::ConflictWatch::open(dir),
         };
         node.update_leaves();
-        Ok((node, OpenReport { replayed, truncated_tail }))
+        node.checkpointed = node.height();
+        if replayed > 0 {
+            if let Err(e) = node.checkpoint() {
+                eprintln!("z0d: checkpoint not written: {e}");
+            }
+        }
+        Ok((node, OpenReport { replayed, truncated_tail, checkpoint: restored }))
     }
 
     pub fn params(&self) -> &NetworkParams {
@@ -535,6 +935,11 @@ impl Node {
 
     pub fn chain(&self) -> &Chain {
         &self.chain
+    }
+
+    /// Blocks between two checkpoints (default [`CHECKPOINT_EVERY`]).
+    pub fn set_checkpoint_every(&mut self, blocks: u64) {
+        self.checkpoint_every = blocks.max(1);
     }
 
     pub fn height(&self) -> u64 {
@@ -582,34 +987,163 @@ impl Node {
     /// anchor chain that extend the tip's relay view (lazy relay), and binds `declared`, the
     /// anchors the pool's seal will carry ((kind 0 parent / 1 co-child, registry id)).
     pub fn template_anchored(&self, family: ProofFamily, payout: &str, declared: &[(u8, u8)], now: u64) -> Result<TemplateInfo, NodeError> {
+        self.template_payouts(family, payout, &[], &[], declared, now)
+    }
+
+    /// Ask this node's templates to claim the reward account of `to` (a registered address).
+    /// Returns what a claim in the next block would pay; 0: the account has credits, none
+    /// mature yet. The request stays until the account is empty. Anyone may ask: the note goes
+    /// to the account's own address.
+    pub fn request_claim(&mut self, to: &str) -> Result<u64, NodeError> {
+        let ledger = self.chain.ledger();
+        if ledger.reward_account_params().is_none() {
+            return Err(NodeError::Params("this network has no reward accounts".into()));
+        }
+        let handle = self.registered_handle(to)?;
+        if ledger.reward_credits(&handle).is_empty() {
+            return Err(NodeError::Params("this reward account is empty".into()));
+        }
+        let claimable = ledger.claimable_reward(&handle);
+        // Requests for accounts that were emptied since are done.
+        let done: Vec<_> = self.claim_requests.iter().filter(|h| ledger.reward_credits(h).is_empty()).copied().collect();
+        for h in done {
+            self.claim_requests.remove(&h);
+        }
+        if self.claim_requests.len() >= MAX_CLAIM_REQUESTS && !self.claim_requests.contains(&handle) {
+            return Err(NodeError::Params("too many claim requests are waiting".into()));
+        }
+        self.claim_requests.insert(handle);
+        Ok(claimable)
+    }
+
+    /// The handle of a registered address (as `registered_payout`).
+    pub fn registered_handle(&self, to: &str) -> Result<z0_relation::RegistryHandle, NodeError> {
+        let capability = self.registered_payout(to)?;
+        Ok(z0_address::short::ShortAddress::of_capability(&self.params.chain().chain_id, &capability).handle)
+    }
+
+    /// The claims of the next template: up to `MAX_BLOCK_CLAIMS` requested accounts with mature
+    /// credits, as (reward outputs, openings).
+    fn template_claims(&self, seed: &[u8]) -> (Vec<z0_relation::Digest64>, Vec<Vec<u8>>) {
+        let ledger = self.chain.ledger();
+        self.claim_requests
+            .iter()
+            .filter_map(|handle| ledger.claim_for_template(handle, seed))
+            .take(z0_ledger::accounts::MAX_BLOCK_CLAIMS)
+            .unzip()
+    }
+
+    /// The capability of a registered address: a short address, or a long address or hex
+    /// capability that has one. A block with several miner notes names each by its handle. A
+    /// tagged short address is refused: a reward note has no subaddress tag.
+    fn registered_payout(&self, to: &str) -> Result<Vec<u8>, NodeError> {
+        self.payout_registration(to)?.ok_or_else(|| NodeError::Params(unregistered_reason(to)))
+    }
+
+    /// As `registered_payout`, `None` for a well formed address that is not registered.
+    fn payout_registration(&self, to: &str) -> Result<Option<Vec<u8>>, NodeError> {
+        let chain_id = self.params.chain().chain_id;
+        let ledger = self.chain.ledger();
+        if z0_address::short::is_short_address(to) {
+            let short = z0_address::short::ShortAddress::decode(to, &chain_id).map_err(|e| NodeError::Params(format!("payout address: {e}")))?;
+            if short.tag.is_some() {
+                return Err(NodeError::Params("a payout address must not carry a subaddress tag".into()));
+            }
+            return Ok(ledger.registered(&short.handle).map(|e| e.capability.clone()));
+        }
+        let capability = self.payout_capability(to)?;
+        let handle = z0_address::short::ShortAddress::of_capability(&chain_id, &capability).handle;
+        Ok(ledger.registered(&handle).filter(|e| e.capability == capability).map(|_| capability))
+    }
+
+    /// The registered entries of `list`, and the others as skipped.
+    fn split_registered(&self, list: &[(String, u64)], credit: bool, skipped: &mut Vec<SkippedPayout>) -> Result<Vec<(Vec<u8>, u64)>, NodeError> {
+        let mut out = Vec::new();
+        for (to, atoms) in list {
+            match self.payout_registration(to)? {
+                Some(c) => out.push((c, *atoms)),
+                None => skipped.push(SkippedPayout { to: to.clone(), atoms: *atoms, credit, reason: unregistered_reason(to) }),
+            }
+        }
+        Ok(out)
+    }
+
+    /// As `template_anchored`, with the miner amount (share plus fees) split by the caller:
+    /// each `(address, atoms)` of `payouts` gets a miner note of exactly that amount and
+    /// `payout` gets the rest, which must be 0 or at least
+    /// `z0_ledger::issuance::MIN_MINER_OUTPUT_ATOMS`. With payouts, every address and `payout`
+    /// itself must be registered. A pool pays its miners this way in the block it finds.
+    ///
+    /// An entry whose address is not registered is left out (`TemplateInfo::skipped`) and its
+    /// atoms go to `payout`, so a pool that pays long addresses needs no registration step.
+    /// When `payout` itself is a long address that is not registered, the block pays it the
+    /// whole amount, which registers it for free, and skips every entry.
+    pub fn template_payouts(
+        &self,
+        family: ProofFamily,
+        payout: &str,
+        payouts: &[(String, u64)],
+        credits: &[(String, u64)],
+        declared: &[(u8, u8)],
+        now: u64,
+    ) -> Result<TemplateInfo, NodeError> {
         let height = self.height() + 1;
         let tip = self.chain.ledger().tip_id();
         // Epoch staking model: the open staking budgets are reserved before the subsidy is clipped.
         let budget = self.chain.ledger().next_block_budget().map_err(NodeError::Params)?;
-        let miner = self.payout_capability(payout)?;
+        if !credits.is_empty() && self.chain.ledger().reward_account_params().is_none() {
+            return Err(NodeError::Params("this network has no reward accounts".into()));
+        }
+        let mut skipped = Vec::new();
+        let (miner, split, credited) = match self.payout_registration(payout)? {
+            Some(miner) => {
+                let split = self.split_registered(payouts, false, &mut skipped)?;
+                let credited = self.split_registered(credits, true, &mut skipped)?;
+                let handle = |(c, atoms): (Vec<u8>, u64)| (z0_address::short::ShortAddress::of_capability(&self.params.chain().chain_id, &c).handle, atoms);
+                (miner, split, credited.into_iter().map(handle).collect())
+            }
+            None if z0_address::short::is_short_address(payout) => return Err(NodeError::Params(unregistered_reason(payout))),
+            None => {
+                let reason = "the pool address is not registered yet, this block registers it";
+                let all = payouts.iter().map(|p| (p, false)).chain(credits.iter().map(|p| (p, true)));
+                skipped.extend(all.map(|((to, atoms), credit)| SkippedPayout { to: to.clone(), atoms: *atoms, credit, reason: reason.into() }));
+                (self.payout_capability(payout)?, vec![], vec![])
+            }
+        };
         // Fees go to the miner: pick the transactions first, then pay share + their fees.
         let (payments, stake) = self.select_txs();
         let fees = self.chain.ledger().miner_fees(&payments, &stake);
         let (reward_outputs, reward_openings) = issuance(&self.params)?
-            .rewards_for_budget_with_fees(height, &budget, fees, &miner, &tip)
+            .rewards_for_budget_with_payouts(height, &budget, fees, &miner, &split, &credited, &tip)
             .map_err(NodeError::Params)?;
         // A note version 3 chain carries compact openings: fixed recipients implied, the miner
         // by handle when its address is registered (about 0.3 KB per block instead of 7.5 KB).
-        let rewards = (reward_outputs, self.chain.ledger().compact_reward_openings(reward_openings));
-        self.template_parts(family, rewards, payments, stake, declared, now)
+        let mut rewards = (reward_outputs, self.chain.ledger().compact_reward_openings(reward_openings));
+        // Claims of requested reward accounts come last.
+        if self.chain.ledger().reward_account_params().is_some() {
+            let (outputs, openings) = self.template_claims(&tip);
+            rewards.0.extend(outputs);
+            rewards.1.extend(openings);
+        }
+        let mut t = self.template_parts(family, rewards, payments, stake, declared, now)?;
+        t.skipped = skipped;
+        Ok(t)
     }
 
     /// Parent anchoring: admit headers of anchor chain `chain` from this node's header feed
     /// (`submitparentheaders`). Each is checked against its own chain's rules (known parent,
-    /// exact bits, work, median time) before it is offered to templates. Returns
+    /// exact bits, work, median time) before it is offered to templates. A header may come as
+    /// the chain's node serialises it; it is pooled in the relay encoding. Returns
     /// (accepted, refusals).
     pub fn submit_parent_headers(&mut self, chain: u8, headers: Vec<Vec<u8>>) -> (usize, Vec<String>) {
         const MAX_POOLED: usize = 4096;
         let mut accepted = 0;
         let mut refused = Vec::new();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         for raw in headers {
-            match self.chain.prevalidate_relay(chain, &raw) {
-                Ok(_) => {
+            match self.chain.admit_relay(chain, &raw) {
+                Ok(raw) => {
+                    self.feeds.entry(chain).or_default().last_accepted = Some(now);
                     let pool = self.relay_pool.entry(chain).or_default();
                     if !pool.contains(&raw) {
                         if pool.len() >= MAX_POOLED {
@@ -619,10 +1153,38 @@ impl Node {
                     }
                     accepted += 1;
                 }
-                Err(e) => refused.push(format!("{e:?}")),
+                Err(e) => {
+                    let reason = format!("{e:?}");
+                    self.feeds.entry(chain).or_default().last_refused = Some(Refused { time: now, reason: reason.clone() });
+                    refused.push(reason);
+                }
             }
         }
         (accepted, refused)
+    }
+
+    /// What the header feed of anchor chain `chain` last did.
+    pub fn feed_state(&self, chain: u8) -> FeedState {
+        self.feeds.get(&chain).cloned().unwrap_or_default()
+    }
+
+    /// The last block of family index `family` this node refused.
+    pub fn block_refusal(&self, family: usize) -> Option<&Refused> {
+        self.block_refusals.get(family)?.as_ref()
+    }
+
+    /// A block write failed; every later block is refused until restart.
+    /// The conflicting finality alarm, once raised.
+    pub fn finality_conflict(&self) -> Option<&crate::conflict::Conflict> {
+        self.watch.alarm()
+    }
+
+    pub fn finality_conflict_json(&self) -> serde_json::Value {
+        self.watch.json()
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     /// Pooled (admitted, not yet relayed on the tip) headers of anchor chain `chain`.
@@ -630,17 +1192,18 @@ impl Node {
         self.relay_pool.get(&chain).map_or(0, Vec::len)
     }
 
-    /// Drop pooled relay headers the tip's branch already relayed.
+    /// Drop pooled relay headers the tip's branch already relayed or can no longer relay
+    /// (below the relay window).
     fn prune_relay_pool(&mut self) {
-        let (Some(params), Some(view)) = (self.chain.anchoring(), self.chain.relay_view(&self.chain.ledger().tip_id())) else { return };
+        let tip = self.chain.ledger().tip_id();
+        let chain = &self.chain;
         for (id, pool) in self.relay_pool.iter_mut() {
-            let Some(entry) = params.chain(*id) else { continue };
-            pool.retain(|raw| z0_mining::relay::parse_header(entry.format, raw).is_ok_and(|h| !view.contains(entry, &h.hash)));
+            pool.retain(|raw| chain.relay_pending(&tip, *id, raw));
         }
     }
 
-    /// Relay batches for a template on the current tip (anchoring only).
-    fn relay_batches(&self) -> Vec<RelayBatch> {
+    /// Relay batches for a template on the current tip with header time `time` (anchoring only).
+    fn relay_batches(&self, time: u64) -> Vec<RelayBatch> {
         let Some(params) = self.chain.anchoring() else { return vec![] };
         let tip = self.chain.ledger().tip_id();
         let height = self.height() + 1;
@@ -650,7 +1213,7 @@ impl Node {
             .filter(|c| c.active_at(height) && c.unimplemented().is_none())
             .filter_map(|c| {
                 let pool = self.relay_pool.get(&c.id)?;
-                let headers = self.chain.plan_relay(&tip, c.id, pool);
+                let headers = self.chain.plan_relay(&tip, c.id, pool, time);
                 (!headers.is_empty()).then_some(RelayBatch { chain: c.id, headers })
             })
             .collect()
@@ -700,17 +1263,21 @@ impl Node {
         declared: &[(u8, u8)],
         now: u64,
     ) -> Result<TemplateInfo, NodeError> {
+        if self.watch.alarm().is_some() {
+            return Err(NodeError::FinalityConflict);
+        }
         let index = self.chain.family_index(family).ok_or(NodeError::Rejected(ChainError::BadFamily))?;
         let height = self.height() + 1;
         let tip = self.chain.ledger().tip_id();
         let mut body = BlockBody { header_commitment: [0; 64], reward_outputs, payments, reward_openings };
-        let time = now.max(self.last_time + 1);
-        let relay = self.relay_batches();
+        // The local clock, or the earliest time the median and the family spacing allow.
+        let time = now.max(self.last_time + 1).max(self.chain.min_time(&tip, index).map_err(NodeError::Rejected)?);
+        let relay = self.relay_batches(time);
         let header = self.chain.template_anchored(&tip, index, &body, &stake, &relay, declared, time).map_err(NodeError::Rejected)?;
         body.header_commitment = header.commitment();
         let commitment = header.aux_hash();
         let target_be = header.target_value().to_be_bytes().expect("target < 2^256");
-        Ok(TemplateInfo { family, height, header, body, stake, commitment, target_be, relay, declared: declared.to_vec() })
+        Ok(TemplateInfo { family, height, header, body, stake, commitment, target_be, relay, declared: declared.to_vec(), skipped: vec![] })
     }
 
     /// Validate and store a block. Only accepted blocks are written to disk.
@@ -718,35 +1285,196 @@ impl Node {
         if self.poisoned {
             return Err(NodeError::Poisoned);
         }
-        let h = ChildHeader::from_bytes(header).ok_or(NodeError::BadEncoding("header"))?;
-        let s = BlockSeal::from_bytes(seal).ok_or(NodeError::BadEncoding("seal"))?;
-        let (b, stake) = decode_block_body(body).ok_or(NodeError::BadEncoding("body"))?;
-        let (id, outcome) = self.chain.submit_block(&h, &s, b, stake, now).map_err(NodeError::Rejected)?;
-        let stored = StoredBlock { header: header.to_vec(), seal: seal.to_vec(), body: body.to_vec() };
-        let at = self
-            .store
-            .append(&stored)
-            .map_err(|e| {
+        let (outcome, sync) = self.submit_incoming(Incoming::decode(header, seal, body)?, now)?;
+        sync.run().map_err(|e| self.poison(e))?;
+        Ok(outcome)
+    }
+
+    /// As `submit`, for a block decoded and hashed outside the lock. The block is appended to
+    /// the store but not yet synced: the caller runs the returned sync, after releasing the
+    /// lock, before it relays the block or reports it stored. See [`submit_block`].
+    pub fn submit_incoming(&mut self, block: Incoming, now: u64) -> Result<(Submitted, PendingSync), NodeError> {
+        if self.poisoned {
+            return Err(NodeError::Poisoned);
+        }
+        if self.watch.alarm().is_some() {
+            return Err(NodeError::FinalityConflict);
+        }
+        let Incoming { header: h, seal: s, body: b, stake, digest, record, .. } = block;
+        let votes: Vec<StakeTx> = stake.iter().filter(|t| t.kind == z0_ledger::StakeKind::VoteBatch).cloned().collect();
+        let submitted = self.chain.submit_block_digested(&h, &s, b, stake, digest, now);
+        if !votes.is_empty() && self.chain.ledger().finality_params().is_some() {
+            self.watch.watch_votes(self.chain.ledger(), &votes);
+        }
+        let (id, outcome) = match submitted {
+            Ok(v) => v,
+            Err(e) => {
+                if matches!(e, ChainError::Ledger(LedgerError::BelowReorgHorizon)) {
+                    self.reorgs.beyond_horizon += 1;
+                }
+                // A block waiting for its time or its parent is not a refusal.
+                if !matches!(e, ChainError::Deferred | ChainError::UnknownParent) {
+                    let family = h.family as usize;
+                    if family < self.chain.work_params().families.len() {
+                        self.block_refusals.resize(self.chain.work_params().families.len(), None);
+                        self.block_refusals[family] = Some(Refused { time: now, reason: format!("{e:?}") });
+                    }
+                }
+                return Err(NodeError::Rejected(e));
+            }
+        };
+        // A detached block is known by header only: nothing to store until its branch wins.
+        let sync = if self.chain.is_detached(&id) {
+            self.store.pending_sync()
+        } else {
+            let (at, sync) = self.store.append_unsynced(&record).map_err(|e| {
                 self.poisoned = true;
                 NodeError::Store(e)
             })?;
-        drop(stored);
-        self.last_time = self.last_time.max(h.time);
-        self.blocks.insert(id, (h.height, at));
-        apply_finality(&mut self.chain, self.params.finality_depth);
+            self.last_time = self.last_time.max(h.time);
+            self.blocks.insert(id, h.height, at);
+            self.recent_headers.insert(h.commitment());
+            sync
+        };
+        drop(record);
+        self.note_outcome(&outcome);
+        if self.chain.beats_tip(&id) && !self.chain.missing_bodies(&id).is_empty() {
+            self.following = Some(id);
+        }
+        self.follow(now, &id);
+        if self.chain.ledger().finality_params().is_some() {
+            self.watch.watch_branch(self.chain.ledger());
+        }
+        // Under the alarm the node keeps the final checkpoint it has and finalizes nothing more.
+        if self.watch.alarm().is_none() {
+            apply_finality(&mut self.chain);
+        }
+        // While a heavier branch is being fetched its bodies are deep side blocks: keep them.
+        let side_depth = if self.following.is_some() { None } else { self.params.finality_depth };
+        prune_reorg_data(&mut self.chain, side_depth);
         // Drop mined, expired and re-organized-away payments.
         self.mempool.prune(self.chain.ledger());
         self.stake_pool.prune(self.chain.ledger());
         self.vote_pool.prune(self.chain.ledger());
         self.update_leaves();
+        if let Err(e) = self.refs.catch_up(self.chain.ledger(), &self.blocks) {
+            return Err(self.poison(e));
+        }
+        if self.height() >= self.checkpointed + self.checkpoint_every {
+            if let Err(e) = self.checkpoint() {
+                eprintln!("z0d: checkpoint not written: {e}");
+            }
+        }
         self.prune_relay_pool();
-        Ok(outcome)
+        Ok((outcome, sync))
+    }
+
+    /// Write the checkpoint of the current state (see `checkpoint`): the block store, the
+    /// archive and the witness files are synced first.
+    pub fn checkpoint(&mut self) -> Result<(), String> {
+        self.checkpointed = self.height();
+        if let Some(e) = &self.leaves_error {
+            return Err(format!("witness index disabled: {e}"));
+        }
+        let chain = self.chain.snapshot().ok_or("the ledger archive is off")?;
+        self.store.sync().map_err(|e| e.to_string())?;
+        self.chain.ledger().sync_archive().map_err(|e| e.to_string())?;
+        self.refs.sync().map_err(|e| e.to_string())?;
+        self.leaves.sync().map_err(|e| e.to_string())?;
+        let parts = NodeParts {
+            store_end: self.store.end(),
+            last_time: self.last_time,
+            refs: self.refs.len(),
+            blocks: self.blocks.entries(),
+            leaves: self.leaves.parts(),
+            chain,
+        };
+        checkpoint::write(&self.dir, &self.binding, &parts).map_err(|e| e.to_string())
+    }
+
+    fn poison(&mut self, e: std::io::Error) -> NodeError {
+        self.poisoned = true;
+        NodeError::Store(StoreError::Io(e))
+    }
+
+    fn note_outcome(&mut self, outcome: &Submitted) {
+        match outcome {
+            Submitted::Reorganized => {
+                let Some(r) = self.chain.last_reorg() else { return };
+                self.reorgs.count += 1;
+                self.reorgs.deepest = self.reorgs.deepest.max(r.depth);
+                self.reorgs.last = Some(r);
+                if self.params.finality_depth.is_some_and(|d| r.depth > d) {
+                    self.reorgs.deep_count += 1;
+                    eprintln!("z0d: deep reorganization: {} blocks disconnected above height {}", r.depth, r.fork_height);
+                }
+            }
+            Submitted::ReorgRejected(LedgerError::BelowReorgHorizon) => self.reorgs.beyond_horizon += 1,
+            _ => {}
+        }
+    }
+
+    /// Give the ledger the bodies of the branch being followed: from the block store where
+    /// this node has them, otherwise peers are asked (`take_refetch`), unless `just`, the
+    /// block that came in, is the one before the first missing body: then they are arriving
+    /// in order. Once the branch is held in full the fork choice runs on it.
+    fn follow(&mut self, now: u64, just: &BlockId) {
+        let Some(target) = self.following else { return };
+        if !self.chain.beats_tip(&target) {
+            self.following = None;
+            return;
+        }
+        let missing = self.chain.missing_bodies(&target);
+        self.chain.want(&missing);
+        for id in &missing {
+            let Some((_, at)) = self.blocks.get(id) else {
+                self.refetch = self.chain.header_link(id).map(|(parent, _)| parent).filter(|parent| parent != just);
+                return;
+            };
+            let block = self.read(&at).and_then(|b| {
+                let (body, stake) = decode_block_body(&b.body)?;
+                Some((ChildHeader::from_bytes(&b.header)?, BlockSeal::from_bytes(&b.seal)?, body, stake))
+            });
+            let Some((h, s, body, stake)) = block else {
+                self.following = None;
+                return;
+            };
+            match self.chain.submit_block(&h, &s, body, stake, now) {
+                Ok((_, outcome)) => self.note_outcome(&outcome),
+                Err(ChainError::Ledger(LedgerError::DuplicateBlock)) => {}
+                Err(e) => {
+                    eprintln!("z0d: stored block of a heavier branch not connected: {e:?}");
+                    self.following = None;
+                    return;
+                }
+            }
+        }
+        self.following = None;
+        let outcome = self.chain.reconsider(&target);
+        self.note_outcome(&outcome);
+    }
+
+    /// The block after which peers are to be asked for blocks, once: a branch beats the tip
+    /// and this node does not have its bodies from there on.
+    pub fn take_refetch(&mut self) -> Option<BlockId> {
+        self.refetch.take()
+    }
+
+    pub fn reorg_stats(&self) -> ReorgStats {
+        self.reorgs
+    }
+
+    /// `tip - finality_depth`: where a reorganization becomes unusual. A hint for display and
+    /// the height the reorg alarm counts from; nothing is final by depth.
+    pub fn depth_hint_height(&self) -> Option<u64> {
+        self.params.finality_depth.map(|d| self.height().saturating_sub(d))
     }
 
     fn update_leaves(&mut self) {
         if self.leaves_error.is_none() {
             let (blocks, reader) = (&self.blocks, &self.reader);
-            if let Err(e) = self.leaves.update(self.chain.ledger(), |id| blocks.get(id).and_then(|(_, r)| reader.read(*r).ok())) {
+            let load = |id: &BlockId| blocks.get(id).and_then(|(_, r)| reader.read(r).ok()).and_then(|b| decode_block_body(&b.body));
+            if let Err(e) = self.leaves.update(self.chain.ledger(), load) {
                 eprintln!("z0d: wallet witness index disabled: {e}");
                 self.leaves_error = Some(e);
             }
@@ -783,12 +1511,64 @@ impl Node {
 
     /// The verifier for a payment of `suite` included in the next block, if any.
     fn suite_verifier_next(&self, suite: u16) -> Option<Arc<dyn PaymentProofVerifier>> {
+        self.remembering_next(suite).map(|v| v as Arc<dyn PaymentProofVerifier>)
+    }
+
+    fn remembering_next(&self, suite: u16) -> Option<Arc<Remembering>> {
         if suite == z0_ledger::DEFAULT_PROOF_SUITE {
             return self.verifier.clone();
         }
         let next = self.height() + 1;
         let pv = self.chain.ledger().params().protocol_version;
-        self.suites.iter().find(|s| s.suite == suite && s.protocol_version == pv && s.active_at(next)).map(|s| s.verifier.clone())
+        let i = self.suites.iter().position(|s| s.suite == suite && s.protocol_version == pv && s.active_at(next))?;
+        self.suite_verifiers.get(i).cloned()
+    }
+
+    /// The proofs of `block` that are not yet known to verify, each with its verifier and the
+    /// context the ledger will hand it when it connects the block. Empty when the block is not
+    /// on top of the tip (a side branch is validated only if it becomes the best chain). A
+    /// transaction the ledger will refuse for another reason is left out or fails; either way
+    /// `submit_incoming` decides. Only for a block whose work was checked: a block without
+    /// work must not buy verification.
+    pub fn block_proofs(&self, block: &Incoming) -> ProofWork {
+        let ledger = self.chain.ledger();
+        if block.header.parent != ledger.tip_id() {
+            return ProofWork::default();
+        }
+        let mut payments = Vec::new();
+        for (index, (tx, d)) in block.body.payments.iter().zip(&block.digest.payments).enumerate() {
+            let Ok(statement) = z0_relation::PaymentStatement::from_bytes(&tx.statement) else { continue };
+            let (Some(context), Some(verifier)) = (ledger.context_at(statement.anchor, tx.reference_height), self.remembering_next(tx.proof_suite)) else { continue };
+            if !verifier.accepted(&TxDigests { statement: d.statement, proof: d.proof }, &context) {
+                payments.push((index, verifier, context));
+            }
+        }
+        let stake = if block.stake.is_empty() {
+            vec![]
+        } else {
+            crate::stake_gate::collect(|| ledger.stage_block_stake(&block.stake, &block.digest.stake)).1
+        };
+        ProofWork { payments, stake }
+    }
+
+    /// Header, time and proof-of-work checks of `block` (`Chain::check_work`), without its body.
+    pub fn check_work(&self, block: &Incoming, now: u64) -> Result<(), ChainError> {
+        self.chain.check_work(&block.header, &block.seal, now)
+    }
+
+    /// Whether a block with this header commitment was stored recently (the last
+    /// `RECENT_HEADERS` blocks; an older block may be reported as unknown).
+    pub fn has_header(&self, commitment: &[u8; 64]) -> bool {
+        self.recent_headers.set.contains(commitment)
+    }
+
+    /// The statement and proof digests of pooled transactions that are byte for byte these
+    /// (`None`: not pooled). Lets the peer network announce a block of this node's own
+    /// template without hashing its proofs again; call it before `submit` prunes the pools.
+    pub fn pooled_digests(&self, payments: &[PaymentTx], stake: &[StakeTx]) -> (Vec<Option<TxDigests>>, Vec<Option<TxDigests>>) {
+        let p = payments.iter().map(|tx| self.mempool.iter().find(|(pooled, _)| **pooled == *tx).map(|(_, d)| *d)).collect();
+        let s = stake.iter().map(|tx| self.stake_pool.iter().find(|(pooled, _)| **pooled == *tx).map(|(_, d)| *d)).collect();
+        (p, s)
     }
 
     pub fn mempool(&self) -> &Mempool {
@@ -812,8 +1592,7 @@ impl Node {
         self.chain.ledger().stake_enabled()
     }
 
-    /// The stake proof verifier in use: `openvm` (P2 bond/stake guests, network.json
-    /// `staking_proofs`), `dev-native` (P1 transports, NOT private) or `none`.
+    /// The suite 1 stake verifier in use: `dev-native` (P1 transports, NOT private) or `none`.
     pub fn stake_verifier_name(&self) -> &'static str {
         if self.stake_enabled() {
             crate::stake_verifier::verifier_name(&self.params)
@@ -865,6 +1644,13 @@ impl Node {
         self.chain.ledger().finalized_height()
     }
 
+    /// The newest height a payment in the next block may anchor at: the anchor rule's depth
+    /// below the tip, or the final checkpoint if that is higher. A note at or below it can be
+    /// spent. This is the consensus anchor rule, not finality.
+    pub fn anchor_height(&self) -> u64 {
+        self.chain.ledger().branch_final_height(self.height())
+    }
+
     /// Operator tool (RPC `reconsiderblock`): forget the invalid mark of block `id`, or of
     /// every block with `None`, so the block is validated again when a peer offers it. Returns
     /// how many marks were cleared.
@@ -907,12 +1693,30 @@ impl Node {
     }
 
     pub fn has_block(&self, id: &BlockId) -> bool {
-        self.blocks.contains_key(id) || *id == self.chain.ledger().genesis_id()
+        self.blocks.contains(id) || *id == self.chain.ledger().genesis_id() || self.chain.ledger().archived_height_of(id).is_some()
+    }
+
+    /// Height and stored record of a block: recent ones by id, archived best-chain ones by height.
+    fn block_ref(&self, id: &BlockId) -> Option<(u64, BlockRef)> {
+        if let Some(x) = self.blocks.get(id) {
+            return Some(x);
+        }
+        let h = self.chain.ledger().archived_height_of(id)?;
+        self.refs.get(h).map(|r| (h, r))
+    }
+
+    /// Where the best-chain block at `height` is stored.
+    fn best_ref(&self, height: u64) -> Option<(BlockId, BlockRef)> {
+        let id = self.chain.ledger().block_at(height)?;
+        if height < self.refs.len() {
+            return self.refs.get(height).map(|r| (id, r));
+        }
+        self.blocks.get(&id).map(|(_, r)| (id, r))
     }
 
     /// Height of `id` if it is on the best chain.
     fn best_height(&self, id: &BlockId) -> Option<u64> {
-        let h = if *id == self.chain.ledger().genesis_id() { 0 } else { self.blocks.get(id)?.0 };
+        let h = if *id == self.chain.ledger().genesis_id() { 0 } else { self.block_ref(id)?.0 };
         (self.chain.ledger().block_at(h) == Some(*id)).then_some(h)
     }
 
@@ -950,12 +1754,12 @@ impl Node {
         let mut out = Vec::new();
         let mut bytes = 0u64;
         for h in (from.max(1)..=self.height()).take(max) {
-            let Some((_, r)) = self.chain.ledger().block_at(h).and_then(|id| self.blocks.get(&id)) else { continue };
+            let Some((_, r)) = self.best_ref(h) else { continue };
             if !out.is_empty() && bytes + r.len > max_bytes as u64 {
                 return (out, true);
             }
             bytes += r.len;
-            out.push(*r);
+            out.push(r);
         }
         (out, false)
     }
@@ -989,22 +1793,49 @@ impl Node {
     /// The best-chain block at `height` with its stored bytes, read from disk (`None` for
     /// genesis, which has no stored record, and for heights above the tip).
     pub fn best_block_at(&self, height: u64) -> Option<(BlockId, StoredBlock)> {
-        let id = self.chain.ledger().block_at(height)?;
-        let (_, r) = self.blocks.get(&id)?;
-        self.read(r).map(|b| (id, b))
+        let (id, r) = self.best_ref(height)?;
+        self.read(&r).map(|b| (id, b))
     }
 
     /// The id of the best-chain block at `height` and where it is stored (not genesis). Cheap:
     /// read it with [`Node::block_reader`] after releasing the node lock.
     pub fn best_ref_at(&self, height: u64) -> Option<(BlockId, BlockRef)> {
-        let id = self.chain.ledger().block_at(height)?;
-        self.blocks.get(&id).map(|(_, r)| (id, *r))
+        self.best_ref(height)
     }
 
     /// The id of the best-chain block at `height` if it has a stored record (not genesis).
     pub fn best_block_id_at(&self, height: u64) -> Option<BlockId> {
-        let id = self.chain.ledger().block_at(height)?;
-        self.blocks.contains_key(&id).then_some(id)
+        self.best_ref(height).map(|(id, _)| id)
+    }
+
+    /// `getmemoryinfo`: process memory and approximate bytes of the larger parts.
+    pub fn memory(&self) -> serde_json::Value {
+        let l = self.chain.ledger().memory();
+        let (rss, peak) = process_memory();
+        serde_json::json!({
+            "rss_bytes": rss,
+            "peak_rss_bytes": peak,
+            "ledger": {
+                "blocks": l.blocks,
+                "bodies_held": l.bodies_held,
+                "block_map_bytes": l.block_map,
+                "body_bytes": l.bodies,
+                "chain_bytes": l.chain,
+                "undo_records": l.undo_records,
+                "undo_bytes": l.undo,
+                "nullifier_bytes": l.nullifiers,
+                "commitment_bytes": l.commitments,
+                "fact_bytes": l.facts,
+                "archive_cache_bytes": l.archive_cache,
+                "archive_base": self.chain.ledger().archive_base(),
+            },
+            "headers": self.chain.headers_held(),
+            "block_refs_cache_bytes": self.refs.cache_bytes(),
+            "leaf_index_bytes": self.leaves.heap_bytes(),
+            "block_index": self.blocks.len(),
+            "mempool_bytes": self.mempool.bytes(),
+            "stake_pool_bytes": self.stake_pool.bytes(),
+        })
     }
 
     /// Canonical encodings used on the wire.
@@ -1055,6 +1886,67 @@ pub fn submit_stake(node: &Mutex<Node>, tx: StakeTx) -> Result<(z0_relation::Dig
     Err(StakeRefusal::ChainChanged)
 }
 
+/// A block decoded, hashed and encoded as a store record outside the node lock. Each proof is
+/// hashed once, here; the chain and the ledger take the digests from it.
+pub struct Incoming {
+    header: ChildHeader,
+    seal: BlockSeal,
+    body: BlockBody,
+    stake: Vec<StakeTx>,
+    digest: BodyDigest,
+    id: BlockId,
+    record: Record,
+}
+
+impl Incoming {
+    pub fn decode(header: &[u8], seal: &[u8], body: &[u8]) -> Result<Self, NodeError> {
+        let h = ChildHeader::from_bytes(header).ok_or(NodeError::BadEncoding("header"))?;
+        let s = BlockSeal::from_bytes(seal).ok_or(NodeError::BadEncoding("seal"))?;
+        let (b, stake) = decode_block_body(body).ok_or(NodeError::BadEncoding("body"))?;
+        let digest = BodyDigest::of(&b, &stake);
+        let id = block_id_of_digest(&h.parent, h.height, &digest);
+        Ok(Self { record: Record::new(header, seal, body, &id), header: h, seal: s, body: b, stake, digest, id })
+    }
+
+    /// A block rebuilt by compact relay, whose transaction digests were taken from exactly
+    /// these transactions' bytes.
+    pub fn rebuilt(b: &crate::compact::RelayBlock) -> Result<Self, NodeError> {
+        let h = ChildHeader::from_bytes(&b.header).ok_or(NodeError::BadEncoding("header"))?;
+        let s = BlockSeal::from_bytes(&b.seal).ok_or(NodeError::BadEncoding("seal"))?;
+        let digest = z0_mining::header::body_digest_from(&b.body, &b.stake, &b.payment_digests, &b.stake_digests).ok_or(NodeError::BadEncoding("body"))?;
+        let id = block_id_of_digest(&h.parent, h.height, &digest);
+        let record = Record::new(&b.header, &b.seal, &b.body_bytes(), &id);
+        Ok(Self { header: h, seal: s, body: b.body.clone(), stake: b.stake.clone(), digest, id, record })
+    }
+
+    pub fn id(&self) -> BlockId {
+        self.id
+    }
+
+    /// Whether the block carries payment or stake transactions.
+    pub fn has_transactions(&self) -> bool {
+        !self.body.payments.is_empty() || !self.stake.is_empty()
+    }
+}
+
+/// Submit a block with the node lock held for validation only: decoding and hashing happen
+/// before it, the fsync after it. The block is synced before this returns, so a caller relays
+/// or reports only durable blocks. Other threads may see the block before its fsync; a crash
+/// in that window loses it as if it had never arrived (the store drops the torn tail on open).
+pub fn submit_block(node: &Mutex<Node>, block: Incoming, now: u64) -> Result<Submitted, NodeError> {
+    let submitted = node.lock().unwrap().submit_incoming(block, now);
+    synced(node, submitted)
+}
+
+/// Run the sync `Node::submit_incoming` left owed. Call it without holding the node lock.
+pub fn synced(node: &Mutex<Node>, submitted: Result<(Submitted, PendingSync), NodeError>) -> Result<Submitted, NodeError> {
+    let (outcome, sync) = submitted?;
+    if let Err(e) = sync.run() {
+        return Err(node.lock().unwrap().poison(e));
+    }
+    Ok(outcome)
+}
+
 /// The ledger id of the block with this header and body (`None` if either does not decode).
 /// Needs no node state: decode outside the node lock.
 pub fn block_id_of(header: &[u8], body: &[u8]) -> Option<BlockId> {
@@ -1062,6 +1954,9 @@ pub fn block_id_of(header: &[u8], body: &[u8]) -> Option<BlockId> {
     let (b, stake) = decode_block_body(body)?;
     Some(block_id_full(&h.parent, h.height, &b, &stake))
 }
+
+/// Most reward accounts waiting for a claim on one node.
+pub const MAX_CLAIM_REQUESTS: usize = 4096;
 
 /// Room left in a template for the header commitment and the rewards (at most
 /// `MAX_BLOCK_REWARD_OUTPUTS` outputs and openings of `MAX_REWARD_OPENING_BYTES`).
@@ -1099,4 +1994,12 @@ pub fn fit_block_bytes(
         }
     }
     (kept_p, kept_s)
+}
+
+/// Why a payout address cannot be named in a block.
+fn unregistered_reason(to: &str) -> String {
+    match z0_address::short::is_short_address(to) {
+        true => format!("payout {} is not a registered address: give the long address", z0_address::short_form(to)),
+        false => format!("payout {} is not a registered address", z0_address::short_form(to)),
+    }
 }

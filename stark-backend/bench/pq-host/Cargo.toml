@@ -1,0 +1,41 @@
+[package]
+name = "zkb-pq-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# z0 zk-backend milestone 2: app-proves the M1 benchmark guest (bench/guest) with the OpenVM v2.1.0
+# VM circuits (rv32i + rv32m + io, generic over the STARK config) under the default config and the
+# PQ configurations of the forked backend. Does not use the OpenVM SDK (its prover/verifier and
+# recursion are hard-wired to BabyBear^4 / Poseidon2-16).
+
+[workspace]
+members = []
+
+[dependencies]
+openvm-circuit = { path = "../.openvm-copy/crates/vm", default-features = false, features = ["parallel"] }
+openvm-rv32im-circuit = { path = "../.openvm-copy/extensions/rv32im/circuit", default-features = false, features = ["parallel"] }
+openvm-instructions = { path = "../.openvm-copy/crates/toolchain/instructions" }
+openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", default-features = false, features = ["parallel"] }
+openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", default-features = false, features = ["cpu-backend", "parallel", "pq128"] }
+bitcode = { version = "0.6.7", features = ["serde"] }
+eyre = "0.6"
+serde_json = "1"
+
+# Every stark-backend crate resolves to the local fork.
+[patch."https://github.com/openvm-org/stark-backend.git"]
+openvm-stark-backend = { path = "../../crates/stark-backend" }
+openvm-stark-sdk = { path = "../../crates/stark-sdk" }
+openvm-cpu-backend = { path = "../../crates/cpu-backend" }
+openvm-codec-derive = { path = "../../crates/stark-backend/codec-derive" }
+openvm-cuda-backend = { path = "../../crates/cuda-backend" }
+openvm-cuda-builder = { path = "../../crates/cuda-builder" }
+openvm-cuda-common = { path = "../../crates/cuda-common" }
+
+# BabyBear^6 / BabyBear^10 (vendored p3 crates of the fork, feature `z0-pq-ext`).
+[patch.crates-io]
+p3-monty-31 = { path = "../../vendor/p3-monty-31" }
+p3-baby-bear = { path = "../../vendor/p3-baby-bear" }
+
+[profile.release]
+debug = false

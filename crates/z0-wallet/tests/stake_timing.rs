@@ -215,7 +215,8 @@ fn main_profile_epochs_maturity_and_block_time() {
     use stake::BondStart;
     use z0_wallet::stake_daemon::{barrier_from_tip, snapshot_height};
     let main = z0_wallet::ChainTiming::for_epoch_blocks(2880);
-    assert_eq!((main.epoch_blocks, main.reward_maturity, main.block_seconds), (2880, 20_160, 30));
+    let week = if z0_core::ONE_DAY { 2880 } else { 20_160 };
+    assert_eq!((main.epoch_blocks, main.reward_maturity, main.block_seconds), (2880, week, 30));
     assert_eq!(snapshot_height(10, 2880), 28_800);
     assert_eq!(snapshot_height(10, 1440), 14_400);
     assert_eq!(stake::bond_start(5 * 2880 - 11, 2880, 30), BondStart::Wait { epoch: 5, tip_height: 5 * 2880 - 1 });
@@ -230,7 +231,7 @@ fn main_profile_epochs_maturity_and_block_time() {
     let mut s = z0_wallet::ScanState::default();
     assert_eq!(s.maturity(), 10_080);
     s.reward_maturity = main.reward_maturity;
-    assert_eq!(s.maturity(), 20_160);
-    assert!(!z0_wallet::is_mature_after(100, 100 + 20_159, s.maturity()));
-    assert!(z0_wallet::is_mature_after(100, 100 + 20_160, s.maturity()));
+    assert_eq!(s.maturity(), week);
+    assert!(!z0_wallet::is_mature_after(100, 100 + week - 1, s.maturity()));
+    assert!(z0_wallet::is_mature_after(100, 100 + week, s.maturity()));
 }

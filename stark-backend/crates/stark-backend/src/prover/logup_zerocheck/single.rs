@@ -24,6 +24,8 @@ pub struct EvalHelper<'a, F> {
     pub preprocessed_trace: Option<StridedColMajorMatrixView<'a, F>>,
     // PERF: skip rotation if vk dictates it is never used
     pub needs_next: bool,
+    /// Per opening part, per column: the rotated opening is sent (a constraint reads it).
+    pub rot: Vec<Vec<bool>>,
     pub constraint_degree: u8,
 }
 

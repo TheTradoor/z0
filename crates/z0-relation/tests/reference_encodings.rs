@@ -6,7 +6,7 @@ use z0_relation::{
     NullifierSecret,
 };
 
-const VECTORS: &str = include_str!("../../../testdata/relations/reference_vectors.csv");
+const VECTORS: &str = include_str!("../../../research/relations/reference_vectors.csv");
 
 fn field(name: &str) -> &'static str {
     VECTORS

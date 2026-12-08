@@ -168,6 +168,46 @@ pub fn empty_ended_root(chain: &ChainId) -> Digest64 {
     EndedSet::new().root(chain)
 }
 
+/// `tag + 1` or `tag - 1` as a 64-byte big-endian number, `None` on overflow.
+fn step(tag: &Digest64, up: bool) -> Option<Digest64> {
+    let mut out = *tag;
+    for b in out.iter_mut().rev() {
+        let (v, carry) = if up { b.overflowing_add(1) } else { b.overflowing_sub(1) };
+        *b = v;
+        if !carry {
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// The pair `(tag - 1, tag + 1)`: the only open interval that holds `tag` and nothing else.
+fn pin_pair(tag: &Digest64) -> Option<(Digest64, Digest64)> {
+    Some((step(tag, false)?, step(tag, true)?))
+}
+
+/// Root of the tree whose only leaf is the pair `(tag - 1, tag + 1)`. An attestation that names
+/// it as its ended root proves that its bond's end tag IS `tag`: no other value lies strictly
+/// between the bounds, and every other leaf is empty. A finality registration names its bond
+/// this way, so a proven offence of its session key reaches the bond. `None` only for the two
+/// extreme values, which no hash output takes in practice.
+pub fn pinned_ended_root(chain: &ChainId, tag: &Digest64) -> Option<Digest64> {
+    let (low, high) = pin_pair(tag)?;
+    let empty = empty_nodes(chain);
+    let mut node = merkle_leaf(chain, &ended_pair_commitment(chain, &low, &high));
+    for e in empty.iter().take(ENDED_DEPTH) {
+        node = merkle_parent(chain, &node, e);
+    }
+    Some(node)
+}
+
+/// The witness of `tag` under [`pinned_ended_root`].
+pub fn pinned_ended_witness(chain: &ChainId, tag: &Digest64) -> Option<EndedWitness> {
+    let (low, high) = pin_pair(tag)?;
+    let siblings = empty_nodes(chain).into_iter().take(ENDED_DEPTH).collect();
+    Some(EndedWitness { low, high, path: MerklePath::new(0, siblings).ok()? })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +247,29 @@ mod tests {
         // Order of insertion does not matter.
         let other = EndedSet::from_tags([tag(17), tag(200), tag(3), tag(9)].iter());
         assert_eq!(other.root(&CHAIN), root);
+    }
+
+    #[test]
+    fn a_pinned_root_admits_exactly_one_tag() {
+        let t = tag(9);
+        let root = pinned_ended_root(&CHAIN, &t).unwrap();
+        let w = pinned_ended_witness(&CHAIN, &t).unwrap();
+        w.check(&CHAIN, &t, &root).unwrap();
+        let (mut below, mut above) = (t, t);
+        below[63] -= 1;
+        above[63] += 1;
+        for other in [below, above, tag(8), tag(10)] {
+            assert_eq!(w.check(&CHAIN, &other, &root), Err(StakeError::BondEnded));
+            let theirs = pinned_ended_witness(&CHAIN, &other).unwrap();
+            assert_eq!(theirs.check(&CHAIN, &other, &root), Err(StakeError::EndedSetWitness));
+        }
+        assert_ne!(root, pinned_ended_root(&[8; 32], &t).unwrap());
+        assert_ne!(root, EndedSet::from_tags([below, above].iter()).root(&CHAIN));
+        let mut carry = [0u8; 64];
+        carry[62] = 1;
+        let (low, high) = pin_pair(&carry).unwrap();
+        assert_eq!((low[62], low[63], high[62], high[63]), (0, 0xff, 1, 1));
+        assert!(pinned_ended_root(&CHAIN, &ENDED_LOW).is_none() && pinned_ended_root(&CHAIN, &ENDED_HIGH).is_none());
     }
 
     #[test]

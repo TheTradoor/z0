@@ -1,0 +1,17 @@
+[package]
+name = "zkb-bench-guest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+members = []
+
+[dependencies]
+openvm = { path = "../.openvm-copy/crates/toolchain/openvm", features = ["std"] }
+sha3 = { version = "0.10.8", default-features = false }
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+codegen-units = 1

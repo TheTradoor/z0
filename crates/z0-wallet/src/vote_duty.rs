@@ -20,18 +20,31 @@
 //! machine before a restore) has a different key, and the duty does not vote in it. Two
 //! machines paired with the same bundle therefore never both vote: the one whose registration
 //! landed votes, the other reports `registered elsewhere`. Copying a journal file (and with it
-//! the installation id) to a second machine defeats this, which is why pairing never transfers
-//! the journal.
+//! the installation id) to a second machine would defeat this, which is why pairing never
+//! transfers the journal, and why a journal is bound to the machine that made it (a hash of the
+//! machine id): a copy opened on another machine is refused. Moving it aside starts a new
+//! installation, which votes from its next registration.
 //!
 //! # Anti-double-sign journal
 //!
 //! Every link is reserved in the journal (rewritten atomically and fsynced) before it is
 //! signed. A link that would be a double vote (same target slot, another link) or a surround
-//! vote (`s1 < s2 < t2 < t1`) against an earlier record of the same key is refused forever,
-//! also after a crash, a reorg or a restart; re-signing the same link is allowed (the message
+//! vote (`s1 < s2 < t2 < t1`) against an earlier record of the same bond is refused forever,
+//! also after a crash, a reorg, a restart or a change of session key (a surround across key
+//! periods is the same offence, signed by two keys); re-signing the same link is allowed (the message
 //! is the same; ML-DSA is hedged, so the signature bytes differ, and the chain counts the
 //! message once). The journal is locked (`<journal>.lock`): one duty per journal. A damaged
 //! journal is refused.
+//!
+//! Records whose target is at or below the final slot are dropped ([`VoteJournal::prune_final`]);
+//! the journal keeps that slot as its floor and refuses every link whose source is below it.
+//! A link that conflicts with a dropped record (target `t1 <= floor`) needs a source below `t1`,
+//! so nothing it could refuse before is signed after.
+//!
+//! A journal put back from an older copy has the installation's keys but not its latest
+//! votes. Before signing, the duty compares the links the chain has counted for its key
+//! (`getvotekeys`) with the journal: a counted link the journal does not hold means the journal
+//! is behind, and the key does not vote again in that period.
 //!
 //! # Registrations proven ahead
 //!
@@ -43,7 +56,8 @@
 //! registration proven with that epoch's context), along the Dandelion stem. Publishing early
 //! links nothing by itself: each registration has its own session key, vote nullifier, duty and
 //! throwaway claim. Releasing a bond's registrations together would link them by timing, which
-//! is what the independent random release heights prevent.
+//! is what the independent random release heights prevent. On a chain with bond forfeiture
+//! (`bond_forfeit`) every registration names its bond's end tag, so they are linkable anyway.
 //!
 //! Being offline is never an offence: a period without a registration or a vote only loses that
 //! period's vote.
@@ -58,12 +72,29 @@ use z0_ledger::finality::{key_id, VoteLink, VoteSigner};
 use z0_relation::{ChainId, Digest64};
 use zeroize::Zeroizing;
 
-use crate::node::NodeRpc;
+use crate::node::{CallFailure, NodeRpc};
 use crate::WalletError;
 
 const SESSION_DOMAIN: &[u8] = b"z0.wallet.finality-session.v1";
 const JOURNAL_FORMAT: &str = "z0-vote-journal";
 const JOURNAL_VERSION: u32 = 1;
+const HOST_DOMAIN: &[u8] = b"z0.wallet.vote-journal-host.v1";
+const BOND_DOMAIN: &[u8] = b"z0.wallet.vote-journal-bond.v1";
+
+/// This machine's id, hashed: `/etc/machine-id` (or the D-Bus copy), else the computer name.
+/// None when there is neither; the journal is then not bound.
+pub fn machine_id() -> Option<[u8; 32]> {
+    let id = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_string())
+        .find(|s| !s.is_empty())
+        .or_else(|| std::env::var("COMPUTERNAME").ok().filter(|s| !s.is_empty()))?;
+    let mut h = Sha3_256::new();
+    h.update(HOST_DOMAIN);
+    h.update(id.as_bytes());
+    Some(h.finalize().into())
+}
 
 /// What a voter needs of one bond (the pairing bundle's content). No spending key.
 pub struct VoterBond {
@@ -89,6 +120,21 @@ struct Header {
     version: u32,
     chain: String,
     installation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
+    /// Records with a target at or below this slot were dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    floor: Option<u64>,
+}
+
+/// The journal's local name of a bond: one value for all its session keys.
+pub fn bond_id(bond: &VoterBond, chain: &ChainId) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    for p in [BOND_DOMAIN, bond.stake_secret.as_slice(), chain.as_slice()] {
+        h.update((p.len() as u32).to_be_bytes());
+        h.update(p);
+    }
+    h.finalize().into()
 }
 
 /// One reserved link of one session key.
@@ -100,12 +146,18 @@ pub struct VoteRecord {
     pub target_slot: u64,
     /// The signed message (hex): equal messages are the same vote.
     pub message: String,
+    /// The bond whose key signed it ([`bond_id`], hex). Absent in older journals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bond: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JournalRefusal {
     DoubleVote,
     SurroundVote,
+    /// The source is below the journal's floor: the records it would be checked against
+    /// are gone.
+    BelowFinal,
 }
 
 /// The locked anti-double-sign journal of votes, rewritten atomically on every change.
@@ -114,6 +166,8 @@ pub struct VoteJournal {
     _lock: File,
     chain: ChainId,
     installation: [u8; 32],
+    host: Option<[u8; 32]>,
+    floor: Option<u64>,
     records: Vec<VoteRecord>,
 }
 
@@ -128,14 +182,20 @@ fn lock_path(path: &Path) -> PathBuf {
 }
 
 impl VoteJournal {
-    /// Open `path`, or create it with a fresh random installation id. A damaged journal is
-    /// refused.
+    /// Open `path`, or create it with a fresh random installation id. A damaged journal, or one
+    /// made on another machine, is refused.
     pub fn open_or_create(path: &Path, chain: ChainId) -> Result<Self, WalletError> {
+        Self::open_on(path, chain, machine_id())
+    }
+
+    /// As [`Self::open_or_create`] on the machine `host` ([`machine_id`]). A journal without a
+    /// host (older, or made where there is no machine id) is bound to `host` on open.
+    pub fn open_on(path: &Path, chain: ChainId, host: Option<[u8; 32]>) -> Result<Self, WalletError> {
         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path(path))?;
         if lock.try_lock().is_err() {
             return Err(jerr("locked: another voting duty uses this journal"));
         }
-        let mut j = Self { path: path.to_path_buf(), _lock: lock, chain, installation: [0; 32], records: vec![] };
+        let mut j = Self { path: path.to_path_buf(), _lock: lock, chain, installation: [0; 32], host, floor: None, records: vec![] };
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -154,15 +214,33 @@ impl VoteJournal {
             return Err(jerr("wrong format, version or chain"));
         }
         j.installation = hex::decode(&header.installation).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| jerr("installation id"))?;
+        j.floor = header.floor;
         for (i, line) in lines.enumerate() {
             j.records.push(serde_json::from_str(line).map_err(|e| damaged(format!("record {}: {e}", i + 1)))?);
+        }
+        match (header.host, host) {
+            (Some(made), Some(here)) if made != hex::encode(here) => {
+                return Err(jerr(format!(
+                    "{} was made on another machine; a copy must not vote (move it aside to start a new installation)",
+                    path.display()
+                )))
+            }
+            (None, Some(_)) => j.write(&j.records)?,
+            _ => {}
         }
         Ok(j)
     }
 
     /// Atomically replace the file with the header and `records`.
     fn write(&self, records: &[VoteRecord]) -> Result<(), WalletError> {
-        let h = Header { format: JOURNAL_FORMAT.into(), version: JOURNAL_VERSION, chain: hex::encode(self.chain), installation: hex::encode(self.installation) };
+        let h = Header {
+            format: JOURNAL_FORMAT.into(),
+            version: JOURNAL_VERSION,
+            chain: hex::encode(self.chain),
+            installation: hex::encode(self.installation),
+            host: self.host.map(hex::encode),
+            floor: self.floor,
+        };
         let mut out = serde_json::to_string(&h).expect("header serializes");
         out.push('\n');
         for r in records {
@@ -184,12 +262,56 @@ impl VoteJournal {
         &self.records
     }
 
+    /// The slot at or below which records were dropped.
+    pub fn floor(&self) -> Option<u64> {
+        self.floor
+    }
+
+    /// Drop the records whose target is at or below `final_slot` and raise the floor to it.
+    /// The file is replaced in one rename, so a crash leaves the old or the new journal.
+    /// Returns the number of records dropped.
+    pub fn prune_final(&mut self, final_slot: u64) -> Result<usize, WalletError> {
+        if self.floor.is_some_and(|f| f >= final_slot) {
+            return Ok(0);
+        }
+        let keep: Vec<VoteRecord> = self.records.iter().filter(|r| r.target_slot > final_slot).cloned().collect();
+        let dropped = self.records.len() - keep.len();
+        let old = self.floor.replace(final_slot);
+        if let Err(e) = self.write(&keep) {
+            self.floor = old;
+            return Err(e);
+        }
+        self.records = keep;
+        Ok(dropped)
+    }
+
+    /// Whether the journal holds a vote of key `kid` in `period` for the link `source -> target`.
+    pub fn holds(&self, kid: &Digest64, period: u64, source_slot: u64, target_slot: u64) -> bool {
+        let kid = hex::encode(kid);
+        self.records.iter().any(|r| r.key_id == kid && r.period == period && (r.source_slot, r.target_slot) == (source_slot, target_slot))
+    }
+
     /// Check `link` for key `kid` against every earlier record of that key, and reserve it.
     pub fn reserve(&mut self, link: &VoteLink, kid: &Digest64) -> Result<Result<(), JournalRefusal>, WalletError> {
+        self.reserve_link(link, kid, None)
+    }
+
+    /// As [`Self::reserve`], also against the records of every other session key of `bond`
+    /// ([`bond_id`]): the chain sees a surround across key periods only when the bond is named,
+    /// but it is the same offence, so the journal never signs one.
+    pub fn reserve_for(&mut self, link: &VoteLink, kid: &Digest64, bond: &[u8; 32]) -> Result<Result<(), JournalRefusal>, WalletError> {
+        self.reserve_link(link, kid, Some(hex::encode(bond)))
+    }
+
+    fn reserve_link(&mut self, link: &VoteLink, kid: &Digest64, bond: Option<String>) -> Result<Result<(), JournalRefusal>, WalletError> {
         let message = hex::encode(link.message(&self.chain));
         let kid = hex::encode(kid);
         let (s2, t2) = (link.source_slot, link.target_slot);
-        for r in self.records.iter().filter(|r| r.key_id == kid && r.period == link.period) {
+        if self.floor.is_some_and(|f| s2 < f) {
+            return Ok(Err(JournalRefusal::BelowFinal));
+        }
+        let ours = |r: &VoteRecord| (r.key_id == kid && r.period == link.period) || (bond.is_some() && r.bond == bond);
+        for r in self.records.iter().filter(|r| ours(r)) {
             if r.message == message {
                 return Ok(Ok(())); // the same vote again
             }
@@ -201,7 +323,7 @@ impl VoteJournal {
                 return Ok(Err(JournalRefusal::SurroundVote));
             }
         }
-        let r = VoteRecord { period: link.period, key_id: kid, source_slot: s2, target_slot: t2, message };
+        let r = VoteRecord { period: link.period, key_id: kid, source_slot: s2, target_slot: t2, message, bond };
         self.records.push(r);
         if let Err(e) = self.write(&self.records) {
             self.records.pop();
@@ -299,13 +421,18 @@ impl RegistrationQueue {
     }
 
     /// Submit every registration due for the next block; drop those whose session key is on
-    /// chain or whose deadline passed. Returns (released, dropped as expired).
+    /// chain or whose deadline passed. Returns (released, dropped as expired). A registration
+    /// the node refuses stays queued and the ones after it are still submitted; when the node
+    /// cannot be reached the rest stays queued untried. Either way the first error is returned
+    /// after the queue is saved.
     pub fn release(&mut self, rpc: &mut dyn NodeRpc, key_on_chain: impl Fn(&mut dyn NodeRpc, &PendingRegistration) -> bool) -> Result<(usize, usize), WalletError> {
         let height = rpc.call("getblockcount", json!({}))?.as_u64().unwrap_or(0);
         let next = height + 1;
         let (mut released, mut expired) = (0, 0);
         let mut keep = vec![];
-        for mut it in std::mem::take(&mut self.items) {
+        let mut failed = None;
+        let mut queue = std::mem::take(&mut self.items).into_iter();
+        while let Some(mut it) = queue.next() {
             if key_on_chain(rpc, &it) {
                 continue;
             }
@@ -315,26 +442,35 @@ impl RegistrationQueue {
             }
             let resubmit = it.submitted_height.is_some_and(|h| next > h + 10);
             if next >= it.release_height && (it.submitted_height.is_none() || resubmit) {
-                let r = rpc.call(
+                let r = rpc.request(
                     "submitattestation",
                     crate::stake::with_suite(json!({"statement_hex": it.statement_hex, "proof_hex": it.proof_hex}), it.proof_suite),
                 );
                 match r {
-                    Ok(_) => released += 1,
-                    Err(WalletError::Node(m)) if m.contains("already pending") || m.contains("conflicts") || m.contains("VoteNullifierUsed") => {}
-                    Err(e) => {
-                        self.items = keep.into_iter().chain(std::iter::once(it)).collect();
-                        self.save()?;
-                        return Err(e);
+                    Ok(_) => {
+                        released += 1;
+                        it.submitted_height = Some(height);
+                    }
+                    Err(CallFailure::Answer(WalletError::Node(m))) if m.contains("already pending") || m.contains("conflicts") || m.contains("VoteNullifierUsed") => it.submitted_height = Some(height),
+                    Err(CallFailure::Answer(e)) => {
+                        failed.get_or_insert(e);
+                    }
+                    Err(f) => {
+                        failed.get_or_insert(f.into_error());
+                        keep.push(it);
+                        keep.extend(queue);
+                        break;
                     }
                 }
-                it.submitted_height = Some(height);
             }
             keep.push(it);
         }
         self.items = keep;
         self.save()?;
-        Ok((released, expired))
+        match failed {
+            Some(e) => Err(e),
+            None => Ok((released, expired)),
+        }
     }
 }
 
@@ -360,7 +496,8 @@ pub struct VoteReport {
     pub released: usize,
     pub expired: usize,
     /// (bond label, status): `voted`, `pending`, `not registered by this installation` (no
-    /// registration, or another machine's), `ejected`, `refused: ...`, `not accepted: ...`.
+    /// registration, or another machine's), `ejected`, `journal behind the chain` (an older
+    /// copy of the journal: no vote in this period), `refused: ...`, `not accepted: ...`.
     pub bonds: Vec<(u32, String)>,
 }
 
@@ -418,6 +555,11 @@ impl VoteDuty {
         let bad = || WalletError::Format("node response: vote target".into());
         let link = VoteLink::from_bytes(&hex::decode(t.get("link_hex").and_then(Value::as_str).ok_or_else(bad)?).map_err(|_| bad())?).ok_or_else(bad)?;
         rep.target = Some((link.period, link.source_slot, link.target_slot));
+        let final_slot = rpc.call("getfinality", json!({})).ok().and_then(|f| f.get("final_slot").and_then(Value::as_u64));
+        if let Some(f) = final_slot {
+            self.journal.prune_final(f.min(link.source_slot))?;
+        }
+        let floor = self.journal.floor().unwrap_or(0);
         let keys = rpc.call("getvotekeys", json!({"period": link.period}))?;
         let keys = keys.get("keys").and_then(Value::as_array).cloned().unwrap_or_default();
         for b in bonds {
@@ -433,7 +575,16 @@ impl VoteDuty {
                 continue;
             }
             let index = k.get("index").and_then(Value::as_u64).ok_or_else(bad)?;
-            match self.journal.reserve(&link, &kid)? {
+            let counted = k.get("links").and_then(Value::as_array).cloned().unwrap_or_default();
+            let unknown = counted.iter().any(|l| match (l.get(0).and_then(Value::as_u64), l.get(1).and_then(Value::as_u64)) {
+                (Some(s), Some(t)) => t > floor && !self.journal.holds(&kid, link.period, s, t),
+                _ => true,
+            });
+            if unknown {
+                rep.bonds.push((b.label, "journal behind the chain".into()));
+                continue;
+            }
+            match self.journal.reserve_for(&link, &kid, &bond_id(b, &self.chain))? {
                 Ok(()) => {}
                 Err(r) => {
                     rep.bonds.push((b.label, format!("refused: {r:?} against this journal")));
@@ -450,5 +601,227 @@ impl VoteDuty {
             rep.bonds.push((b.label, status));
         }
         Ok(rep)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A node at height 100 that refuses the registration with statement `refuse`, or cannot
+    /// be reached for any submission (`down`).
+    struct Node {
+        refuse: &'static str,
+        down: bool,
+        submitted: Vec<String>,
+    }
+
+    impl NodeRpc for Node {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
+            self.request(method, params).map_err(CallFailure::into_error)
+        }
+
+        fn request(&mut self, method: &str, params: Value) -> Result<Value, CallFailure> {
+            match method {
+                "getblockcount" => Ok(json!(100)),
+                "submitattestation" if self.down => Err(CallFailure::Unreachable("cannot reach node".into())),
+                "submitattestation" => {
+                    let s = params["statement_hex"].as_str().unwrap().to_string();
+                    self.submitted.push(s.clone());
+                    match s == self.refuse {
+                        true => Err(CallFailure::Answer(WalletError::Node("refused: WrongDuty".into()))),
+                        false => Ok(json!({})),
+                    }
+                }
+                m => Err(CallFailure::Answer(WalletError::Node(format!("unexpected {m}")))),
+            }
+        }
+    }
+
+    /// A node with one vote target and the voter's key registered; `links` are the links the
+    /// chain has counted for that key.
+    struct VoteNode {
+        link: VoteLink,
+        key_id: String,
+        links: Vec<[u64; 2]>,
+        votes: usize,
+        final_slot: Option<u64>,
+    }
+
+    impl NodeRpc for VoteNode {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
+            self.request(method, params).map_err(CallFailure::into_error)
+        }
+
+        fn request(&mut self, method: &str, _: Value) -> Result<Value, CallFailure> {
+            match method {
+                "getvotetarget" => Ok(json!({"link_hex": hex::encode(self.link.to_bytes())})),
+                "getvotekeys" => Ok(json!({"keys": [{"index": 0, "key_id": self.key_id, "ejected": false, "links": self.links}]})),
+                "getfinality" => Ok(json!({"final_slot": self.final_slot})),
+                "submitvote" => {
+                    self.votes += 1;
+                    Ok(json!({}))
+                }
+                m => Err(CallFailure::Answer(WalletError::Node(format!("unexpected {m}")))),
+            }
+        }
+    }
+
+    #[test]
+    fn an_older_copy_of_the_journal_does_not_vote_again() {
+        let d = std::env::temp_dir().join(format!("z0wallet-votejournal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let chain: ChainId = [7; 32];
+        let (path, backup) = (d.join("w.votes"), d.join("backup.votes"));
+        let bond = VoterBond { label: 1, voting_seed: Zeroizing::new([1; 32]), stake_secret: Zeroizing::new([2; 32]) };
+        let link = |target_slot: u64, tag: u8| VoteLink { sig_suite: 1, period: 4, source_slot: 9, source_id: [3; 64], target_slot, target_id: [tag; 64] };
+
+        // The journal as it is backed up: no vote yet.
+        let mut duty = VoteDuty::new(chain, VoteJournal::open_or_create(&path, chain).unwrap());
+        std::fs::copy(&path, &backup).unwrap();
+        let key_id = hex::encode(key_id(&duty.session_public_key(&bond, 4)));
+        let mut node = VoteNode { link: link(10, 0xA), key_id, links: vec![], votes: 0, final_slot: None };
+        let rep = duty.step(&mut node, std::slice::from_ref(&bond)).unwrap();
+        assert_eq!((rep.bonds, node.votes), (vec![(1, "voted".to_string())], 1));
+        // The vote is counted on the chain; the same journal goes on to the next slot.
+        node.links = vec![[9, 10]];
+        node.link = link(11, 0xB);
+        let rep = duty.step(&mut node, std::slice::from_ref(&bond)).unwrap();
+        assert_eq!((rep.bonds, node.votes), (vec![(1, "voted".to_string())], 2));
+        // It never signs another block for a slot it voted on.
+        node.link = link(11, 0xC);
+        let rep = duty.step(&mut node, std::slice::from_ref(&bond)).unwrap();
+        assert_eq!((rep.bonds, node.votes), (vec![(1, "refused: DoubleVote against this journal".to_string())], 2));
+        drop(duty);
+
+        // The backup is put back: same keys, no record of the two votes. The chain has
+        // counted them, so this journal signs nothing in the period, not even for a new slot.
+        std::fs::copy(&backup, &path).unwrap();
+        let mut duty = VoteDuty::new(chain, VoteJournal::open_or_create(&path, chain).unwrap());
+        node.links = vec![[9, 10], [9, 11]];
+        for (slot, tag) in [(11, 0xC), (12, 0xD)] {
+            node.link = link(slot, tag);
+            let rep = duty.step(&mut node, std::slice::from_ref(&bond)).unwrap();
+            assert_eq!((rep.bonds, node.votes), (vec![(1, "journal behind the chain".to_string())], 2));
+        }
+    }
+
+    #[test]
+    fn the_next_key_period_does_not_surround_the_last_one() {
+        let d = std::env::temp_dir().join(format!("z0wallet-votekeys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let chain: ChainId = [7; 32];
+        let bond = VoterBond { label: 1, voting_seed: Zeroizing::new([1; 32]), stake_secret: Zeroizing::new([2; 32]) };
+        let link = |period: u64, s: u64, t: u64| VoteLink { sig_suite: 1, period, source_slot: s, source_id: [3; 64], target_slot: t, target_id: [4; 64] };
+        let mut duty = VoteDuty::new(chain, VoteJournal::open_or_create(&d.join("w.votes"), chain).unwrap());
+        let kid = |duty: &VoteDuty, q: u64| hex::encode(key_id(&duty.session_public_key(&bond, q)));
+        let mut node = VoteNode { link: link(4, 9, 10), key_id: kid(&duty, 4), links: vec![], votes: 0, final_slot: None };
+        assert_eq!(duty.step(&mut node, std::slice::from_ref(&bond)).unwrap().bonds, vec![(1, "voted".to_string())]);
+        // Period 5 has another key. After a reorg the node offers 8 -> 30, which surrounds 9 -> 10.
+        node.link = link(5, 8, 30);
+        node.key_id = kid(&duty, 5);
+        let rep = duty.step(&mut node, std::slice::from_ref(&bond)).unwrap();
+        assert_eq!((rep.bonds, node.votes), (vec![(1, "refused: SurroundVote against this journal".to_string())], 1));
+        node.link = link(5, 10, 30);
+        assert_eq!(duty.step(&mut node, std::slice::from_ref(&bond)).unwrap().bonds, vec![(1, "voted".to_string())]);
+        assert!(duty.journal().records().iter().all(|r| r.bond == Some(hex::encode(bond_id(&bond, &chain)))));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn final_records_are_dropped_and_stay_refused() {
+        let d = std::env::temp_dir().join(format!("z0wallet-voteprune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let chain: ChainId = [7; 32];
+        let path = d.join("w.votes");
+        let (kid, bond) = ([5; 64], [6; 32]);
+        let link = |s: u64, t: u64, tag: u8| VoteLink { sig_suite: 1, period: 4, source_slot: s, source_id: [3; 64], target_slot: t, target_id: [tag; 64] };
+        let mut j = VoteJournal::open_on(&path, chain, Some([1; 32])).unwrap();
+        for t in 10..20 {
+            assert_eq!(j.reserve_for(&link(t - 1, t, 0xA), &kid, &bond).unwrap(), Ok(()));
+        }
+        assert_eq!(j.prune_final(14).unwrap(), 5);
+        assert_eq!(j.prune_final(12).unwrap(), 0, "the floor never goes down");
+        assert_eq!(j.records().len(), 5);
+        // What the dropped records refused is still refused.
+        assert_eq!(j.reserve_for(&link(12, 13, 0xB), &kid, &bond).unwrap(), Err(JournalRefusal::BelowFinal));
+        assert_eq!(j.reserve_for(&link(8, 30, 0xB), &kid, &bond).unwrap(), Err(JournalRefusal::BelowFinal));
+        assert_eq!(j.reserve_for(&link(15, 17, 0xB), &kid, &bond).unwrap(), Err(JournalRefusal::DoubleVote));
+        assert_eq!(j.reserve_for(&link(19, 20, 0xA), &kid, &bond).unwrap(), Ok(()));
+        let before = (j.floor(), j.records().to_vec());
+        drop(j);
+
+        // A crash after the temporary file was written and before the rename: the journal
+        // opens as it was.
+        std::fs::write(d.join("w.votes.tmp-1"), b"{\"format\":").unwrap();
+        let j = VoteJournal::open_on(&path, chain, Some([1; 32])).unwrap();
+        assert_eq!((j.floor(), j.records().to_vec()), before);
+        drop(j);
+
+        // The duty prunes to the node's final slot, never above the source it signs from, and
+        // counted links below the floor do not make the journal look behind.
+        let bond = VoterBond { label: 1, voting_seed: Zeroizing::new([1; 32]), stake_secret: Zeroizing::new([2; 32]) };
+        let path = d.join("d.votes");
+        let mut duty = VoteDuty::new(chain, VoteJournal::open_or_create(&path, chain).unwrap());
+        let key_id = hex::encode(key_id(&duty.session_public_key(&bond, 4)));
+        let mut node = VoteNode { link: link(9, 10, 0xA), key_id, links: vec![], votes: 0, final_slot: None };
+        for t in 10..14 {
+            node.link = link(t - 1, t, 0xA);
+            assert_eq!(duty.step(&mut node, std::slice::from_ref(&bond)).unwrap().bonds, vec![(1, "voted".to_string())]);
+            node.links.push([t - 1, t]);
+        }
+        node.final_slot = Some(40);
+        node.link = link(12, 14, 0xA);
+        assert_eq!(duty.step(&mut node, std::slice::from_ref(&bond)).unwrap().bonds, vec![(1, "voted".to_string())]);
+        assert_eq!(duty.journal().floor(), Some(12));
+        assert_eq!(duty.journal().records().iter().map(|r| r.target_slot).collect::<Vec<_>>(), vec![13, 14]);
+        drop(duty);
+        let duty = VoteDuty::new(chain, VoteJournal::open_or_create(&path, chain).unwrap());
+        assert_eq!((duty.journal().floor(), duty.journal().records().len()), (Some(12), 2), "after a restart");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_failed_release_keeps_the_registrations_after_it() {
+        let d = std::env::temp_dir().join(format!("z0wallet-regqueue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("w.registrations");
+        let mut q = RegistrationQueue::open(&path).unwrap();
+        for period in 1..=4u64 {
+            // Due now (release height 50), in time until height 200.
+            q.push(0, period, &[period as u8], &[0xAA], 50, 50).unwrap();
+            q.items[period as usize - 1].deadline_height = 200;
+        }
+        q.save().unwrap();
+        let never = |_: &mut dyn NodeRpc, _: &PendingRegistration| false;
+
+        // The node refuses the second one: it stays queued, and so do the two after it, which
+        // were submitted all the same.
+        let mut node = Node { refuse: "02", down: false, submitted: vec![] };
+        let e = q.release(&mut node, never).unwrap_err();
+        assert!(e.to_string().contains("WrongDuty"), "{e}");
+        assert_eq!(node.submitted, vec!["01", "02", "03", "04"]);
+        let state = |q: &RegistrationQueue| q.items().iter().map(|i| (i.period, i.submitted_height)).collect::<Vec<_>>();
+        assert_eq!(state(&q), vec![(1, Some(100)), (2, None), (3, Some(100)), (4, Some(100))]);
+        assert_eq!(state(&RegistrationQueue::open(&path).unwrap()), state(&q), "saved");
+
+        // The node cannot be reached: nothing is lost and nothing is marked as submitted.
+        for it in &mut q.items {
+            it.submitted_height = None;
+        }
+        let mut node = Node { refuse: "", down: true, submitted: vec![] };
+        assert!(q.release(&mut node, never).unwrap_err().to_string().contains("cannot reach"));
+        assert_eq!(state(&q), vec![(1, None), (2, None), (3, None), (4, None)]);
+        assert_eq!(RegistrationQueue::open(&path).unwrap().items().len(), 4);
+
+        // Back again: all four go out.
+        let mut node = Node { refuse: "", down: false, submitted: vec![] };
+        assert_eq!(q.release(&mut node, never).unwrap(), (4, 0));
+        assert_eq!(state(&q).iter().filter(|(_, s)| *s == Some(100)).count(), 4);
+        std::fs::remove_dir_all(&d).ok();
     }
 }

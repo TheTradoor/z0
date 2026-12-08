@@ -30,7 +30,7 @@ pub use emission::{
     ATOMIC_UNITS_PER_Z0, BLOCKS_PER_SUBSIDY_PERIOD, BLOCK_TARGET_SECONDS, FIRST_LONG_TERM_HEIGHT,
     ISSUANCE_CAP, ISSUANCE_CAP_ATOMIC, LONG_TERM_SUBSIDY, SUBSIDY_PERIODS, TICKER,
 };
-pub use params::{BaseSchedule, BlockReward, EmissionParams, RecipientSlot, ScheduledIssuance};
+pub use params::{BaseSchedule, BlockReward, EmissionParams, RecipientSlot, ScheduledIssuance, ONE_DAY};
 pub use reward_height::{unverified_reward_blocks_remaining, unverified_reward_blocks_remaining_with, RewardHeightError};
 pub use staking::{
     last_claim_epoch, staking_epoch, EpochBlockIssuance, EpochStakingBudget, EpochSupplyState,

@@ -1,6 +1,6 @@
 # stake-air-zk: stake-air's sources (../src) in the zero-knowledge configuration (stake suite
-# SA2-PQZK), built on payment-air-zk and the z0 fork's stark-backend (../../../stark-backend)
-# rather than by patching the upstream git source, so z0d can link stake-air
+# SA2-PQZK), built on payment-air-zk and the z0 fork's stark-backend (snapshot
+# ../../zk-backend-m5) rather than by patching the upstream git source, so z0d can link stake-air
 # for both backends. Tests, examples and sa2-prover stay in pqzk/.
 [package]
 name = "stake-air-zk"
@@ -16,7 +16,7 @@ path = "../src/lib.rs"
 [dependencies]
 payment-air = { package = "payment-air-zk", path = "../../payment-air/zk" }
 openvm-stark-backend = { path = "../../../stark-backend/crates/stark-backend", features = ["zk", "shared-preprocessed", "compact-proof"] }
-openvm-stark-sdk = { path = "../../../stark-backend/crates/stark-sdk", features = ["zk", "cpu-backend", "shared-preprocessed", "compact-proof"] }
+openvm-stark-sdk = { path = "../../../stark-backend/crates/stark-sdk", features = ["zk", "cpu-backend", "shared-preprocessed", "compact-proof", "packed-proof"] }
 openvm-circuit-primitives = { package = "z0-range-zk", path = "../../payment-air/range/zk" }
 eyre = "0.6.12"
 sha3 = "=0.12.0"

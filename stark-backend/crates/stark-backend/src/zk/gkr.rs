@@ -2,7 +2,7 @@
 //!
 //! Proves that the fractional sum of the leaves `sum_i p_i / q_i` is zero, revealing only masked
 //! values, and returns masked claims on the leaf polynomials for the next stage (the batch
-//! constraint sumcheck, M3.3). Design: docs/zk-engine-plan.md section 13.6 in the z0 project.
+//! constraint sumcheck, M3.3).
 //!
 //! Layer `l` (`l = 0` the root, `l = R` the leaves) has the multilinear polynomials `P_l, Q_l` on
 //! `l` variables; variable 1 is the child bit (bit 0 of the node index). For `l >= 1` the protocol
@@ -364,23 +364,32 @@ fn functional<EF: Field>(
     w
 }
 
-fn layer_tables<EF: Field>(tree: &[Frac<EF>], layer: usize) -> &[Frac<EF>] {
-    &tree[1 << layer..2 << layer]
+/// The fraction tree: `layers[l]` holds the `2^l` nodes of layer `l`, the leaves last. Each step
+/// takes the layer it reads, so a layer is freed once used.
+struct FracTree<EF> {
+    layers: Vec<Vec<Frac<EF>>>,
 }
 
-fn build_tree<EF: Field>(leaves: &[Frac<EF>]) -> Vec<Frac<EF>> {
-    let r = leaves.len().trailing_zeros() as usize;
-    let mut tree = vec![Frac::new(EF::ZERO, EF::ONE); 2 << r];
-    tree[1 << r..].copy_from_slice(leaves);
-    // Layer by layer, each layer in parallel (layer l = nodes [2^l, 2^{l+1})).
-    for l in (0..r).rev() {
-        let (lo, hi) = tree.split_at_mut(2 << l);
-        lo[1 << l..]
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(i, node)| *node = hi[2 * i] + hi[2 * i + 1]);
+impl<EF: Field> FracTree<EF> {
+    fn root(&self) -> Frac<EF> {
+        self.layers[0][0]
     }
-    tree
+
+    fn take(&mut self, layer: usize) -> Vec<Frac<EF>> {
+        std::mem::take(&mut self.layers[layer])
+    }
+}
+
+fn build_tree<EF: Field>(leaves: Vec<Frac<EF>>) -> FracTree<EF> {
+    let r = leaves.len().trailing_zeros() as usize;
+    let mut layers = vec![leaves];
+    for _ in 0..r {
+        let hi = layers.last().unwrap();
+        let lo = (0..hi.len() / 2).into_par_iter().map(|i| hi[2 * i] + hi[2 * i + 1]).collect();
+        layers.push(lo);
+    }
+    layers.reverse();
+    FracTree { layers }
 }
 
 /// Batched claim, its secret-offset coefficients on `(ap0, ap1, aq0, aq1)` of the claimed layer,
@@ -431,12 +440,12 @@ where
     let num_layers = leaves.len().trailing_zeros() as usize;
     assert!(num_layers >= 1 && leaves.len() == 1 << num_layers);
     assert_eq!(masks.num_layers(), num_layers);
-    let tree = build_tree(leaves);
-    if tree[1].p != SC::EF::ZERO {
+    let tree = build_tree(leaves.to_vec());
+    if tree.root().p != SC::EF::ZERO {
         return Err(ZkGkrError::NonZeroRootSum);
     }
     let mask_commitment = oracle.commit(ts, &masks.vector());
-    let (steps, functionals, output) = prove_zk_gkr_steps_on_tree::<SC, TS>(ts, masks, &tree);
+    let (steps, functionals, output) = prove_zk_gkr_steps_on_tree::<SC, TS>(ts, masks, tree);
     let mask_opening = oracle.open(ts, &functionals);
     Ok((
         ZkGkrProof {
@@ -462,14 +471,28 @@ where
     SC: StarkProtocolConfig,
     TS: FiatShamirTranscript<SC>,
 {
+    prove_zk_gkr_steps_owned::<SC, TS>(ts, masks, leaves.to_vec())
+}
+
+/// [`prove_zk_gkr_steps`] on owned leaves, freed as soon as the leaf step has read them.
+#[allow(clippy::type_complexity)]
+pub fn prove_zk_gkr_steps_owned<SC, TS>(
+    ts: &mut TS,
+    masks: &ZkGkrMasks<SC::EF>,
+    leaves: Vec<Frac<SC::EF>>,
+) -> Result<(Vec<ZkGkrStep<SC::EF>>, Vec<LinearClaim<SC::EF>>, ZkGkrOutput<SC::EF>), ZkGkrError>
+where
+    SC: StarkProtocolConfig,
+    TS: FiatShamirTranscript<SC>,
+{
     let num_layers = leaves.len().trailing_zeros() as usize;
     assert!(num_layers >= 1 && leaves.len() == 1 << num_layers);
     assert_eq!(masks.num_layers(), num_layers);
     let tree = build_tree(leaves);
-    if tree[1].p != SC::EF::ZERO {
+    if tree.root().p != SC::EF::ZERO {
         return Err(ZkGkrError::NonZeroRootSum);
     }
-    Ok(prove_zk_gkr_steps_on_tree::<SC, TS>(ts, masks, &tree))
+    Ok(prove_zk_gkr_steps_on_tree::<SC, TS>(ts, masks, tree))
 }
 
 /// Offset in [`ZkGkrMasks::vector`] of the leaf-layer masks `(ap_R0, ap_R1, aq_R0, aq_R1)`.
@@ -481,7 +504,7 @@ pub fn leaf_mask_offset(num_layers: usize) -> usize {
 fn prove_zk_gkr_steps_on_tree<SC, TS>(
     ts: &mut TS,
     masks: &ZkGkrMasks<SC::EF>,
-    tree: &[Frac<SC::EF>],
+    mut tree: FracTree<SC::EF>,
 ) -> (Vec<ZkGkrStep<SC::EF>>, Vec<LinearClaim<SC::EF>>, ZkGkrOutput<SC::EF>)
 where
     SC: StarkProtocolConfig,
@@ -492,7 +515,7 @@ where
     let mut functionals = Vec::with_capacity(num_layers);
 
     // Root step: 0 = sum_b P'_1(b) Q'_1(1 - b).
-    let l1 = layer_tables(tree, 1);
+    let l1 = tree.take(1);
     let mc = MaskedCols {
         cols: vec![vec![l1[0].p, l1[1].p], vec![l1[1].q, l1[0].q]],
         quad: vec![masks.ap[0][0], masks.aq[0][0]],
@@ -518,39 +541,37 @@ where
         let lambda: SC::EF = ts.sample_ext();
         let beta: SC::EF = if l >= 2 { ts.sample_ext() } else { SC::EF::ZERO };
         let (_c, k_coeffs, points) = layer_claim(l, &prev_r, &claims, lambda, beta);
-        let (e_p, e_q) = if l == 1 {
-            (evals_eq_hypercube(&points[0]), evals_eq_hypercube(&points[1]))
-        } else {
-            // eq((0, r), y) + beta eq((1, r), y) = eq(r, y >> 1) * (1 or beta by the low bit).
-            let er = evals_eq_hypercube(&prev_r);
-            let e: Vec<SC::EF> = (0..1usize << l)
-                .into_par_iter()
-                .map(|y| if y & 1 == 0 { er[y >> 1] } else { beta * er[y >> 1] })
-                .collect();
-            (e.clone(), e)
-        };
         let (ap, aq) = (masks.ap[l - 1], masks.aq[l - 1]);
         let k = k_coeffs[0] * ap[0] + k_coeffs[1] * ap[1] + k_coeffs[2] * aq[0] + k_coeffs[3] * aq[1];
-        let child = layer_tables(tree, l + 1);
+        let child = tree.take(l + 1);
         let half = 1usize << l;
         let col_p = |b: usize| (0..half).into_par_iter().map(|y| child[2 * y + b].p).collect::<Vec<_>>();
         let col_q = |b: usize| (0..half).into_par_iter().map(|y| child[2 * y + b].q).collect::<Vec<_>>();
-        let (cap, caq) = (masks.ap[l], masks.aq[l]);
-        let mc = MaskedCols {
-            cols: vec![e_p, e_q, col_p(0), col_p(1), col_q(0), col_q(1)],
-            quad: vec![
-                SC::EF::ZERO,
-                SC::EF::ZERO,
-                cap[0],
-                cap[0] + cap[1],
-                caq[0],
-                caq[0] + caq[1],
-            ],
+        let fracs = [col_p(0), col_p(1), col_q(0), col_q(1)];
+        drop(child);
+        // Above layer 1 both eq tables are the same one: one column serves both.
+        let mut cols = if l == 1 {
+            vec![evals_eq_hypercube(&points[0]), evals_eq_hypercube(&points[1])]
+        } else {
+            // eq((0, r), y) + beta eq((1, r), y) = eq(r, y >> 1) * (1 or beta by the low bit).
+            let er = evals_eq_hypercube(&prev_r);
+            vec![(0..1usize << l)
+                .into_par_iter()
+                .map(|y| if y & 1 == 0 { er[y >> 1] } else { beta * er[y >> 1] })
+                .collect()]
         };
-        let comb =
-            move |c: &[SC::EF]| c[0] * (c[2] * c[5] + c[3] * c[4]) + lambda * c[1] * (c[4] * c[5]);
+        let o = cols.len();
+        cols.extend(fracs);
+        let (cap, caq) = (masks.ap[l], masks.aq[l]);
+        let mut quad = vec![SC::EF::ZERO; o];
+        quad.extend([cap[0], cap[0] + cap[1], caq[0], caq[0] + caq[1]]);
+        let mc = MaskedCols { cols, quad };
+        let comb = move |c: &[SC::EF]| {
+            let (e_p, e_q, f) = (c[0], c[o - 1], &c[o..]);
+            e_p * (f[0] * f[3] + f[1] * f[2]) + lambda * e_q * (f[2] * f[3])
+        };
         let (step, r, rho, _) =
-            prove_step::<SC, TS>(ts, mc, LAYER_DEGREE, comb, k, &masks.g[l], &[2, 3, 4, 5]);
+            prove_step::<SC, TS>(ts, mc, LAYER_DEGREE, comb, k, &masks.g[l], &[o, o + 1, o + 2, o + 3]);
         let scale = (rho * SC::EF::from_u64(1u64 << l)).inverse();
         functionals.push(LinearClaim {
             weights: functional(num_layers, l, LAYER_DEGREE, &r, Some((l, k_coeffs.map(|x| x * scale)))),

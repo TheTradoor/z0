@@ -50,6 +50,58 @@ pub fn verify_whir<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
     )
 }
 
+/// z0 fork: [`verify_whir`] that also returns the query indices of every round.
+pub fn verify_whir_queries<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
+    transcript: &mut TS,
+    config: &SC,
+    whir_proof: &WhirProof<SC>,
+    stacking_openings: &[Vec<SC::EF>],
+    commitments: &[SC::Digest],
+    u: &[SC::EF],
+) -> Result<Vec<Vec<u64>>, VerifyWhirError> {
+    let mut queries = Vec::new();
+    verify_whir_inner::<SC, TS>(
+        transcript,
+        config.params(),
+        config.hasher(),
+        whir_proof,
+        stacking_openings,
+        commitments,
+        u,
+        Some(&mut queries),
+        None,
+    )?;
+    Ok(queries)
+}
+
+/// z0 fork: fills the openings of one WHIR round into a proof once its query indices are
+/// sampled: `(round, indices, proof)`.
+pub type WhirFill<'a, SC> = dyn FnMut(usize, &[u64], &mut WhirProof<SC>) -> Result<(), String> + 'a;
+
+/// z0 fork: [`verify_whir`] of a proof whose opened rows and Merkle paths are filled in by `fill`
+/// round by round, after the round's query indices are sampled and before they are checked.
+pub fn verify_whir_filled<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
+    transcript: &mut TS,
+    config: &SC,
+    whir_proof: &WhirProof<SC>,
+    stacking_openings: &[Vec<SC::EF>],
+    commitments: &[SC::Digest],
+    u: &[SC::EF],
+    fill: &mut WhirFill<'_, SC>,
+) -> Result<(), VerifyWhirError> {
+    verify_whir_inner::<SC, TS>(
+        transcript,
+        config.params(),
+        config.hasher(),
+        whir_proof,
+        stacking_openings,
+        commitments,
+        u,
+        None,
+        Some(fill),
+    )
+}
+
 /// z0 fork: [`verify_whir`] with explicit parameters and hasher (the ZK mask commitment of
 /// feature `zk` uses its own stacked geometry with the configuration's hasher).
 pub fn verify_whir_with_params<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
@@ -61,6 +113,22 @@ pub fn verify_whir_with_params<SC: StarkProtocolConfig, TS: FiatShamirTranscript
     commitments: &[SC::Digest],
     u: &[SC::EF],
 ) -> Result<(), VerifyWhirError> {
+    verify_whir_inner::<SC, TS>(transcript, params, hasher, whir_proof, stacking_openings, commitments, u, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_whir_inner<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
+    transcript: &mut TS,
+    params: &crate::SystemParams,
+    hasher: &SC::Hasher,
+    whir_proof: &WhirProof<SC>,
+    stacking_openings: &[Vec<SC::EF>],
+    commitments: &[SC::Digest],
+    u: &[SC::EF],
+    mut queries: Option<&mut Vec<Vec<u64>>>,
+    mut fill: Option<&mut WhirFill<'_, SC>>,
+) -> Result<(), VerifyWhirError> {
+    let mut filled = fill.is_some().then(|| whir_proof.clone());
     // widths.len() = stacking_openings.len() = layouts.len(), which proof shape constructs to equal
     // the number of commitments, which equals commitments.len() by construction
     let widths = stacking_openings
@@ -76,21 +144,13 @@ pub fn verify_whir_with_params<SC: StarkProtocolConfig, TS: FiatShamirTranscript
     let mu = transcript.sample_ext();
 
     let WhirProof {
-        mu_pow_witness: _, // Already checked above
         whir_sumcheck_polys,
         codeword_commits,
         ood_values,
-        initial_round_opened_rows,
-        initial_round_merkle_proofs,
-        codeword_opened_values,
-        codeword_merkle_proofs,
         folding_pow_witnesses,
         query_phase_pow_witnesses,
         final_poly,
-        #[cfg(feature = "hiding-merkle")]
-        initial_round_salts,
-        #[cfg(feature = "hiding-merkle")]
-        codeword_salts,
+        ..
     } = whir_proof;
 
     let m = params.l_skip + params.n_stack;
@@ -197,6 +257,23 @@ pub fn verify_whir_with_params<SC: StarkProtocolConfig, TS: FiatShamirTranscript
         let query_indices = (0..num_queries)
             .map(|_| transcript.sample_bits(log_rs_domain_size - k_whir))
             .collect_vec();
+        if let Some(queries) = queries.as_deref_mut() {
+            queries.push(query_indices.clone());
+        }
+        if let (Some(fill), Some(w)) = (fill.as_deref_mut(), filled.as_mut()) {
+            fill(whir_round, &query_indices, w).map_err(VerifyWhirError::Openings)?;
+        }
+        let WhirProof {
+            initial_round_opened_rows,
+            initial_round_merkle_proofs,
+            codeword_opened_values,
+            codeword_merkle_proofs,
+            #[cfg(feature = "hiding-merkle")]
+            initial_round_salts,
+            #[cfg(feature = "hiding-merkle")]
+            codeword_salts,
+            ..
+        } = filled.as_ref().unwrap_or(whir_proof);
 
         let mut zs_round = Vec::with_capacity(num_queries);
         let mut ys_round = Vec::with_capacity(num_queries);
@@ -413,6 +490,8 @@ pub enum VerifyWhirError {
     FinalPolyConstraint,
     #[error("merkle verification failed")]
     MerkleVerify,
+    #[error("openings: {0}")]
+    Openings(String),
 }
 
 /// Evaluates the k-fold binary fold of `f` at `x^{2^k}` given its evaluations

@@ -14,7 +14,7 @@
 //! | 3 `Attestation` | `AttestationStatement` (attest + claim) | must be 0 |
 //! | 4 `Evidence` | [`EvidenceStatement`]: two attestation statements | must be 0 |
 //! | 5 `VoteBatch` | `finality::VoteBatch` (S2a; proof empty) | must be 0 |
-//! | 6 `VoteEvidence` | `finality::VoteEvidence` (S2a; proof = registration proof) | must be 0 |
+//! | 6 `VoteEvidence` | `finality::VoteEvidence` (S2a; proof = registration proof or proofs) | must be 0 |
 //!
 //! | 8 `Unbond` | `UnbondStatement` (stake statement v3) | r, like an exit (anchor at r) |
 //!
@@ -62,13 +62,17 @@
 //!   checks it against the shared vote nullifier. The vote nullifier must have been accepted
 //!   on this branch (that attestation is the bond's on-chain record: its denomination and
 //!   epoch). Both statements' proofs are verified against the contexts their own public
-//!   fields describe. Effects: the exit tag `H(chain, k)` joins the slash set, so the exit is
-//!   refused forever (the whole bond is forfeited); every future vote nullifier of k is
-//!   refused; and D is removed from W_elig(e) for `epoch(evidence) < e < u_min`, where u_min
+//!   fields describe. Effects: every future vote nullifier of k is refused (no attestation or
+//!   registration); and D is removed from W_elig(e) for `epoch(evidence) < e < u_min`, where u_min
 //!   is the smallest unlock epoch of the registry cohorts (denomination D, active in the
 //!   equivocation epoch) that could hold the bond. Beyond u_min the ledger cannot know
 //!   whether the bond is still active (the registry entry is private), so it stops
-//!   subtracting rather than risk under-counting W_elig.
+//!   subtracting rather than risk under-counting W_elig. With `FinalityParams::bond_forfeit`
+//!   (or no finality rules) the exit tag `H(chain, k)` is refused forever: the whole bond is
+//!   forfeited. Without it the bond is only removed from staking: the session keys it
+//!   registered for this and later key periods are ejected, and it unbonds and exits as usual
+//!   (k alone cannot: the exit and the request need the bond opening and the owner's
+//!   signature). An unbond request ends the subtraction at its leave epoch.
 //! * The coinbase never pays staking: `SplitIssuance` keeps refusing `Staking` openings.
 //! * Limits per block: [`MAX_BLOCK_ATTESTATIONS`], [`MAX_BLOCK_BOND_TXS`],
 //!   [`MAX_BLOCK_EVIDENCE`], separate from `MAX_BLOCK_PAYMENTS`.
@@ -88,7 +92,7 @@
 //! * **W_elig(e)** = sum D of active cohorts - sum D of requests with `leave_epoch <= e` - slashed
 //!   weight (`leave_epoch = max(E + 1, activation)`, proven by the request).
 //! * **Exit** of an open bond: the exit tag must have a request record with the same D, the exit
-//!   epoch must be `>= E + 1 + UNLOCK_LAG_EPOCHS`, and each tag exits once.
+//!   epoch must be `>= E + 1 + U` (the unlock lag), and each tag exits once.
 //! * **Slash** of an ended bond removes its weight only until its `leave_epoch`.
 //!
 //! Every piece of stake state (registry, cohorts, vote nullifiers, slashes, tallies, epoch
@@ -112,7 +116,7 @@ pub use z0_stake::EPOCH_BLOCKS;
 use zeroize::Zeroizing;
 
 use crate::issuance::{RewardOpening, RewardRole};
-use crate::MAX_PROOF_BYTES;
+use crate::{TxDigest, MAX_PROOF_BYTES};
 
 // The two crates must agree on the epoch length.
 const _: () = assert!(EPOCH_BLOCKS == z0_core::STAKING_EPOCH_BLOCKS);
@@ -517,7 +521,7 @@ pub enum StakeReject {
     BondEnded,
     /// The exit of an open-ended bond without an unbond request record of its tag and size.
     NotUnbonded,
-    /// The exit of an open-ended bond before `request epoch + 1 + UNLOCK_LAG_EPOCHS`.
+    /// The exit of an open-ended bond before `request epoch + 1 + U` (the unlock lag).
     ExitTooEarly,
     /// The exit tag of an open-ended bond already exited on this branch.
     AlreadyExited,
@@ -545,8 +549,8 @@ pub struct BondRecord {
 
 impl BondRecord {
     /// First epoch at which the exit relation accepts the bond.
-    pub fn exit_epoch(&self) -> u64 {
-        self.unlock_epoch.saturating_add(z0_stake::UNLOCK_LAG_EPOCHS)
+    pub fn exit_epoch(&self, params: &StakeParams) -> u64 {
+        self.unlock_epoch.saturating_add(params.unlock_lag_epochs())
     }
 }
 
@@ -565,8 +569,8 @@ pub struct UnbondRecord {
 
 impl UnbondRecord {
     /// First epoch at which the ledger accepts the bond's exit (`E + 1 + U`).
-    pub fn exit_epoch(&self) -> u64 {
-        self.request_epoch.saturating_add(1).saturating_add(z0_stake::UNLOCK_LAG_EPOCHS)
+    pub fn exit_epoch(&self, params: &StakeParams) -> u64 {
+        self.request_epoch.saturating_add(1).saturating_add(params.unlock_lag_epochs())
     }
 
     fn accumulate(&self, previous: &Digest64) -> Digest64 {
@@ -588,12 +592,15 @@ pub struct VoteRecord {
     pub height: u64,
 }
 
-/// A slashed bond, known only by its revealed stake secret.
+/// A slashed bond: by its revealed stake secret (two attestations, kind 4), or by its exit tag
+/// alone (a double or surround finality vote of a registration that names the bond, kind 6).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlashRecord {
     pub exit_tag: Digest64,
-    /// The revealed stake secret k (public once equivocation is proven).
-    pub stake_secret: [u8; 32],
+    /// The revealed stake secret k (public once equivocation is proven); `None` for a bond
+    /// forfeited by a finality offence, which reveals only the tag.
+    pub stake_secret: Option<[u8; 32]>,
+    /// Epoch of the offence (the attestations' epoch, or the voting period's).
     pub equivocation_epoch: u64,
     pub denomination: u64,
     /// W_elig(e) excludes the bond for `weight_from <= e < weight_until`.
@@ -604,8 +611,14 @@ pub struct SlashRecord {
 
 impl SlashRecord {
     fn vote_nullifier(&self, chain: &ChainId, epoch: u64, duty: &[u8; 32]) -> Option<Digest64> {
-        let secret = StakeSecret::from_backup(Zeroizing::new(self.stake_secret)).ok()?;
+        let secret = StakeSecret::from_backup(Zeroizing::new(self.stake_secret?)).ok()?;
         Some(secret.vote_nullifier(chain, epoch, duty))
+    }
+
+    /// A forfeit known by its tag only: the bond is in the ended set from `weight_from`, so it
+    /// neither attests nor registers again.
+    fn ends_bond_at(&self, epoch: u64) -> bool {
+        self.stake_secret.is_none() && self.weight_from <= epoch
     }
 }
 
@@ -672,12 +685,26 @@ impl StakeState {
             }
         }
         for s in &self.slashes {
-            if s.weight_from <= epoch && epoch < s.weight_until {
+            if s.weight_from <= epoch && epoch < self.slash_until(s) {
                 total = total.saturating_sub(u128::from(s.denomination));
             }
         }
         // Bounded by outstanding supply in practice; saturate rather than wrap.
         u64::try_from(total).unwrap_or(u64::MAX)
+    }
+
+    /// Number of bonds behind `eligible_weight(epoch)`.
+    pub(crate) fn eligible_bonds(&self, epoch: u64) -> u64 {
+        let active: u64 = self.cohorts.iter().filter(|((_, a, u), _)| *a <= epoch && epoch < *u).map(|(_, n)| *n).sum();
+        let left = self.unbonds.iter().filter(|u| u.leave_epoch <= epoch).count() as u64;
+        let slashed = self.slashes.iter().filter(|s| s.weight_from <= epoch && epoch < self.slash_until(s)).count() as u64;
+        active.saturating_sub(left).saturating_sub(slashed)
+    }
+
+    /// End of a slash's subtraction: an unbond request made after it removes the weight
+    /// from its leave epoch instead.
+    fn slash_until(&self, s: &SlashRecord) -> u64 {
+        self.unbond(&s.exit_tag).map_or(s.weight_until, |u| s.weight_until.min(u.leave_epoch))
     }
 
     /// Smallest unlock epoch among cohorts of denomination `d` active at `epoch`.
@@ -708,15 +735,25 @@ impl StakeState {
         self.unbonds.partition_point(|u| u.request_epoch < epoch)
     }
 
-    /// The ended set of `epoch`: end tags of the requests mined in epochs `< epoch`.
+    /// Tags forfeited by finality offences in epochs `< epoch`, in block order.
+    fn forfeited_before(&self, epoch: u64) -> impl Iterator<Item = &Digest64> {
+        self.slashes.iter().filter(move |s| s.ends_bond_at(epoch)).map(|s| &s.exit_tag)
+    }
+
+    /// The ended set of `epoch`: end tags of the requests mined in epochs `< epoch`, and the
+    /// tags of bonds forfeited in those epochs.
     pub(crate) fn ended_set(&self, epoch: u64) -> EndedSet {
-        EndedSet::from_tags(self.unbonds[..self.ended_count(epoch)].iter().map(|u| &u.end_tag))
+        EndedSet::from_tags(self.unbonds[..self.ended_count(epoch)].iter().map(|u| &u.end_tag).chain(self.forfeited_before(epoch)))
     }
 
     /// The ended-set root of `epoch` on `chain` (cached by the prefix digest).
     pub(crate) fn ended_root(&self, chain: &ChainId, epoch: u64) -> Digest64 {
         let n = self.ended_count(epoch);
-        let key = if n == 0 { [0; 64] } else { self.unbond_acc[n] };
+        let mut key = if n == 0 { [0; 64] } else { self.unbond_acc[n] };
+        let forfeited: Vec<u8> = self.forfeited_before(epoch).flatten().copied().collect();
+        if !forfeited.is_empty() {
+            key = crate::hash(b"z0.ledger.ended-key.v1", &[&key, &forfeited]);
+        }
         if let Some(root) = self.ended_roots.lock().ok().and_then(|c| c.get(&key).copied()) {
             return root;
         }
@@ -1069,6 +1106,11 @@ impl crate::Ledger {
         self.stake.eligible_weight(epoch)
     }
 
+    /// Number of bonds eligible in `epoch`.
+    pub fn eligible_bonds(&self, epoch: u64) -> u64 {
+        self.stake.eligible_bonds(epoch)
+    }
+
     /// The accepted attestation with this vote nullifier, if any.
     pub fn vote(&self, vote_nullifier: &Digest64) -> Option<&VoteRecord> {
         self.stake.votes.get(vote_nullifier)
@@ -1080,6 +1122,17 @@ impl crate::Ledger {
 
     pub fn is_slashed(&self, exit_tag: &Digest64) -> bool {
         self.stake.slash(exit_tag).is_some()
+    }
+
+    /// Whether the slashed bond `exit_tag` lost its coins (its exit is refused). A bond ejected
+    /// for double attesting without `bond_forfeit` is slashed but not forfeited.
+    pub fn is_forfeited(&self, exit_tag: &Digest64) -> bool {
+        self.stake.slash(exit_tag).is_some_and(|s| self.takes_bond(s))
+    }
+
+    /// Slashes take the bond with `bond_forfeit`, or on a chain without finality rules.
+    fn takes_bond(&self, s: &SlashRecord) -> bool {
+        s.stake_secret.is_none() || self.finality_params().is_none_or(|p| p.bond_forfeit)
     }
 
     /// Every unbond request on the active branch, in block order (stake statement v3).
@@ -1097,12 +1150,14 @@ impl crate::Ledger {
         self.stake.exited.contains(tag)
     }
 
-    /// The ended set of epoch `epoch` (the end tags of the requests mined in earlier epochs),
-    /// sorted: what an attestation of `epoch` proves non-membership in.
+    /// The ended set of epoch `epoch` (the end tags of the requests mined in earlier epochs and
+    /// of the bonds forfeited in them), sorted: what an attestation of `epoch` proves
+    /// non-membership in.
     pub fn ended_tags(&self, epoch: u64) -> Vec<Digest64> {
-        let mut tags: Vec<Digest64> =
-            self.stake.unbonds.iter().take_while(|u| u.request_epoch < epoch).map(|u| u.end_tag).collect();
+        let mut tags: Vec<Digest64> = self.stake.unbonds.iter().take_while(|u| u.request_epoch < epoch).map(|u| u.end_tag).collect();
+        tags.extend(self.stake.forfeited_before(epoch).copied());
         tags.sort_unstable();
+        tags.dedup();
         tags
     }
 
@@ -1231,7 +1286,7 @@ impl crate::Ledger {
     /// tip + 1), including its proof. Changes nothing.
     pub fn precheck_stake_tx(&self, tx: &StakeTx) -> Result<StakeSummary, StakeReject> {
         let (height, mut stage) = self.next_stage()?;
-        self.stage_stake_tx(height, tx, &mut stage, &mut HashSet::new())
+        self.stage_stake_tx(height, tx, None, &mut stage, &mut HashSet::new())
     }
 
     /// Greedy selection for the next block: keep, in order, every transaction that is still
@@ -1249,7 +1304,7 @@ impl crate::Ledger {
                 continue;
             }
             let (mut s, mut n) = (stage.clone(), seen.clone());
-            if self.stage_stake_tx(height, tx, &mut s, &mut n).is_ok() {
+            if self.stage_stake_tx(height, tx, None, &mut s, &mut n).is_ok() {
                 stage = s;
                 seen = n;
             } else {
@@ -1257,6 +1312,26 @@ impl crate::Ledger {
             }
         }
         out
+    }
+
+    /// Stage the stake section of a block on the tip as connecting it would, so that the stake
+    /// verifiers see the proof checks the block will need. A transaction that fails is skipped
+    /// and the next one is staged without it. Changes nothing but the proof fact cache. For
+    /// callers that verify proofs before `accept_block`; the verdict is the one at connect.
+    /// `digests`: the stake part of the block's `BodyDigest`.
+    pub fn stage_block_stake(&self, stake: &[StakeTx], digests: &[TxDigest]) {
+        let Ok((height, mut stage)) = self.next_stage() else { return };
+        let mut seen = HashSet::new();
+        for (tx, d) in stake.iter().zip(digests) {
+            if matches!(tx.kind, StakeKind::VoteBatch | StakeKind::RegistryUpdate) {
+                continue;
+            }
+            let (mut s, mut n) = (stage.clone(), seen.clone());
+            if self.stage_stake_tx(height, tx, Some(d), &mut s, &mut n).is_ok() {
+                stage = s;
+                seen = n;
+            }
+        }
     }
 
     /// The verifier of stake proof suite `suite` for a block at `height`: suite 1 is the
@@ -1277,15 +1352,20 @@ impl crate::Ledger {
         &self,
         kind: StakeKind,
         suite: u16,
-        statement: &[u8],
-        proof: &[u8],
+        (statement, proof): (&[u8], &[u8]),
+        digests: Option<&TxDigest>,
         context: &[u8],
         verify: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), StakeReject> {
         use sha3::{Digest, Sha3_512};
+        // `digests`, when given, were computed from exactly these bytes (the block's body digest)
+        let (s, p): (Digest64, Digest64) = match digests {
+            Some(d) => (d.statement, d.proof),
+            None => (Sha3_512::digest(statement).into(), Sha3_512::digest(proof).into()),
+        };
         // suite 1 facts keep their pre-suite key; another suite is part of the fact (the same
         // bytes verified by one suite say nothing about another)
-        let (k, s, p, sb) = ([kind as u8], Sha3_512::digest(statement), Sha3_512::digest(proof), suite.to_be_bytes());
+        let (k, sb) = ([kind as u8], suite.to_be_bytes());
         let mut fields: Vec<&[u8]> = vec![&k, &s, &p, context];
         if suite != DEFAULT_STAKE_PROOF_SUITE {
             fields.push(&sb);
@@ -1323,7 +1403,7 @@ impl crate::Ledger {
         let verifier = self.stake_verifier_for(suite, height)?;
         let context = carried_attestation_context(s);
         if s.duty_id == z0_stake::checkpoint_duty_id() {
-            return self.verify_stake_fact(StakeKind::Attestation, suite, bytes, proof, &encode_attestation_context(&context), || {
+            return self.verify_stake_fact(StakeKind::Attestation, suite, (bytes, proof), None, &encode_attestation_context(&context), || {
                 verifier.verify_attestation(bytes, proof, &context)
             });
         }
@@ -1331,7 +1411,7 @@ impl crate::Ledger {
         self.carried_registration_period(s).ok_or(StakeReject::WrongDuty)?;
         let mut bound = encode_attestation_context(&context);
         bound.extend_from_slice(&s.duty_id);
-        self.verify_stake_fact(StakeKind::Attestation, suite, bytes, proof, &bound, || {
+        self.verify_stake_fact(StakeKind::Attestation, suite, (bytes, proof), None, &bound, || {
             verifier.verify_session_registration(bytes, proof, &context, &s.duty_id)
         })
     }
@@ -1345,7 +1425,7 @@ impl crate::Ledger {
     }
 
     fn spend(&self, n: &Digest64, seen: &mut HashSet<Digest64>) -> Result<(), StakeReject> {
-        if self.nullifiers.contains(n) {
+        if self.is_spent(n) {
             return Err(StakeReject::NullifierSpent);
         }
         if !seen.insert(*n) {
@@ -1356,6 +1436,34 @@ impl crate::Ledger {
 
     fn tag_slashed(&self, stage: &StakeStage, tag: &Digest64) -> bool {
         self.stake.slash(tag).is_some() || stage.slashes.iter().any(|s| s.exit_tag == *tag)
+    }
+
+    /// Whether `tag` may not request or exit: a slash that takes the bond.
+    fn exit_refused(&self, stage: &StakeStage, tag: &Digest64) -> bool {
+        self.stake.slash(tag).is_some_and(|s| self.takes_bond(s)) || stage.slashes.iter().any(|s| s.exit_tag == *tag && self.takes_bond(s))
+    }
+
+    /// Forfeit the bond with exit tag `tag` for a proven finality offence of epoch `offence_epoch`
+    /// (kind 6 in a block at `height`). The tag can never request or exit, joins the ended set
+    /// from the next epoch and its weight leaves `W_elig` from then; an unbond request already
+    /// made removes it at its leave epoch anyway. Returns false when there is nothing to take:
+    /// the bond is already slashed or has exited.
+    pub(crate) fn stage_forfeit(&self, height: u64, tag: &Digest64, denomination: u64, offence_epoch: u64, stage: &mut StakeStage) -> bool {
+        if self.tag_slashed(stage, tag) || self.stake.exited.contains(tag) || stage.exited.contains(tag) {
+            return false;
+        }
+        let weight_from = self.stake_epoch_of(height) + 1;
+        let weight_until = self.unbond_record(stage, tag).map_or(u64::MAX, |u| u.leave_epoch).max(weight_from);
+        stage.slashes.push(SlashRecord {
+            exit_tag: *tag,
+            stake_secret: None,
+            equivocation_epoch: offence_epoch,
+            denomination,
+            weight_from,
+            weight_until,
+            height,
+        });
+        true
     }
 
     /// The unbond request of `tag` on this branch or earlier in the block.
@@ -1370,6 +1478,7 @@ impl crate::Ledger {
         &self,
         height: u64,
         tx: &StakeTx,
+        digests: Option<&TxDigest>,
         stage: &mut StakeStage,
         seen: &mut HashSet<Digest64>,
     ) -> Result<StakeSummary, StakeReject> {
@@ -1448,10 +1557,11 @@ impl crate::Ledger {
                 if self.stake.bond(&s.bond_commitment).is_some() || stage.bonds.iter().any(|b| b.commitment == s.bond_commitment) {
                     return Err(StakeReject::DuplicateBond);
                 }
-                let activation = s.activation_epoch().map_err(|_| StakeReject::BadTerm)?;
-                let unlock = s.unlock_epoch().map_err(|_| StakeReject::BadTerm)?;
+                let params = self.stake_params();
+                let activation = s.activation_epoch(&params).map_err(|_| StakeReject::BadTerm)?;
+                let unlock = s.unlock_epoch(&params).map_err(|_| StakeReject::BadTerm)?;
                 let context = self.bond_create_context(s.anchor, r).ok_or(StakeReject::ReferenceOutOfWindow)?;
-                self.verify_stake_fact(tx.kind, suite, &tx.statement, &tx.proof, &encode_create_context(&context), || {
+                self.verify_stake_fact(tx.kind, suite, (&tx.statement, &tx.proof), digests, &encode_create_context(&context), || {
                     verifier.verify_bond_create(&tx.statement, &tx.proof, &context)
                 })?;
                 stage.nullifiers.extend_from_slice(&s.input_nullifiers);
@@ -1497,7 +1607,7 @@ impl crate::Ledger {
                     return Err(StakeReject::AnchorNotEligible);
                 }
                 self.spend(&s.bond_nullifier, seen)?;
-                if self.tag_slashed(stage, &s.exit_tag) {
+                if self.exit_refused(stage, &s.exit_tag) {
                     return Err(StakeReject::ExitTagSlashed);
                 }
                 if open {
@@ -1507,7 +1617,8 @@ impl crate::Ledger {
                     if record.denomination != s.denomination.atomic() {
                         return Err(StakeReject::NotUnbonded);
                     }
-                    if s.exit_epoch < record.exit_epoch() || epoch < record.exit_epoch() {
+                    let exit = record.exit_epoch(&self.stake_params());
+                    if s.exit_epoch < exit || epoch < exit {
                         return Err(StakeReject::ExitTooEarly);
                     }
                     if self.stake.exited.contains(&s.exit_tag) || stage.exited.contains(&s.exit_tag) {
@@ -1515,7 +1626,7 @@ impl crate::Ledger {
                     }
                 }
                 let context = self.bond_exit_context(s.anchor, r).ok_or(StakeReject::ReferenceOutOfWindow)?;
-                self.verify_stake_fact(tx.kind, suite, &tx.statement, &tx.proof, &encode_exit_context(&context), || {
+                self.verify_stake_fact(tx.kind, suite, (&tx.statement, &tx.proof), digests, &encode_exit_context(&context), || {
                     verifier.verify_bond_exit(&tx.statement, &tx.proof, &context)
                 })?;
                 stage.nullifiers.push(s.bond_nullifier);
@@ -1549,24 +1660,44 @@ impl crate::Ledger {
                     return Err(StakeReject::OutsideAttestationWindow);
                 }
                 // The checkpoint duty (with its claim), or a finality session-key registration for
-                // key period q, accepted in the R periods before q (`finality::registration_lead`).
+                // key period q, accepted in the R periods before q in blocks of the period's
+                // registration epoch (`FinalityParams::registration_epoch_for`).
                 let session_period = if s.duty_id == z0_stake::checkpoint_duty_id() {
                     None
                 } else {
                     Some(self.session_registration_period(&s.duty_id, height).ok_or(StakeReject::WrongDuty)?)
                 };
-                if Some(s.checkpoint_id) != self.checkpoint_id(epoch) {
-                    return Err(StakeReject::WrongCheckpoint);
-                }
                 if Some(s.snapshot_anchor) != self.snapshot_anchor(epoch) {
                     return Err(StakeReject::WrongSnapshot);
                 }
-                // Statement v3 exactly on a chain with open-ended bonds, naming this epoch's
-                // ended-set root (the requests of earlier epochs).
-                let ended = if open { Some(self.ended_root(epoch)) } else { None };
-                if s.ended_root != ended {
-                    return Err(StakeReject::BondEnded);
-                }
+                // A registration that names its bond (`FinalityParams::bond_forfeit`): the
+                // checkpoint id is the bond's exit tag and the ended root pins it, so the proof
+                // shows the tag; the ledger checks that tag against the ended set itself.
+                let named = session_period.is_some() && self.finality_params().is_some_and(|p| p.bond_forfeit);
+                let bond = if named {
+                    let tag = s.checkpoint_id;
+                    if !open || s.ended_root.is_none() || s.ended_root != z0_stake::pinned_ended_root(&self.params.chain_id, &tag) {
+                        return Err(StakeReject::WrongCheckpoint);
+                    }
+                    if self.tag_slashed(stage, &tag) {
+                        return Err(StakeReject::ExitTagSlashed);
+                    }
+                    if self.unbond_record(stage, &tag).is_some_and(|u| u.request_epoch < epoch) || self.stake.exited.contains(&tag) {
+                        return Err(StakeReject::BondEnded);
+                    }
+                    Some(tag)
+                } else {
+                    if Some(s.checkpoint_id) != self.checkpoint_id(epoch) {
+                        return Err(StakeReject::WrongCheckpoint);
+                    }
+                    // Statement v3 exactly on a chain with open-ended bonds, naming this epoch's
+                    // ended-set root (the requests of earlier epochs).
+                    let ended = if open { Some(self.ended_root(epoch)) } else { None };
+                    if s.ended_root != ended {
+                        return Err(StakeReject::BondEnded);
+                    }
+                    None
+                };
                 let budget = stage.supply.epoch_budget(epoch - 1).ok_or(StakeReject::OutsideAttestationWindow)?.budget().atomic();
                 let weight = self.stake.eligible_weight(epoch);
                 if s.reward_budget.atomic() != budget || s.eligible_weight.atomic() != weight {
@@ -1624,7 +1755,7 @@ impl crate::Ledger {
                 if let Some(q) = session_period {
                     let mut bound = encode_attestation_context(&context);
                     bound.extend_from_slice(&s.duty_id);
-                    self.verify_stake_fact(tx.kind, suite, &tx.statement, &tx.proof, &bound, || {
+                    self.verify_stake_fact(tx.kind, suite, (&tx.statement, &tx.proof), digests, &bound, || {
                         verifier.verify_session_registration(&tx.statement, &tx.proof, &context, &s.duty_id)
                     })?;
                     // A registration pays no claim and is not an epoch checkpoint vote: it only
@@ -1638,6 +1769,7 @@ impl crate::Ledger {
                             height,
                             epoch,
                             vote_nullifier: n,
+                            bond,
                         },
                     ));
                     return Ok(StakeSummary {
@@ -1652,7 +1784,7 @@ impl crate::Ledger {
                         fee: 0,
                     });
                 }
-                self.verify_stake_fact(tx.kind, suite, &tx.statement, &tx.proof, &encode_attestation_context(&context), || {
+                self.verify_stake_fact(tx.kind, suite, (&tx.statement, &tx.proof), digests, &encode_attestation_context(&context), || {
                     verifier.verify_attestation(&tx.statement, &tx.proof, &context)
                 })?;
                 stage.supply.issue_staking_claim(epoch - 1, amount(claim)).map_err(|e| StakeReject::Claim(format!("{e:?}")))?;
@@ -1714,13 +1846,16 @@ impl crate::Ledger {
                 }
                 stage.slashes.push(SlashRecord {
                     exit_tag: tag,
-                    stake_secret: *key.stake_secret().export_backup(),
+                    stake_secret: Some(*key.stake_secret().export_backup()),
                     equivocation_epoch: record.epoch,
                     denomination: record.denomination,
                     weight_from,
                     weight_until,
                     height,
                 });
+                if self.finality_params().is_some_and(|p| !p.bond_forfeit) {
+                    self.stage_eject_bond_keys(height, key.stake_secret(), stage);
+                }
                 Ok(StakeSummary {
                     kind: tx.kind,
                     nullifiers: vec![],
@@ -1749,20 +1884,20 @@ impl crate::Ledger {
                     return Err(StakeReject::ReferenceOutOfWindow);
                 }
                 // Proven for this block's epoch (a request that misses its epoch is proven again).
-                if s.request_epoch != epoch || self.stake_epoch_of(r + 1) != epoch || !z0_stake::leave_epoch_in_range(epoch, s.leave_epoch) {
+                if s.request_epoch != epoch || self.stake_epoch_of(r + 1) != epoch || !z0_stake::leave_epoch_in_range(&self.stake_params(), epoch, s.leave_epoch) {
                     return Err(StakeReject::WrongEpoch);
                 }
                 if !self.is_eligible_anchor_at(&s.anchor, parent_height, r) {
                     return Err(StakeReject::AnchorNotEligible);
                 }
-                if self.tag_slashed(stage, &s.end_tag) {
+                if self.exit_refused(stage, &s.end_tag) {
                     return Err(StakeReject::ExitTagSlashed);
                 }
                 if self.unbond_record(stage, &s.end_tag).is_some() {
                     return Err(StakeReject::BondEnded);
                 }
                 let context = self.unbond_context(s.anchor, r).ok_or(StakeReject::ReferenceOutOfWindow)?;
-                self.verify_stake_fact(tx.kind, suite, &tx.statement, &tx.proof, &encode_unbond_context(&context), || {
+                self.verify_stake_fact(tx.kind, suite, (&tx.statement, &tx.proof), digests, &encode_unbond_context(&context), || {
                     verifier.verify_unbond(&tx.statement, &tx.proof, &context)
                 })?;
                 stage.unbonds.push(UnbondRecord {
@@ -1813,3 +1948,11 @@ pub fn stake_fees(txs: &[StakeTx]) -> u128 {
     }
     total
 }
+crate::snap_struct!(StakeState { bonds, bond_index, cohorts, votes, slashes, slash_index, tallies, unbonds, unbond_index, unbond_acc, exited } default { ended_roots });
+crate::snap_struct!(StakeUndo { bonds, votes, slashes, tallies, unbonds, exited });
+crate::snap_struct!(BondRecord { commitment, denomination, term_epochs, creation_epoch, activation_epoch, unlock_epoch, height });
+crate::snap_struct!(UnbondRecord { end_tag, denomination, request_epoch, leave_epoch, height });
+crate::snap_struct!(VoteRecord { epoch, denomination, checkpoint_id, claim_amount, claim_commitment, height });
+crate::snap_struct!(SlashRecord { exit_tag, stake_secret, equivocation_epoch, denomination, weight_from, weight_until, height });
+crate::snap_struct!(Tally { count, weight });
+

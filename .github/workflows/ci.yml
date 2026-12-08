@@ -1,0 +1,168 @@
+# Checks for every push and pull request. Written for the layout of the public repository:
+# the circuits in circuits/, the stark-backend fork in stark-backend/. The release tools are a
+# second repository, checked out next to this one.
+#
+# ubuntu-22.04 is the oldest supported Linux (glibc 2.35), so what builds and runs here runs on
+# every supported system. The toolchain is the one rust-toolchain.toml pins; every cargo call is
+# --locked.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+  PAYMENT_AIR: circuits/payment-air
+  STAKE_AIR: circuits/stake-air
+  RELEASE_TOOLS_REPO: z0-Network/release-tools
+  # Where the two suite key packages come from when they are not cached: a tar.gz with
+  # payment-suites/pa2-main and stake-suites/sa2-main. The proof gate compares them with the
+  # pins in profile.rs, so this source is not trusted.
+  SUITE_KEYS_URL: ${{ vars.SUITE_KEYS_URL }}
+
+jobs:
+  fmt:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - run: cargo fmt --all --check
+
+  clippy:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked -p z0-node --features pqzk --all-targets -- -D warnings
+
+  test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: cargo test --locked --workspace --exclude z0-wallet-gui
+      - run: cargo test --locked -p z0-node --features pqzk --lib
+
+  proof-gate:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.RELEASE_TOOLS_REPO }}
+          path: release-tools
+      - run: rustup show
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      # Key packages and the provers' proving keys, both named by the pins: a new pin is a
+      # new cache.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            gate/bundle
+            gate/cache
+          key: suite-keys-${{ hashFiles('crates/z0-node/src/profile.rs') }}
+      - name: Key packages
+        run: |
+          if [ ! -f gate/bundle/payment-suites/pa2-main/manifest.txt ]; then
+            test -n "$SUITE_KEYS_URL"
+            mkdir -p gate/bundle
+            curl --fail --silent --show-error --location "$SUITE_KEYS_URL" | tar -xz -C gate/bundle
+          fi
+      - name: Build z0d and the provers
+        run: |
+          cargo build --release --locked -p z0-node --features pqzk --bin z0d
+          cargo build --release --locked --manifest-path "$PAYMENT_AIR/pqzk/Cargo.toml" -p payment-air --bin pa2-prover
+          cargo build --release --locked --manifest-path "$STAKE_AIR/pqzk/Cargo.toml" --bin sa2-prover
+      # Without the chain test (scripts/mainnet-keys-e2e.sh, 1 to 2 hours and 16 GB): that one
+      # runs in the release, where the gate does not pass without it.
+      - name: Proof gate
+        run: |
+          release-tools/scripts/proof-gate.sh --no-chain-test --source . --bundle gate/bundle --cache gate/cache --work gate/work \
+            --z0d target/release/z0d \
+            --pa2-prover "$PAYMENT_AIR/pqzk/target/release/pa2-prover" \
+            --sa2-prover "$STAKE_AIR/pqzk/target/release/sa2-prover"
+      # The gate must fail on a node without proof checking, or it proves nothing.
+      - name: Proof gate refuses a z0d without pqzk
+        run: |
+          cargo build --release --locked -p z0-node --bin z0d
+          if release-tools/scripts/proof-gate.sh --source . --bundle gate/bundle --cache gate/cache --work gate/work-neg \
+            --z0d target/release/z0d \
+            --pa2-prover "$PAYMENT_AIR/pqzk/target/release/pa2-prover" \
+            --sa2-prover "$STAKE_AIR/pqzk/target/release/sa2-prover"; then
+            echo "the gate passed a z0d without proof checking"; exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proof-gate
+          path: gate/work/PROOF-GATE.txt
+
+  audit:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      # Offline: the advisory list is the copy kept in the repository (advisory-db/). While
+      # there is none the step reports that nothing was audited.
+      - name: Dependency audit against the vendored advisory list
+        run: |
+          if [ ! -d advisory-db ]; then
+            echo "::warning::no advisory-db directory in the repository: dependencies were NOT audited"
+            exit 0
+          fi
+          command -v cargo-audit >/dev/null || { echo "cargo-audit is not installed on the runner"; exit 1; }
+          cargo audit --no-fetch --db advisory-db --deny warnings
+
+  paths:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.RELEASE_TOOLS_REPO }}
+          path: release-tools
+      - run: rustup show
+      - name: Toolchain pin and lock file
+        run: release-tools/scripts/check-toolchain.sh .
+      - name: History and tree carry no host path, token or key
+        run: |
+          python3 release-tools/scripts/check-export.py --identity "Th0rigin <85649912+th0rigin-01@users.noreply.github.com>" --allow-remote .
+      - name: Binaries carry no host path and need no newer glibc
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$GITHUB_WORKSPACE=/z0"
+          cargo build --release --locked -p z0-wallet -p z0-explorer
+          mkdir bins && cp target/release/z0-wallet target/release/z0-wallet-rpc target/release/z0-explorer bins/
+          python3 release-tools/scripts/scan-leaks.py bins
+          release-tools/scripts/check-glibc.sh bins

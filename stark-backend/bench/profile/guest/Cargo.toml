@@ -1,0 +1,19 @@
+[package]
+name = "zkb-profile-guest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+members = []
+
+[dependencies]
+openvm = { path = "../../.openvm-copy/crates/toolchain/openvm", features = ["std"] }
+z0-crypto = { path = "../../../../crates/z0-crypto" }
+sha3 = { version = "=0.12.0", default-features = false }
+zeroize = { version = "=1.9.1", features = ["alloc"] }
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+codegen-units = 1

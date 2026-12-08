@@ -18,6 +18,8 @@
 //! * [`node`]: the node RPC (`getinfo`, `getblocks`) over blocking HTTP(S), and `sync`.
 //! * [`light`]: light mode: public nodes (no token, https, failover over a list) instead of an
 //!   own node, and spend witnesses hidden among decoys.
+//! * [`headers`]: light mode's own header chain: linkage, proof of work, difficulty and time
+//!   rules checked with the node's functions, and every scanned block held to its header.
 //! * [`send`]: builds a payment (input selection, outputs, the node's spend witness, signature,
 //!   local relation check) and submits the proven payment.
 //! * [`prover`]: runs the external payment provers.
@@ -29,6 +31,7 @@
 
 pub mod address;
 pub mod address_book;
+pub mod headers;
 pub mod light;
 pub mod mnemonic;
 pub mod node;
@@ -37,6 +40,7 @@ pub mod prover;
 pub mod prover_slot;
 pub mod receive;
 pub mod recovery;
+pub mod rewards;
 pub mod sa2_prover;
 pub mod scan;
 pub mod consolidate;
@@ -65,13 +69,14 @@ pub use light::{connect, NodeChoice, NodeClient, PublicNodes};
 pub use node::{sync, HttpNode, NodeInfo, NodeRpc, SyncReport};
 pub use prover::{check_suite, prove, Pa2Config, Pa2Options, ProveProgress, ProverConfig};
 pub use receive::{receive, ReceiveReport};
-pub use scan::{Balance, BlockRef, Note, NoteRole, PendingSpend, ScanBlock, ScanState};
+pub use scan::{Balance, BlockRef, Note, NoteRole, PendingSpend, ScanBlock, ScanState, TransferRequest};
 pub use send::{
-    auto_register, is_registered, is_standard_fee, parse_amount, parse_fee, prepare_send, prepare_send_inputs, prepare_send_with, record_pending, resolve_address, select_inputs, standard_fee, submit,
-    submit_suite, PreparedSend, SendOptions, SendRequest, Submitted, MAX_MULTI_INPUTS,
-    FEE_TIERS,
+    auto_register, auto_register_when_funded, fee_floor, is_registered, is_standard_fee, parse_amount, parse_fee, prepare_send, prepare_send_inputs, prepare_send_with, record_pending, registry_burn, resolve_address, select_inputs, standard_fee, submit,
+    short_address_state, submit_and_record, submit_suite, PreparedSend, SendOptions, SendRequest, ShortState, SubmitOutcome, Submitted, MAX_MULTI_INPUTS, MAX_REGISTRATIONS,
+    FEE_FLOOR, FEE_TIERS, REGISTRY_BURN,
 };
-pub use store::{BackupFile, CapabilityForm, KdfParams, OwnerBinder, Wallet};
+pub use store::{AddressForm, BackupFile, CapabilityForm, KdfParams, NetworkAddress, OwnerBinder, Wallet};
+pub use z0_relation::WalletKeys;
 
 /// Atoms per Z0 (`z0_core` amount unit).
 pub const ATOMS_PER_COIN: u64 = 100_000_000;
@@ -164,7 +169,7 @@ pub fn is_mature_after(note_height: u64, tip: u64, maturity: u64) -> bool {
 
 /// The timing of a chain's emission profile, as the wallet needs it: staking epoch length,
 /// reward maturity and block target time. The dev schedule is 1440 blocks / 10,080 blocks /
-/// 60 s; main and test are 2880 / 20,160 / 30 s (`z0_core` `EmissionParams`).
+/// 60 s, main 2880 / 20,160 / 30 s, test 2880 / 2880 / 30 s (`z0_core` `EmissionParams`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainTiming {
     pub epoch_blocks: u64,
@@ -182,9 +187,9 @@ impl ChainTiming {
         Self { epoch_blocks: e.staking_epoch_blocks, reward_maturity: e.reward_maturity_blocks, block_seconds: e.block_target_seconds }
     }
 
-    /// The profile whose staking epoch is `epoch_blocks` long (what `getstakinginfo` reports):
-    /// dev (1440) or main/test (2880). Another length keeps the profiles' rules: maturity of 7
-    /// epochs, one epoch a day.
+    /// The profile whose staking epoch is `epoch_blocks` long: dev (1440) or main (2880; test has
+    /// the same epoch with a shorter maturity, [`Self::for_network`]). Another length keeps the
+    /// profiles' rules: maturity of 7 epochs, one epoch a day.
     pub fn for_epoch_blocks(epoch_blocks: u64) -> Self {
         use z0_core::EmissionParams;
         match epoch_blocks {
@@ -196,20 +201,34 @@ impl ChainTiming {
     }
 
     /// The profile with this reward maturity (what a synced wallet keeps, `ScanState::maturity`):
-    /// main/test for 20,160 blocks, the dev schedule otherwise.
+    /// main's or test's, otherwise the dev epoch and block time with this maturity.
     pub fn for_maturity(reward_maturity: u64) -> Self {
-        let main = Self::of(z0_core::EmissionParams::main());
-        if reward_maturity == main.reward_maturity {
-            main
-        } else {
-            Self::dev()
+        use z0_core::EmissionParams;
+        [EmissionParams::main(), EmissionParams::test()]
+            .into_iter()
+            .map(Self::of)
+            .find(|t| t.reward_maturity == reward_maturity)
+            .unwrap_or(Self { reward_maturity, ..Self::dev() })
+    }
+
+    /// The timing of a network whose profile its name fixes (`z0-main`, `z0-test`), whatever a
+    /// node reports. `None` for dev networks.
+    pub fn for_network(network: &str) -> Option<Self> {
+        use z0_core::EmissionParams;
+        match network {
+            "z0" | "z0-main" | "z0-mainnet" => Some(Self::of(EmissionParams::main())),
+            n if n.starts_with("z0-test") => Some(Self::of(EmissionParams::test())),
+            _ => None,
         }
     }
 
-    /// Ask the node: `getstakinginfo.epoch_blocks` (the dev schedule when it does not answer).
+    /// Ask the node: `getstakinginfo.epoch_blocks` and `reward_maturity` (the dev schedule when
+    /// it does not answer).
     pub fn from_node(rpc: &mut dyn node::NodeRpc) -> Self {
-        let eb = rpc.call("getstakinginfo", serde_json::json!({})).ok().and_then(|v| v.get("epoch_blocks").and_then(serde_json::Value::as_u64)).unwrap_or(0);
-        Self::for_epoch_blocks(eb)
+        let v = rpc.call("getstakinginfo", serde_json::json!({})).unwrap_or_default();
+        let field = |k: &str| v.get(k).and_then(serde_json::Value::as_u64).filter(|x| *x > 0);
+        let timing = Self::for_epoch_blocks(field("epoch_blocks").unwrap_or(0));
+        Self { reward_maturity: field("reward_maturity").unwrap_or(timing.reward_maturity), ..timing }
     }
 }
 
@@ -225,15 +244,20 @@ mod tests {
         assert!(!is_mature(5, 5));
         assert!(!is_mature(u64::MAX - 5, u64::MAX));
         assert!(is_mature(u64::MAX - REWARD_MATURITY, u64::MAX));
-        // Main: 2880-block epochs, 20,160-block maturity, 30 s blocks.
+        // Main: 2880-block epochs, 20,160-block maturity (2,880 in the one-day build), 30 s blocks.
         let main = ChainTiming::for_epoch_blocks(2880);
-        assert_eq!((main.epoch_blocks, main.reward_maturity, main.block_seconds), (2880, 20_160, 30));
+        let week = if z0_core::ONE_DAY { 2880 } else { 20_160 };
+        assert_eq!((main.epoch_blocks, main.reward_maturity, main.block_seconds), (2880, week, 30));
         assert_eq!(ChainTiming::for_epoch_blocks(1440), ChainTiming { epoch_blocks: 1440, reward_maturity: 10_080, block_seconds: 60 });
         assert_eq!(ChainTiming::for_epoch_blocks(0), ChainTiming::dev());
-        assert_eq!(ChainTiming::for_maturity(20_160), main);
+        assert_eq!(ChainTiming::for_maturity(week), main);
         assert_eq!(ChainTiming::for_maturity(10_080), ChainTiming::dev());
-        assert!(!is_mature_after(1, 10_081 + 1, main.reward_maturity));
-        assert!(is_mature_after(1, 20_161, main.reward_maturity));
+        assert_eq!(ChainTiming::for_maturity(500).reward_maturity, 500);
+        assert_eq!(ChainTiming::for_network("z0-main"), Some(main));
+        assert_eq!(ChainTiming::for_network("z0-test"), Some(ChainTiming::of(z0_core::EmissionParams::test())));
+        assert_eq!(ChainTiming::for_network("z0-dev"), None);
+        assert!(!is_mature_after(1, week, main.reward_maturity));
+        assert!(is_mature_after(1, week + 1, main.reward_maturity));
     }
 
     #[test]

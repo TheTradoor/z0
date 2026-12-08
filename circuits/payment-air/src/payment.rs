@@ -694,7 +694,40 @@ pub fn build_payment_v(
         w.bytes.insert(oi.gcm.ct_obj, ct);
     }
     let nat = evaluate(&p, &w);
-    let built = build(&p, &nat);
+    let ms: Vec<[u8; 32]> = fields.outputs.iter().map(|o| o.m).collect();
+    Ok(assemble(mode, shape, p, ids, &nat, &keys, &dsa_nats, &encs, &ms, maturity, note_version))
+}
+
+/// The AIRs of a payment shape without a witness, in key order: the program evaluated on zero
+/// bytes and the other AIRs built from zero keys. Their preprocessed traces depend on the shape
+/// only, so a verifier rebuilds the preprocessed commitment of the shape's key from them.
+pub fn setup_airs(mode: KeyMode, shape: Shape, note_version: u16) -> Result<Vec<AirRef<SC>>, String> {
+    let (p, ids) = payment_program_v(mode, shape, note_version);
+    let nat = evaluate(&p, &crate::verifier::zero_witness(&p));
+    let keys = vec![D2Key::from_pk(&[0; PK_BYTES]); shape.n_in];
+    let dsa_nats: Vec<MldsaNative> = keys.iter().map(|k| MldsaNative::new(&k.a_hat, &k.t1_2d_hat, &[0; SIG_BYTES])).collect();
+    let enc = crate::kem::encaps(&[0; crate::kem::EK_BYTES], &[0; 32]).ok_or("ML-KEM sampling exceeded the fixed stream")?;
+    let encs = vec![enc; shape.n_out];
+    let ms = vec![[0; 32]; shape.n_out];
+    Ok(assemble(mode, shape, p, ids, &nat, &keys, &dsa_nats, &encs, &ms, DEV_MATURITY, note_version).airs)
+}
+
+/// AIRs and traces of a payment from its evaluated program.
+#[allow(clippy::too_many_arguments)]
+fn assemble(
+    mode: KeyMode,
+    shape: Shape,
+    p: Program,
+    ids: PaymentIds,
+    nat: &crate::program::Native,
+    keys: &[D2Key],
+    dsa_nats: &[MldsaNative],
+    encs: &[crate::kem::Encaps],
+    ms: &[[u8; 32]],
+    maturity: u64,
+    note_version: u16,
+) -> BuiltPayment {
+    let built = build(&p, nat);
     let n_program_airs = built.airs.len();
     let tally = built.byte_tally.clone();
     let mult = move |o: u32, off: usize| *tally.get(&(o, off)).unwrap_or(&0);
@@ -711,7 +744,7 @@ pub fn build_payment_v(
             crate::mldsa_air::NTT_OUT
         }
         KeyMode::D2 => {
-            let ks: Vec<_> = ids.ins.iter().zip(&keys).enumerate().map(|(u, (i, k))| (u, k, i.ca, i.ct_d2)).collect();
+            let ks: Vec<_> = ids.ins.iter().zip(keys).enumerate().map(|(u, (i, k))| (u, k, i.ca, i.ct_d2)).collect();
             let (a, t) = build_d2_commit_air(&ks, &mult, &rc);
             airs.push(Arc::new(a));
             traces.push((t, vec![]));
@@ -734,7 +767,7 @@ pub fn build_payment_v(
     traces.extend(t);
     dsa_trs.extend(trs);
     let kouts: Vec<KemOut<'_>> =
-        (0..shape.n_out).map(|j| KemOut { o: j, objs: &ids.outs[j].kem, en: &encs[j], m: &fields.outputs[j].m }).collect();
+        (0..shape.n_out).map(|j| KemOut { o: j, objs: &ids.outs[j].kem, en: &encs[j], m: &ms[j] }).collect();
     let (a, t, kem_trs) = build_kem_airs(&kouts, &mult, &rc);
     airs.extend(a);
     traces.extend(t);
@@ -753,7 +786,7 @@ pub fn build_payment_v(
     traces.push((nt, vec![]));
     traces.push((rc.generate_trace::<F>(), vec![]));
     airs.push(Arc::new(rc.air));
-    Ok(BuiltPayment { program: p, ids, airs, traces, n_program_airs, maturity, note_version })
+    BuiltPayment { program: p, ids, airs, traces, n_program_airs, maturity, note_version }
 }
 
 fn resolve_segs(segs: &[Seg], vals: &[Vec<u8>]) -> Vec<u8> {
@@ -785,15 +818,32 @@ impl PaymentVerifier {
     /// the AIR list, which is shape-only).
     pub fn new(engine: Engine, setup: &BuiltPayment) -> Self {
         let extra = setup.airs[setup.n_program_airs..].to_vec();
-        Self { inner: ShapeVerifier::new(engine, setup.program.clone(), extra), ids: setup.ids.clone(), maturity: setup.maturity }
+        let inner = ShapeVerifier::new(engine, setup.program.clone(), extra)
+            .with_prep(&setup.airs)
+            .expect("the setup build's preprocessed commitment is its key's");
+        Self { inner, ids: setup.ids.clone(), maturity: setup.maturity }
     }
 
     pub fn verify(&self, proof: &Proof<SC>, statement_bytes: &[u8], ctx: &TransportContext) -> Result<(), VerifyError> {
+        self.inner.verify(proof, &self.expected(statement_bytes, ctx)?)
+    }
+
+    /// Verify proof bytes off the wire.
+    pub fn verify_bytes(&self, proof: &[u8], statement_bytes: &[u8], ctx: &TransportContext) -> Result<(), VerifyError> {
+        self.inner.verify_bytes(proof, &self.expected(statement_bytes, ctx)?)
+    }
+
+    /// Wire bytes of a proof that verifies under this key.
+    pub fn encode(&self, proof: &Proof<SC>) -> Result<Vec<u8>, String> {
+        self.inner.encode(proof)
+    }
+
+    fn expected(&self, statement_bytes: &[u8], ctx: &TransportContext) -> Result<ExpectedStatement, VerifyError> {
         let pubp = public_payment_v(statement_bytes, ctx, self.maturity, self.ids.note_version).map_err(VerifyError::Statement)?;
         if pubp.shape != self.ids.shape {
             return Err(VerifyError::Statement("statement shape differs from the verifier's".into()));
         }
-        self.inner.verify(proof, &expected_statement(&self.ids, &pubp))
+        Ok(expected_statement(&self.ids, &pubp))
     }
 }
 

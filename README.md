@@ -1,106 +1,108 @@
 # z0
 
-z0 is a private, post quantum payment chain. Payments and stakes are proven with zero knowledge
-STARK proofs, keys are ML-DSA and ML-KEM, and blocks are merged mined with SHA256d, Scrypt and
-QPoW parent chains.
+z0 is a payment chain with private payments and post-quantum cryptography. Every payment is a
+zero-knowledge STARK proof over encrypted notes: the chain records nullifiers, note commitments
+and fees, not senders, recipients or amounts. Authorization keys are ML-DSA-87 (FIPS 204), note
+delivery uses ML-KEM-1024 (FIPS 203), and commitments, nullifiers and Merkle trees use SHA3 and
+Poseidon2. Blocks are sealed by three proof-of-work families that are merge-mined with parent
+chains (SHA256d and Scrypt via DigiByte and Dogecoin, QPoW via Quantus). Stakers attest
+checkpoints that make blocks final.
 
-This repository holds the node `z0d`, the wallet core with its command line and RPC server, the
-block explorer, the payment and stake circuits, and the stark-backend fork they build on.
+This repository holds the node `z0d`, the consensus and ledger crates, the wallet core with its
+command line, RPC server and desktop GUI, and the block explorer. The payment and stake circuits
+(`payment-air`, `stake-air`) and the proof engine fork (`zk-backend-m5`, a fork of
+openvm-stark-backend) are in `circuits/` and `stark-backend/`.
 
-## Layout
+Status: release candidate. The public mainnet has not started. Open cryptographic questions are
+listed in `docs/crypto-review.md`, known limitations in `docs/known-limitations.md`.
+
+## Repository layout
 
 | Path | Contents |
 |---|---|
-| `crates/` | node, chain, ledger, mining, wallet, explorer |
-| `circuits/payment-air`, `circuits/stake-air` | payment and stake proof circuits, provers |
-| `stark-backend/` | the OpenVM STARK backend fork with zero knowledge and PQ parameters |
-| `vendor/` | small upstream crates the build needs |
-| `packaging/` | release, reproducible build and systemd files |
+| `crates/z0-core` | integer monetary accounting, emission schedules, network parameters |
+| `crates/z0-crypto` | ML-DSA-87 keys, ML-KEM-1024 note envelopes, encrypted seed backups |
+| `crates/z0-relation` | note, capability and payment formats; the native payment relation |
+| `crates/z0-stake` | staking relations: bond creation, exit, unbond, attestation and claim |
+| `crates/z0-ledger` | ledger state: note and origin trees, nullifiers, anchors, finality, reorg |
+| `crates/z0-mining` | merged-mining proofs, difficulty, time rules, fork choice, anchoring |
+| `crates/z0-qpow` | Quantus-compatible QPoW seals with the z0 commitment in the nonce |
+| `crates/z0-address` | address codec (Bech32m over F4Jumble) and short addresses |
+| `crates/z0-node` | the node `z0d`: block store, mempool, P2P, RPC, staking duties |
+| `crates/z0-wallet` | wallet core, `z0-wallet` CLI and `z0-wallet-rpc` server |
+| `crates/z0-wallet-gui` | desktop wallet (Slint) over the wallet core |
+| `crates/z0-explorer` | block explorer: server-rendered pages and a read-only JSON API |
+| `docs/` | specification, design records, security, operator and build documents |
+| `packaging/` | release archives, reproducible build check, systemd units, desktop packages |
+| `research/` | reference vectors and independent reference implementations used by tests |
+| `patches/` | patches against third-party software (Quantus node) |
+| `scripts/` | operator and key-package scripts |
+
+Each crate has a `README.md` with its purpose, main types and place in the system.
 
 ## Requirements
 
-Rust 1.94.1 or newer, a C compiler and git, on Linux or Windows.
+1. Rust as pinned in `rust-toolchain.toml` (rustup installs it on first use).
+2. A C compiler and git.
+3. Linux (glibc 2.35 or newer) or Windows. The desktop wallet also builds on macOS.
+4. For the zero-knowledge proof suites, the sibling checkouts used by `Cargo.toml`:
+
+```
+<work>/z0              this repository
+<work>/zk-backend-m5   proof engine fork (Plonky3 field crates are patched from it)
+<work>/payment-air     payment circuits and prover
+<work>/stake-air       stake circuits and prover
+```
 
 ## Build
 
 ```
-git clone https://github.com/z0-Network/z0
-cd z0
-cargo build --release --locked -p z0-node -p z0-wallet -p z0-explorer --features z0-node/pqzk
+cargo build --release --locked -p z0-node -p z0-wallet -p z0-explorer
+cargo build --release --locked -p z0-node --features pqzk
 ```
 
-Binaries land in `target/release`: `z0d`, `z0-wallet`, `z0-wallet-rpc`, `z0-explorer`.
+The second line builds `z0d` with the verifiers of the zero-knowledge payment and stake suites
+that the main and test networks require. Binaries are written to `target/release`: `z0d`,
+`z0-wallet`, `z0-wallet-rpc`, `z0-explorer`.
 
-The payment prover the wallet uses for sends:
+Release archives: `packaging/release/build.sh`. Desktop wallet packages:
+`packaging/desktop/build.sh`. Reproducibility check: `packaging/repro/build.sh`.
+
+## Run
+
+A local development chain needs no network bundle:
 
 ```
-cargo build --release --locked --manifest-path circuits/payment-air/pqzk/Cargo.toml -p payment-air --bin pa2-prover
+z0d --network dev z0-dev-data
 ```
 
-Release archives for Linux and Windows: `packaging/release/build.sh`.
-
-## Run a node
-
-Main and test start from the network bundle: `genesis.json`, `payment-suites/` and
-`stake-suites/`. The bundle ships with every node release. Copy it into the data directory
-first.
+The main and test networks start from the network bundle (`genesis.json`, `payment-suites/`,
+`stake-suites/`) shipped with every node release:
 
 ```
 z0d --network main /var/lib/z0d 127.0.0.1:9930 0.0.0.0:9931 <seed host:9931#fingerprint>
-z0d --network test /var/lib/z0d-test 127.0.0.1:19930 0.0.0.0:19931 <seed host:19931#fingerprint>
 ```
 
-z0d prints the network and the genesis id at start. It writes the RPC token to
-`<data dir>/rpc-token`.
-
-```
-curl -s -H "Authorization: Bearer $(cat /var/lib/z0d/rpc-token)" \
-  -d '{"method":"getinfo","params":{}}' http://127.0.0.1:9930
-```
-
-A local dev chain needs no bundle: `z0d --network dev z0-dev-data`.
-
-## Wallet
-
-```
-z0-wallet --wallet my.json create --network z0-main
-z0-wallet --wallet my.json address
-z0-wallet --wallet my.json sync --token-file /var/lib/z0d/rpc-token
-z0-wallet --wallet my.json balance
-z0-wallet --wallet my.json send --to <z01 address> --amount 1.5 \
-  --token-file /var/lib/z0d/rpc-token --pa2-prover pa2-prover \
-  --pa2-keys /var/lib/z0d/payment-suites/pa2-main
-```
-
-`create` prints the 24 recovery words once. Write them down. Exchanges and services run
-`z0-wallet-rpc`, see `packaging/release/QUICKSTART.md`.
-
-The desktop wallet is in [z0-Wallet](https://github.com/z0-Network/z0-Wallet). The QPoW miner is
-in [z0-Miner](https://github.com/z0-Network/z0-Miner).
-
-## Documentation
-
-| Page | Contents |
-|---|---|
-| [Architecture](docs/architecture.md) | components, state and the life of a payment |
-| [Consensus](docs/consensus.md) | blocks, proof families, difficulty, fork choice, finality |
-| [Privacy](docs/privacy.md) | notes, encryption, what is public, network privacy |
-| [Proofs](docs/proofs.md) | the STARK system, payment and stake circuits, suite pinning |
-| [Staking](docs/staking.md) | private bonds, rewards, duties, penalties |
-| [Issuance](docs/issuance.md) | block rewards, staking budget, fees, burns, treasury |
-| [Running a node](docs/running-a-node.md) | build, node, RPC, systemd, wallet, exchanges |
-| [Addresses](docs/addresses.md) | full and short addresses, registry, subaddresses |
+z0d writes its RPC token to `<data dir>/rpc-token`. Operator procedures are in
+`docs/deployment.md`, `docs/POOL-OPERATORS.md` and `docs/exchanges.md`;
+`packaging/release/QUICKSTART.md` covers the release archives.
 
 ## Test
 
 ```
-cargo test --release -p z0-node -p z0-wallet
+cargo test --release --locked --workspace
+cargo test --release --locked -p z0-node --features pqzk
 ```
 
-## License
+The second line needs the sibling repositories and the pinned suite key packages; see
+`crates/z0-node/README.md`.
 
-MIT, see [LICENSE](LICENSE). Third party code keeps its own license, see
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+## Documentation
 
-https://z0.network
-https://discord.gg/3CmJRzxSU4
+`docs/README.md` is the index. It groups the documents into specification, design records,
+security, API, operators, build and release.
+
+## Licence
+
+MIT, see `LICENSE`. Third-party code keeps its own licence, see `THIRD_PARTY_NOTICES.md`.
+Security reports: `SECURITY.md`. Contributions: `CONTRIBUTING.md`.

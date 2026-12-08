@@ -11,6 +11,11 @@ impl U320 {
     pub const ZERO: Self = Self([0; 5]);
     pub const ONE: Self = Self([1, 0, 0, 0, 0]);
 
+    /// From little-endian limbs (the inverse of `limbs`).
+    pub const fn from_limbs(limbs: [u64; 5]) -> Self {
+        Self(limbs)
+    }
+
     pub const fn from_u64(v: u64) -> Self {
         Self([v, 0, 0, 0, 0])
     }
@@ -195,3 +200,18 @@ impl PartialOrd for U320 {
         Some(self.cmp(other))
     }
 }
+impl z0_ledger::snap::Snap for U320 {
+    fn put(&self, out: &mut Vec<u8>) {
+        for v in &self.0 {
+            z0_ledger::snap::Snap::put(v, out);
+        }
+    }
+    fn take(r: &mut z0_ledger::snap::Reader<'_>) -> Option<Self> {
+        let mut a = [0u64; 5];
+        for v in a.iter_mut() {
+            *v = z0_ledger::snap::Snap::take(r)?;
+        }
+        Some(Self(a))
+    }
+}
+

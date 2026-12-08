@@ -56,7 +56,7 @@ use z0_relation::{
     NullifierSecret, OriginKindClaim, OriginRecord, PaymentOutput, RecipientCapability, WalletKeys, NATIVE_ASSET_ID,
 };
 use z0_stake::{
-    check_transport_bond_create_with, check_transport_bond_exit_with, check_transport_unbond, decode_transport_bond_create_input,
+    check_transport_bond_create_bound, check_transport_bond_exit_with, check_transport_unbond, decode_transport_bond_create_input,
     decode_transport_bond_exit_input, decode_transport_unbond_input, denominations_for, encode_private_transport_bond_create,
     encode_private_transport_bond_exit, encode_private_transport_unbond, unbond_leave_epoch, BondCreateStatement, BondCreateWitness,
     BondExitStatement, BondExitWitness, BondNote, BondParameters, ExitOutputWitness, StakeParams, TransportBondCreateContext,
@@ -64,9 +64,6 @@ use z0_stake::{
     ACTIVATION_DELAY_EPOCHS, DENOMINATIONS, EPOCH_BLOCKS, OPEN_TERM_EPOCHS, OPEN_UNLOCK_EPOCH, TERM_MENU_EPOCHS, UNLOCK_LAG_EPOCHS,
 };
 use zeroize::Zeroizing;
-
-/// Epochs from an unbond request to the first epoch its bond can exit.
-pub const UNBOND_EXIT_EPOCHS: u64 = 1 + UNLOCK_LAG_EPOCHS;
 
 use crate::node::{node_info, NodeRpc};
 use crate::scan::{hex64, ExpectedOutput, Note, PendingSpend, ScanState};
@@ -79,7 +76,7 @@ pub const RECOVERY_GAP: u32 = 20;
 pub const DEFAULT_STAKE_FEE: u64 = 0;
 /// What is not final about the proofs this wallet makes (payments and stake transactions).
 /// Shown with every staking and sending command and on the About page, on every network.
-pub const PROOF_NOTICE: &str = "main and test proofs are zero-knowledge, PQ128 (fork-pq128-zk-m5pre), uncompressed until proof compression ships; dev networks with upstream-suites use the 100-bit, non-zero-knowledge set";
+pub const PROOF_NOTICE: &str = "main and test proofs are zero-knowledge, PQ128 (fork-pq128-zk-m5pre-k2-list4) under the list-decoding bound of BCHKS25, not yet refereed, about 117 bits under refereed bounds; dev networks with upstream-suites use the 100-bit, non-zero-knowledge set";
 /// Shown in addition when the node verifies stake transactions natively (dev networks only):
 /// the stake witness itself is published.
 pub const DEV_NATIVE_NOTICE: &str = "dev-native staking: this node publishes the stake witness (NOT private; dev networks only)";
@@ -396,18 +393,36 @@ pub struct BondEntry {
     /// Equivocation evidence slashed this bond (its exit tag is refused forever).
     #[serde(default)]
     pub slashed: bool,
+    /// Equivocation evidence removed this bond from staking; it unstakes and exits as usual.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ejected: bool,
+    /// The chain's unlock lag ([`StakeParams::unlock_lag_epochs`]): 7 epochs on the dev and on
+    /// main, 1 on test.
+    #[serde(default = "default_unlock_lag")]
+    pub unlock_lag_epochs: u64,
+}
+
+fn default_unlock_lag() -> u64 {
+    UNLOCK_LAG_EPOCHS
+}
+
+/// The chain's stake relation parameters as this wallet knows them: the node's epoch length,
+/// the wallet's reward maturity and the chain's note version.
+fn relation_params(wallet: &Wallet, epoch_blocks: u64, note_version: u16) -> StakeParams {
+    StakeParams { epoch_blocks, reward_maturity_blocks: wallet.reward_maturity(), note_version }
 }
 
 impl BondEntry {
-    /// First epoch at which the exit relation accepts the bond (`unlock + 7`). An open-ended
-    /// bond without a mined unbond request has none (`u64::MAX`).
+    /// First epoch at which the exit relation accepts the bond (`unlock` + the unlock lag). An
+    /// open-ended bond without a mined unbond request has none (`u64::MAX`).
     pub fn exit_epoch(&self) -> u64 {
-        self.unlock_epoch.saturating_add(UNLOCK_LAG_EPOCHS)
+        self.unlock_epoch.saturating_add(self.unlock_lag_epochs)
     }
 
     /// An open-ended bond (stake statement v3: term 0). Its `unlock_epoch` is `u64::MAX` until
     /// its unbond request is mined in epoch `E`, then `E + 1` (the first epoch it no longer
-    /// attests), so [`bond_status`] and [`Self::exit_epoch`] (`E + 8`) hold for both kinds.
+    /// attests), so [`bond_status`] and [`Self::exit_epoch`] (`E + 1` + the lag) hold for both
+    /// kinds.
     pub fn is_open(&self) -> bool {
         self.term_epochs == OPEN_TERM_EPOCHS
     }
@@ -460,6 +475,8 @@ pub enum BondStatus {
     Exited,
     /// Forfeited by equivocation evidence.
     Slashed,
+    /// Removed from staking by equivocation evidence; unstake to get the coins back.
+    Ejected,
 }
 
 impl BondStatus {
@@ -473,6 +490,7 @@ impl BondStatus {
             Self::Exiting => "exiting",
             Self::Exited => "exited",
             Self::Slashed => "slashed",
+            Self::Ejected => "ejected (unstake to get the coins back)",
         }
     }
 }
@@ -487,6 +505,8 @@ pub fn bond_status(b: &BondEntry, epoch: u64) -> BondStatus {
         BondStatus::Exiting
     } else if b.registered_height.is_none() {
         BondStatus::Submitted
+    } else if b.ejected && epoch < b.unlock_epoch {
+        BondStatus::Ejected
     } else if epoch < b.activation_epoch {
         BondStatus::PendingActivation
     } else if epoch < b.unlock_epoch {
@@ -527,6 +547,10 @@ pub struct StakingInfo {
     pub open_bonds: bool,
     /// The ended-set root the attestation of `context` names (stake statement v3).
     pub ended_root: Option<[u8; 64]>,
+    /// Epochs from a bond's creation to its activation, and the unlock lag (the dev's and main's
+    /// 2 and 7 when the node does not say).
+    pub activation_epochs: u64,
+    pub unlock_lag_epochs: u64,
 }
 
 fn h32(v: &Value, k: &str) -> Result<[u8; 32], WalletError> {
@@ -573,6 +597,8 @@ pub fn staking_info(rpc: &mut dyn NodeRpc) -> Result<StakingInfo, WalletError> {
         reward_budget,
         dev_native: v.get("verifier").and_then(Value::as_str).is_none_or(|s| s == "dev-native"),
         open_bonds: v.get("open_bonds").and_then(Value::as_bool).unwrap_or(false),
+        activation_epochs: v.get("activation_epochs").and_then(Value::as_u64).unwrap_or(ACTIVATION_DELAY_EPOCHS),
+        unlock_lag_epochs: v.get("unlock_lag_epochs").and_then(Value::as_u64).unwrap_or(UNLOCK_LAG_EPOCHS),
         ended_root: match v.get("attestation_context").and_then(|c| c.get("ended_root")) {
             Some(Value::String(_)) => Some(h64(v.get("attestation_context").expect("present"), "ended_root")?),
             _ => None,
@@ -926,6 +952,13 @@ pub fn create_bond_timed(
         }
     };
     let nullifier = opening.nullifier(&input_nf).map_err(keys_err)?;
+    // The input's owner binding is the one the chain's payment suite proves: SHA3-512 of the key,
+    // or the d2 binding from the wallet's binder.
+    let signer_pk = input_signer.public_key();
+    let input_binding = match wallet.owner_binder() {
+        Some(b) if z0_relation::key_binding(&signer_pk).map_err(keys_err)? != input_cap.owner_key_binding() => b.binding(&signer_pk)?,
+        _ => z0_relation::key_binding(&signer_pk).map_err(keys_err)?,
+    };
     let index = wallet.staking().next_index;
     let root = StakeRoot::from_keys(keys);
     let secrets = root.bond(&chain, index)?;
@@ -933,6 +966,7 @@ pub fn create_bond_timed(
     let slot = prover.map(|p| p.slot.clone()).unwrap_or_default();
 
     let mut attempt = 0u32;
+    let params = relation_params(wallet, eb, info.note_version);
     let (statement, r, reference, creation_epoch, activation, unlock) = loop {
         let (spent, pending) = spent_or_pending(rpc, &[nullifier])?[0];
         if spent || pending {
@@ -976,7 +1010,7 @@ pub fn create_bond_timed(
 
         // Terms: the bond registers in the epoch of the block after the reference height.
         let creation_epoch = (context.parent_height + 1) / eb;
-        let activation = creation_epoch + ACTIVATION_DELAY_EPOCHS;
+        let activation = creation_epoch + params.activation_delay_epochs();
         let unlock = if open { OPEN_UNLOCK_EPOCH } else { activation + term };
         let bond = secrets.note(chain, context.protocol_version, &owner_pk, denomination, activation, unlock)?;
         let statement = BondCreateStatement {
@@ -1015,8 +1049,9 @@ pub fn create_bond_timed(
         let transport = encode_private_transport_bond_create(&statement, &transport_context, &witness, std::slice::from_ref(&input_cap), &[origin]).map_err(|e| err(format!("bond transport: {e:?}")))?;
         let input = decode_transport_bond_create_input(&transport).map_err(|e| err(format!("{e:?}")))?;
         // under the chain's relation parameters (epoch length, reward maturity, note version)
-        let params = z0_stake::StakeParams { epoch_blocks: eb, reward_maturity_blocks: wallet.scan().maturity(), note_version: info.note_version };
-        check_transport_bond_create_with(&input, &transport_context, &params).map_err(|e| err(format!("the bond creation does not pass the relation locally: {e:?}")))?;
+        let owner_binding = |pk: &[u8]| if pk == signer_pk.as_slice() { Ok(input_binding) } else { z0_stake::v1_owner_binding(pk) };
+        check_transport_bond_create_bound(&input, &transport_context, &params, &owner_binding)
+            .map_err(|e| err(format!("the bond creation does not pass the relation locally: {e:?}")))?;
         drop(input);
         let (proof, suite) =
             crate::stake_prover::stake_proof_suite(&sinfo, prover, crate::stake_prover::StakeProgram::Bond, &transport, None, progress, &std::sync::atomic::AtomicBool::new(false))?;
@@ -1060,6 +1095,8 @@ pub fn create_bond_timed(
         exit: None,
         exited_height: None,
         slashed: false,
+        ejected: false,
+        unlock_lag_epochs: params.unlock_lag_epochs(),
     };
     let scan = wallet.scan_mut();
     scan.nullifiers.insert(note.commitment.clone(), hex::encode(nullifier));
@@ -1077,6 +1114,7 @@ pub fn create_bond_timed(
         valid_until_height: ((creation_epoch + 1) * eb).min(reference + 1 + 240),
         created_unix: now_unix(),
         mined_height: None,
+        registration: false,
     });
     let st = wallet.staking_mut();
     st.next_index = index + 1;
@@ -1113,7 +1151,7 @@ pub fn claim_horizon(b: &BondEntry, now_epoch: u64) -> std::ops::Range<u64> {
 /// The wallet's view of the current epoch (its scan tip; the bond's creation epoch at least).
 fn wallet_epoch(wallet: &Wallet, b: &BondEntry) -> u64 {
     // The scan tip in epochs of the wallet's maturity profile (2880 blocks on main, 60 on dev).
-    let eb = crate::ChainTiming::for_maturity(wallet.scan().maturity()).epoch_blocks.max(1);
+    let eb = wallet.chain_timing().epoch_blocks.max(1);
     b.creation_epoch.max(wallet.scan().cursor().map_or(0, |c| c.height) / eb)
 }
 
@@ -1141,7 +1179,7 @@ pub fn top_up_open_bonds(wallet: &mut Wallet, keys: &WalletKeys, path: &Path, no
     let chain = wallet.chain_id();
     let key = keystore_key(wallet)?;
     let ks = read_keystore(path, &key, &chain)?;
-    let bonds: Vec<BondEntry> = wallet.staking().bonds.iter().filter(|b| b.is_open() && !b.slashed && b.exited_height.is_none() && b.unlock_epoch == OPEN_UNLOCK_EPOCH).cloned().collect();
+    let bonds: Vec<BondEntry> = wallet.staking().bonds.iter().filter(|b| b.is_open() && !b.slashed && !b.ejected && b.exited_height.is_none() && b.unlock_epoch == OPEN_UNLOCK_EPOCH).cloned().collect();
     let mut n = 0;
     for b in bonds {
         let held = ks.bonds.iter().find(|h| h.index == b.index).map_or(0, |h| h.claim_capabilities.len() as u64);
@@ -1220,7 +1258,7 @@ pub fn exit_bond_timed(
     let eb = if info.epoch_blocks == 0 { EPOCH_BLOCKS } else { info.epoch_blocks };
     let ninfo = node_info(rpc)?;
     let window = ninfo.payment_window;
-    let params = z0_stake::StakeParams { epoch_blocks: eb, reward_maturity_blocks: wallet.scan().maturity(), note_version: ninfo.note_version };
+    let params = relation_params(wallet, eb, ninfo.note_version);
     let slot = prover.map(|p| p.slot.clone()).unwrap_or_default();
     let mut attempt = 0u32;
     let (statement, proof, suite, reference, output_note, output_commitment, amount) = loop {
@@ -1428,7 +1466,7 @@ pub fn request_unstake(
     refresh_bonds(wallet, rpc)?;
     let selected = unstake_selection(wallet, target)?;
     let eb = if sinfo.epoch_blocks == 0 { EPOCH_BLOCKS } else { sinfo.epoch_blocks };
-    let params = StakeParams { epoch_blocks: eb, reward_maturity_blocks: wallet.scan().maturity(), note_version: z0_relation::TAGGED_NOTE_VERSION };
+    let params = relation_params(wallet, eb, z0_relation::TAGGED_NOTE_VERSION);
     let root = StakeRoot::from_keys(keys);
     let owner = keys.authorization_key();
     let slot = prover.map(|p| p.slot.clone()).unwrap_or_default();
@@ -1506,7 +1544,7 @@ pub fn request_unstake(
             notice(&format!("{why}: building a new witness and proving again"));
         };
         wallet.staking_mut().unbonds.insert(index, UnbondEntry { id: id.clone(), reference_height: reference, request_epoch, created_unix: now_unix(), mined_height: None });
-        let exit_epoch = request_epoch + UNBOND_EXIT_EPOCHS;
+        let exit_epoch = request_epoch + 1 + params.unlock_lag_epochs();
         out.push(UnstakeRequested { index, id, request_epoch, exit_epoch, exit_height: exit_epoch * eb });
     }
     Ok(out)
@@ -1619,6 +1657,14 @@ pub fn plan_stake(amount: u64, menu: &[u64], max_bonds: usize) -> Result<StakePl
 /// The `to` label of the self-payments that prepare the exact notes of queued bonds.
 pub const STAKE_PREP_LABEL: &str = "stake preparation";
 
+/// Whether a preparation of a note of exactly `need` is in flight: its self-payment is not
+/// mined yet, or its note is not deep enough to spend. A mined preparation stays in `pending`
+/// until it is final, which can take long; it no longer blocks the queue.
+pub fn stake_prep_waiting(scan: &ScanState, need: u64) -> bool {
+    scan.pending.iter().any(|p| p.to == STAKE_PREP_LABEL && p.mined_height.is_none())
+        || scan.notes.iter().any(|n| n.amount == need && n.spent_height.is_none() && !scan.is_pending(n) && n.height > scan.spendable_height())
+}
+
 /// Append bonds (atoms each, from [`StakePlan`]) to the wallet's stake queue; the caller saves
 /// the wallet, then runs [`run_stake_queue`] (now, or after a restart).
 pub fn queue_stake(wallet: &mut Wallet, bonds: &[u64]) {
@@ -1632,7 +1678,7 @@ pub fn clear_stake_queue(wallet: &mut Wallet) {
 
 /// Run the stake queue to the end: for each queued bond, a self-payment of exactly
 /// `denomination + fee` when no such note is spendable (proven by `prove_send`, as a merge),
-/// waiting until it is final, then the bond creation ([`create_bond_timed`], `term` only on
+/// waiting until it can be spent, then the bond creation ([`create_bond_timed`], `term` only on
 /// fixed-term chains). Saves through `save` after every step, so a restart resumes without a
 /// double spend or a duplicate bond. Stops with an error (the queue and the bonds made so far
 /// stay) when the balance runs out or the node stalls. Returns the bonds created.
@@ -1670,10 +1716,8 @@ pub fn run_stake_queue(
             made.push(created);
             continue;
         }
-        // A preparation in flight, or its note not final yet: wait.
         let scan = wallet.scan();
-        let preparing = scan.pending.iter().any(|p| p.to == STAKE_PREP_LABEL) || scan.notes.iter().any(|n| n.amount == need && n.spent_height.is_none() && !scan.is_pending(n) && n.height > scan.finalized);
-        if preparing {
+        if stake_prep_waiting(scan, need) {
             let h = scan.cursor().map_or(0, |c| c.height);
             if h != last.0 {
                 last = (h, std::time::Instant::now());
@@ -1690,8 +1734,7 @@ pub fn run_stake_queue(
         let prepared = crate::send::prepare_send(wallet, keys, rpc, &req)?;
         let (proof, suite) = prove_send(&prepared)?;
         drop(guard);
-        let s = crate::send::submit_suite(rpc, &prepared, &proof, suite)?;
-        crate::send::record_pending(wallet, &prepared, &s, now_unix());
+        crate::send::submit_and_record(wallet, rpc, &prepared, &proof, suite, now_unix())?;
         save(wallet)?;
         last = (u64::MAX, std::time::Instant::now());
     }
@@ -1760,7 +1803,8 @@ pub fn refresh_bonds(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<usize
             // Never mined in its epoch: dropped (the input was released by the scanner).
             b.creation = None;
         }
-        b.slashed = registry.slashed.contains(&b.exit_tag);
+        b.slashed = registry.forfeited.contains(&b.exit_tag);
+        b.ejected = !b.slashed && registry.slashed.contains(&b.exit_tag);
         if let Some(out) = b.exit.as_ref().and_then(|e| e.output.clone()) {
             b.exited_height = exited.get(&out).copied();
         }
@@ -1778,13 +1822,15 @@ pub fn refresh_bonds(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<usize
 struct Registry {
     /// commitment -> registering height.
     bonds: BTreeMap<String, u64>,
-    /// (commitment, denomination, activation, unlock, height).
-    list: Vec<(String, u64, u64, u64, u64, u64)>,
+    /// (commitment, denomination, term, creation, activation, unlock, height).
+    list: Vec<(String, u64, u64, u64, u64, u64, u64)>,
     slashed: Vec<String>,
+    /// Slashed tags whose exit is refused (all of them from a node that does not say).
+    forfeited: Vec<String>,
 }
 
 fn get_registry(rpc: &mut dyn NodeRpc) -> Result<Registry, WalletError> {
-    let mut reg = Registry { bonds: BTreeMap::new(), list: Vec::new(), slashed: Vec::new() };
+    let mut reg = Registry { bonds: BTreeMap::new(), list: Vec::new(), slashed: Vec::new(), forfeited: Vec::new() };
     let mut from = 0u64;
     loop {
         let v = rpc.call("getbonds", json!({"from": from, "count": 1000}))?;
@@ -1796,9 +1842,11 @@ fn get_registry(rpc: &mut dyn NodeRpc) -> Result<Registry, WalletError> {
             reg.bonds.insert(c.clone(), h);
             // An open-ended bond (stake statement v3) has no unlock epoch in the registry.
             let unlock = if b.get("open").and_then(Value::as_bool) == Some(true) { OPEN_UNLOCK_EPOCH } else { u(b, "unlock_epoch")? };
-            reg.list.push((c, u(b, "denomination")?, u(b, "term_epochs")?, u(b, "activation_epoch")?, unlock, h));
+            reg.list.push((c, u(b, "denomination")?, u(b, "term_epochs")?, u(b, "creation_epoch")?, u(b, "activation_epoch")?, unlock, h));
         }
-        reg.slashed = rfield(&v, "slashed")?.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let tags = |f: &Value| f.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
+        reg.slashed = tags(rfield(&v, "slashed")?);
+        reg.forfeited = v.get("forfeited").map_or_else(|| reg.slashed.clone(), tags);
         from += list.len() as u64;
         if list.is_empty() || from >= total {
             return Ok(reg);
@@ -1814,6 +1862,7 @@ pub fn recover_bonds(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn NodeR
     let chain = wallet.chain_id();
     let protocol = wallet.protocol_version();
     let registry = get_registry(rpc)?;
+    let lag = staking_info(rpc)?.unlock_lag_epochs;
     let root = StakeRoot::from_keys(keys);
     let owner_pk = keys.authorization_key().public_key();
     let known: Vec<String> = wallet.staking().bonds.iter().map(|b| b.commitment.clone()).collect();
@@ -1822,7 +1871,7 @@ pub fn recover_bonds(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn NodeR
     let mut last_hit: Option<u32> = None;
     while index <= last_hit.map_or(0, |h| h + 1).max(wallet.staking().next_index) + RECOVERY_GAP {
         let secrets = root.bond(&chain, index)?;
-        for (c, d, term, activation, unlock, height) in &registry.list {
+        for (c, d, term, creation, activation, unlock, height) in &registry.list {
             let note = secrets.note(chain, protocol, &owner_pk, *d, *activation, *unlock)?;
             if hex::encode(note.commitment()) != *c {
                 continue;
@@ -1835,7 +1884,7 @@ pub fn recover_bonds(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn NodeR
                 index,
                 denomination: *d,
                 term_epochs: *term,
-                creation_epoch: activation - ACTIVATION_DELAY_EPOCHS,
+                creation_epoch: *creation,
                 activation_epoch: *activation,
                 unlock_epoch: *unlock,
                 commitment: c.clone(),
@@ -1844,7 +1893,10 @@ pub fn recover_bonds(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn NodeR
                 registered_height: Some(*height),
                 exit: None,
                 exited_height: None,
-                slashed: registry.slashed.contains(&hex::encode(secrets.stake.exit_tag(&chain))),
+                slashed: registry.forfeited.contains(&hex::encode(secrets.stake.exit_tag(&chain))),
+                ejected: !registry.forfeited.contains(&hex::encode(secrets.stake.exit_tag(&chain)))
+                    && registry.slashed.contains(&hex::encode(secrets.stake.exit_tag(&chain))),
+                unlock_lag_epochs: lag,
             };
             wallet.staking_mut().bonds.push(entry.clone());
             let form = ClaimForm::of_wallet(wallet, keys)?;
@@ -2141,6 +2193,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_mined_preparation_does_not_wait_for_finality() {
+        let need = 100_001_000;
+        let prep = PendingSpend {
+            id: "aa".into(),
+            inputs: vec!["c1".into()],
+            nullifiers: vec!["n1".into()],
+            outputs: vec!["o1".into(), "o2".into()],
+            amount: need,
+            fee: 0,
+            change: 5,
+            to: STAKE_PREP_LABEL.into(),
+            reference_height: 70,
+            valid_until_height: 130,
+            created_unix: 1,
+            mined_height: None,
+            registration: false,
+        };
+        let note = |height| Note { height, block_id: String::new(), index: 0, role: crate::scan::NoteRole::Payment, amount: need, commitment: "o1".into(), serial: String::new(), blinding: String::new(), opening: None, spent_height: None, key: None };
+        // No final checkpoint: finalized stays 0, the anchor height follows the tip.
+        let mut s = ScanState::default();
+        s.anchor = 80;
+        s.pending.push(prep);
+        assert!(stake_prep_waiting(&s, need), "not mined yet");
+        s.pending[0].mined_height = Some(85);
+        s.notes.push(note(85));
+        assert!(stake_prep_waiting(&s, need), "mined, its note above the anchor height");
+        s.anchor = 95;
+        assert!(!stake_prep_waiting(&s, need), "spendable: the queue goes on while the send waits for finality");
+        assert!(matches!(find_exact_note(&s, need), ExactNote::Found(_)));
+        s.notes[0].spent_height = Some(96);
+        assert!(!stake_prep_waiting(&s, need), "used by the bond; the next bond prepares its own note");
+    }
+
+    #[test]
     fn derivation_is_deterministic_and_separated() {
         let keys = WalletKeys::generate().unwrap();
         let chain = crate::chain_id_for_network("z0-dev");
@@ -2200,11 +2286,13 @@ mod tests {
             unlock_epoch: 39,
             commitment: String::new(),
             exit_tag: String::new(),
+            unlock_lag_epochs: 7,
             creation: None,
             registered_height: None,
             exit: None,
             exited_height: None,
             slashed: false,
+            ejected: false,
         };
         assert_eq!(bond_status(&b, 7), BondStatus::Submitted);
         b.registered_height = Some(10_081);
@@ -2229,11 +2317,13 @@ mod tests {
             unlock_epoch: OPEN_UNLOCK_EPOCH,
             commitment: String::new(),
             exit_tag: String::new(),
+            unlock_lag_epochs: 7,
             creation: None,
             registered_height: Some(10_081),
             exit: None,
             exited_height: None,
             slashed: false,
+            ejected: false,
         };
         assert!(b.is_open());
         assert_eq!(b.note_unlock_epoch(), OPEN_UNLOCK_EPOCH);
@@ -2243,6 +2333,10 @@ mod tests {
         b.unlock_epoch = 43;
         assert_eq!(b.note_unlock_epoch(), OPEN_UNLOCK_EPOCH, "the note keeps its unlock");
         assert_eq!((bond_status(&b, 42), bond_status(&b, 43), bond_status(&b, 49), bond_status(&b, 50)), (BondStatus::Active, BondStatus::Unlocking, BondStatus::Unlocking, BondStatus::Exitable));
+        // Ejected for a double attestation: no longer staking, but it unstakes and exits as usual.
+        b.ejected = true;
+        assert_eq!((bond_status(&b, 42), bond_status(&b, 43), bond_status(&b, 50)), (BondStatus::Ejected, BondStatus::Unlocking, BondStatus::Exitable));
+        b.ejected = false;
         assert_eq!((b.exit_epoch(), b.exit_height(2880), b.exit_height(0)), (50, Some(50 * 2880), Some(50 * EPOCH_BLOCKS)));
         // Claim keys: an open bond's run a horizon ahead, a fixed bond's cover its term.
         b.unlock_epoch = OPEN_UNLOCK_EPOCH;

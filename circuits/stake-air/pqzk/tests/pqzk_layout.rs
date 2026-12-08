@@ -18,7 +18,7 @@ use payment_air::{engine, PARAMS_ID, SC};
 const LOG_STACKED: usize = stake_air::prove::LOG_STACKED;
 const PROGRAMS: [(&str, &str); 5] = [
     ("attest", "attest.bin"),
-    ("attest", "register.bin"),
+    ("register", "register.bin"),
     ("exit", "exit.bin"),
     ("create", "create1.bin"),
     ("create", "create2.bin"),

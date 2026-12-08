@@ -1,6 +1,6 @@
 [package]
 name = "z0-stake"
-description = "Transparent local staking relation v2 checks (bond creation, bond exit, attestation and claim) for z0 research"
+description = "z0 staking relations: native checks of bond creation, bond exit, unbond, attestation and claim"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -26,5 +26,7 @@ z0-stake = { path = ".", features = ["prover-input"] }
 z0-ledger = { path = "../z0-ledger" }
 
 [features]
+# Main with the one-day timing (z0-core `one-day`).
+one-day = ["z0-core/one-day"]
 # Compiles the explicitly private prover fixture encoders. Off by default.
 prover-input = []

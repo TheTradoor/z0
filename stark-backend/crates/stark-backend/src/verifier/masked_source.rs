@@ -235,11 +235,11 @@ pub fn verify_masked_source<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC
         transcript, &expected_vk.inner, &proof.base.public_values,
         &proof.base.batch_constraint_proof, &prepared.trace_id_to_air_id,
         &prepared.n_per_trace, &prepared.omega_skip_pows, &source,
-        pending.point().to_vec(), pending.original_interaction_derivation().claims(), None,
+        pending.point().to_vec(), pending.original_interaction_derivation().claims(), None, None,
     ).map_err(|error| MaskedSourceVerificationError::Native(
         VerifierError::BatchConstraintError(error),
     ))?;
-    verify_pcs_continuation(config, expected_vk, &proof.base, transcript, &prepared, &r, None)
+    verify_pcs_continuation(config, expected_vk, &proof.base, transcript, &prepared, &r, None, None, None, None)
         .map_err(MaskedSourceVerificationError::Native)?;
     Ok(SourceCheckedMasksPending { pending, original_params: config.params().clone() })
 }

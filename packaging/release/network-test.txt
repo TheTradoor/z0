@@ -1,0 +1,19 @@
+z0 test network (z0-test)
+
+Profile: test. Address prefix z0t1. Chain id: the name z0-test, zero padded to 32 bytes.
+The main network's rules, except that mining rewards mature after 2,880 blocks (a day) and
+staking activates and unbonds after one epoch. Coins on the test network have no value.
+Ports: node RPC 19930 (localhost only), P2P 19931, wallet RPC 19940, explorer 19950.
+Seed nodes: seed1.z0.network:9931 and seed2.z0.network:9931.
+
+A test node starts from its own bundle:
+
+  test/genesis.json             written once by `z0d genesis --network test`
+  payment-suites/pa2-test/      the PA2-TEST key package pinned by it
+  stake-suites/sa2-test/        the SA2-TEST key package pinned by it
+
+Copy genesis.json and both key packages (keeping their payment-suites/ and stake-suites/
+folders) into the test node's data directory before the first start, then run
+z0d --network test. examples/test.env holds the matching service settings.
+
+The desktop wallet uses the test network when started with --test.

@@ -32,6 +32,15 @@ pub struct CpuMerkleTree<F, Digest> {
     /// z0 fork: per-query-group salts, row-major `query_stride x salt_width` (empty if the tree
     /// is not hiding). Each row `r` is hashed as `H(row_r || salt[r mod query_stride])`.
     pub(crate) salts: Vec<F>,
+    /// The codeword is not kept: opened rows are recomputed from the committed evaluations.
+    pub(crate) recompute: Option<Recompute>,
+}
+
+/// Low-degree extension parameters of a tree that does not keep its codeword.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Recompute {
+    l_skip: usize,
+    log_blowup: usize,
 }
 
 impl<F, Digest> CpuMerkleTree<F, Digest> {
@@ -60,6 +69,7 @@ impl<F, Digest> CpuMerkleTree<F, Digest> {
             digest_layers,
             rows_per_query,
             salts: Vec::new(),
+            recompute: None,
         }
     }
 
@@ -72,9 +82,17 @@ impl<F, Digest> CpuMerkleTree<F, Digest> {
         self
     }
 
-    /// Returns a reference to the row-major codeword matrix.
+    /// Returns a reference to the row-major codeword matrix (empty if the tree does not keep it).
     pub fn backing_matrix(&self) -> &RowMajorMatrix<F> {
         &self.backing_matrix
+    }
+
+    /// Rows of the committed codeword.
+    pub fn codeword_height(&self) -> usize {
+        match self.recompute {
+            Some(_) => self.query_stride() * self.rows_per_query,
+            None => self.backing_matrix.values.len() / self.backing_matrix.width.max(1),
+        }
     }
 
     /// Returns a reference to the digest layers.
@@ -208,6 +226,153 @@ impl<F: Copy, Digest> CpuMerkleTree<F, Digest> {
         }
         Ok(rows)
     }
+}
+
+impl<F: TwoAdicField + Ord + 'static, Digest> CpuMerkleTree<F, Digest> {
+    /// The opened rows of each query index, in order. A tree without its codeword recomputes
+    /// them from `evals`, the stacked matrix it committed.
+    pub fn opened_rows_of(
+        &self,
+        evals: &ColMajorMatrix<F>,
+        indices: &[usize],
+    ) -> Result<Vec<Vec<Vec<F>>>, StackedPcsError> {
+        let Some(rc) = self.recompute else {
+            return indices.iter().map(|&i| self.get_opened_rows(i)).collect();
+        };
+        let query_stride = self.query_stride();
+        if let Some(&index) = indices.iter().find(|&&i| i >= query_stride) {
+            return Err(StackedPcsError::MerkleTreeOpenedRowsOutOfBounds { index, query_stride });
+        }
+        let blowup = 1 << rc.log_blowup;
+        let width = evals.width();
+        let height = evals.height();
+        let twiddles = DftTwiddles::new(rc.l_skip);
+        let mut out = vec![vec![Vec::with_capacity(width); self.rows_per_query]; indices.len()];
+        // a few columns at a time: only the opened rows of the codeword are kept
+        for cols in evals.values.chunks(height * COEFF_COLS) {
+            let coeffs = coeff_chunk(cols, height, &twiddles);
+            let n = coeffs.width;
+            lde_cosets(&coeffs, rc.log_blowup, |c| indices.iter().any(|&i| i % blowup == c), |c, piece| {
+                for (rows, &i) in out.iter_mut().zip(indices) {
+                    if i % blowup == c {
+                        for (t, row) in rows.iter_mut().enumerate() {
+                            let k = (i + t * query_stride) / blowup;
+                            row.extend_from_slice(&piece.values[k * n..(k + 1) * n]);
+                        }
+                    }
+                }
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// Row-major `height x width` coefficients of the stacked columns (the polynomials the RS
+/// codeword evaluates).
+fn coeff_matrix<F: TwoAdicField>(l_skip: usize, evals: &ColMajorMatrix<F>) -> RowMajorMatrix<F> {
+    let height = evals.height();
+    let width = evals.width();
+    let twiddles = DftTwiddles::new(l_skip);
+    let mut values = F::zero_vec(height * width);
+    for (chunk, cols) in evals.values.chunks(height * COEFF_COLS).enumerate() {
+        let coeffs = coeff_chunk(cols, height, &twiddles);
+        let n = coeffs.width;
+        values.par_chunks_exact_mut(width).zip(coeffs.values.par_chunks_exact(n)).for_each(|(row, c)| {
+            row[chunk * COEFF_COLS..chunk * COEFF_COLS + n].copy_from_slice(c);
+        });
+    }
+    RowMajorMatrix::new(values, width)
+}
+
+const COEFF_COLS: usize = 16;
+
+/// Row-major coefficients of the columns `cols` (column-major, each `height` long).
+fn coeff_chunk<F: TwoAdicField>(cols: &[F], height: usize, twiddles: &DftTwiddles<F>) -> RowMajorMatrix<F> {
+    let coeffs: Vec<Vec<F>> = cols.par_chunks_exact(height).map(|col| eval_to_coeff_cpu(col, twiddles)).collect();
+    let n = coeffs.len();
+    let mut values = F::zero_vec(height * n);
+    values.par_chunks_exact_mut(n).enumerate().for_each(|(i, row)| {
+        for (j, col) in coeffs.iter().enumerate() {
+            row[j] = col[i];
+        }
+    });
+    RowMajorMatrix::new(values, n)
+}
+
+/// Calls `f(c, rows)` for each wanted residue `c` modulo `2^log_blowup`, with `rows[k]` the
+/// codeword row `k * 2^log_blowup + c`: the evaluations of `coeffs` on the coset `w^c H`.
+fn lde_cosets<F: TwoAdicField + Ord + 'static>(
+    coeffs: &RowMajorMatrix<F>,
+    log_blowup: usize,
+    want: impl Fn(usize) -> bool,
+    mut f: impl FnMut(usize, RowMajorMatrix<F>),
+) {
+    use p3_dft::Radix2DitParallel;
+    use p3_matrix::Matrix as _;
+    let height = coeffs.values.len() / coeffs.width;
+    let omega = F::two_adic_generator(log2_strict_usize(height) + log_blowup);
+    let dft = Radix2DitParallel::<F>::default();
+    for c in (0..1usize << log_blowup).filter(|&c| want(c)) {
+        let piece = dft.coset_dft_batch(coeffs.clone(), omega.exp_u64(c as u64)).to_row_major_matrix();
+        f(c, piece);
+    }
+}
+
+/// [`rs_encode_and_merkle_cpu`] without keeping the codeword: the codeword is built one coset
+/// at a time and its rows are hashed and dropped; [`CpuMerkleTree::opened_rows_of`] recomputes
+/// the opened rows. Same tree and salts. Only the PQ inner hasher has this path.
+#[instrument(name = "rs_commit_lean", skip_all)]
+pub(crate) fn rs_commit_lean<F, H>(
+    hasher: &H,
+    l_skip: usize,
+    log_blowup: usize,
+    eval_matrix: &ColMajorMatrix<F>,
+    rows_per_query: usize,
+    salt_elems: usize,
+) -> Result<CpuMerkleTree<F, H::Digest>, StackedPcsError>
+where
+    F: TwoAdicField + Ord + 'static + p3_field::PrimeField64,
+    H: MerkleHasher<F = F>,
+{
+    #[cfg(feature = "pq128")]
+    if crate::p24::is_p24::<H>() && eval_matrix.height() >= rows_per_query {
+        // SAFETY: H = P24MerkleHasher, so F = BabyBear and H::Digest = [BabyBear; 16].
+        let h = unsafe { &*(hasher as *const H).cast::<openvm_stark_backend::hasher_p24::P24MerkleHasher>() };
+        crate::p24::check_matches_scalar(h);
+        let height = eval_matrix.height();
+        let width = eval_matrix.width();
+        let blowup = 1usize << log_blowup;
+        let query_stride = (height << log_blowup) / rows_per_query;
+        let (salts, salt_width) = sample_group_salts::<F, F>(query_stride, salt_elems)?;
+        let bb_salts: &[BabyBear] =
+            unsafe { std::slice::from_raw_parts(salts.as_ptr().cast::<BabyBear>(), salts.len()) };
+        let coeffs = coeff_matrix(l_skip, eval_matrix);
+        let mut leaves = vec![[<BabyBear as p3_field::PrimeCharacteristicRing>::ZERO; 16]; query_stride];
+        lde_cosets(&coeffs, log_blowup, |_| true, |c, piece| {
+            let vals: &[BabyBear] = unsafe {
+                std::slice::from_raw_parts(piece.values.as_ptr().cast::<BabyBear>(), piece.values.len())
+            };
+            let rows = crate::p24::hash_rows_packed_p24(vals, width, height, height, bb_salts, salt_width, |k| {
+                (k * blowup + c) % query_stride
+            });
+            drop(piece);
+            for (g, d) in crate::p24::group_digests_p24(rows, rows_per_query).into_iter().enumerate() {
+                leaves[g * blowup + c] = d;
+            }
+        });
+        drop(coeffs);
+        let layers = crate::p24::upper_layers_p24(leaves)
+            .into_iter()
+            .map(|l| unsafe { reinterpret_vec(l) })
+            .collect();
+        let mut tree = unsafe {
+            CpuMerkleTree::from_raw_parts(RowMajorMatrix::new(Vec::new(), width), layers, rows_per_query)
+                .with_salts(salts)
+        };
+        tree.recompute = Some(Recompute { l_skip, log_blowup });
+        return Ok(tree);
+    }
+    rs_encode_and_merkle_cpu(hasher, l_skip, log_blowup, eval_matrix, rows_per_query, salt_elems)
 }
 
 /// Reinterpret a `Vec<A>` as `Vec<B>` when both types have identical layout.
@@ -479,7 +644,7 @@ where
                     num_leaves,
                     bb_salts,
                     salt_width,
-                    query_stride,
+                    |r| r % query_stride,
                 );
                 return unsafe { reinterpret_vec(d) };
             }

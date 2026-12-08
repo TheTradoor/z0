@@ -17,6 +17,7 @@ pub mod addr;
 pub mod history;
 pub mod html;
 pub mod model;
+pub mod pools;
 
 use std::sync::{Arc, Mutex};
 
@@ -38,6 +39,8 @@ pub struct Explorer {
     node: NodeFactory,
     pub(crate) history: Mutex<History>,
     clock: Clock,
+    pub(crate) pool_share: Option<pools::Config>,
+    pub(crate) pool_cache: Mutex<pools::Cache>,
 }
 
 /// One documented API endpoint (the API page and `/api/docs` are generated from this list).
@@ -94,6 +97,8 @@ pub const API_DOCS: &[ApiDoc] = &[
     ApiDoc { group: "Supply", path: "/api/burns", summary: "z0d getburns: every burn, newest first (`kind` is `output` for a payment to the burn address, `registration` for the burn of an address registration), with the totals of both kinds and the burn address.", params: &[("from", "burns to skip; default 0"), ("count", "burns to return; default 100, at most 1000")], example: Example::Fixed("/api/burns?count=2") },
     ApiDoc { group: "Treasury", path: "/api/page/treasury", summary: "Parent-chain treasury scripts and addresses from the registry, burned supply and fees, the burn list, the revenue feed placeholder.", params: &[], example: Example::Fixed("/api/page/treasury") },
     ApiDoc { group: "Treasury", path: "/api/registry", summary: "z0d getregistry: the registry key set, treasuries and anchor chains in force, scheduled changes with blocks left, change history.", params: &[], example: Example::Fixed("/api/registry") },
+    ApiDoc { group: "Pool share", path: "/api/page/pools", summary: "The pools of the explorer's pool-share.json: blocks this week, treasury revenue per parent coin, the share due and the payouts so far.", params: &[], example: Example::Fixed("/api/page/pools") },
+    ApiDoc { group: "Pool share", path: "/api/page/pool/<address>", summary: "One listed pool by its payout address: weekly totals with payouts and their transactions, then its blocks with parent coin, parent hash, status (matured, waiting or orphaned, from the status file of scripts/pool-share.sh), treasury amount and share. The pool page links it as its download.", params: &[], example: Example::None },
     ApiDoc { group: "Network", path: "/api/page/network", summary: "Network, profile, chain id, rules of the profile, payment and stake proof suites with activation heights.", params: &[], example: Example::Fixed("/api/page/network") },
     ApiDoc { group: "Network", path: "/api/suites", summary: "z0d getpaymentsuites and getstakesuites.", params: &[], example: Example::Fixed("/api/suites") },
     ApiDoc { group: "Network", path: "/api/history", summary: "The explorer's history store: recent block lines (`h` height, `t` time, `f` algorithm, `p` payments, `s` stake transactions, `z` size, `fee`, `tg` target, `pids` payment ids) and snapshots.", params: &[("blocks", "newest block lines and snapshots to return; default 200, at most 5000")], example: Example::Fixed("/api/history?blocks=2") },
@@ -164,12 +169,18 @@ impl Explorer {
 
     pub fn with_history(node: NodeFactory, history: History) -> Self {
         let clock: Clock = Arc::new(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
-        Self { node, history: Mutex::new(history), clock }
+        Self { node, history: Mutex::new(history), clock, pool_share: None, pool_cache: Mutex::new(pools::Cache::default()) }
     }
 
     /// Replace the clock (tests render pages at a fixed time).
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// List the pools of a `pool-share.json` on the pool share pages.
+    pub fn with_pool_share(mut self, config: pools::Config) -> Self {
+        self.pool_share = Some(config);
         self
     }
 
@@ -209,6 +220,8 @@ impl Explorer {
             ["staking"] => page(self.page_staking(), html::render_staking),
             ["supply"] => page(self.page_supply(), html::render_supply),
             ["treasury"] => page(self.page_treasury(), html::render_treasury),
+            ["pools"] => page(self.page_pools(), html::render_pools),
+            ["pool", key] => page(self.page_pool(&decode_component(key)), html::render_pool),
             ["network"] => page(self.page_network(), html::render_network),
             ["api"] => Reply::Html(200, html::render_api(&self.page_api())),
             ["classic"] => Reply::Html(200, INDEX_HTML.to_string()),
@@ -334,6 +347,8 @@ impl Explorer {
             ["api", "page", "supply"] => self.page_supply(),
             ["api", "page", "treasury"] => self.page_treasury(),
             ["api", "page", "network"] => self.page_network(),
+            ["api", "page", "pools"] => self.page_pools(),
+            ["api", "page", "pool", key] => self.page_pool(&decode_component(key)),
             ["api", "bonds"] => self.call("getbonds", json!({"from": num(query, "from"), "count": num(query, "count").unwrap_or(1000)})),
             ["api", "finality"] => self.call("getfinality", json!({})),
             ["api", "checkpoint"] => self.call("getcheckpoint", json!({"slot": num(query, "slot")})),
@@ -424,6 +439,7 @@ pub fn serve(explorer: Arc<Explorer>, addr: &str) -> std::io::Result<()> {
     let follower = explorer.clone();
     std::thread::spawn(move || loop {
         // Catch up in batches, then poll. A node that is down is retried quietly.
+        let _ = follower.pool_sync();
         match follower.sync() {
             Ok(n) if n as u64 >= model::SYNC_BATCH_BLOCKS => continue,
             _ => std::thread::sleep(std::time::Duration::from_secs(SYNC_SECONDS)),

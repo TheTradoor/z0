@@ -61,17 +61,7 @@ impl RegistryRules {
 
     fn apply(&self, r: &mut Registry<'_>, u: &UpdateRecord) -> Result<(), String> {
         match u.kind {
-            ActionKind::SetTreasury => {
-                let (target, bytes) = decode_set_treasury(&u.payload).ok_or("set treasury: bad payload")?;
-                match target {
-                    TreasuryTarget::Sha256d => r.treasury.to_mut().sha256d_script = bytes,
-                    TreasuryTarget::Quantus => r.treasury.to_mut().quantus_rewards_preimage = bytes.try_into().map_err(|_| "set treasury: preimage is 32 bytes")?,
-                    TreasuryTarget::Anchor(id) => {
-                        let a = r.anchoring.as_mut().ok_or("set treasury: no anchor registry")?.to_mut();
-                        a.chains.iter_mut().find(|c| c.id == id).ok_or("set treasury: unknown chain")?.treasury.script = bytes;
-                    }
-                }
-            }
+            ActionKind::SetTreasury => return Err(TREASURY_FIXED.into()),
             ActionKind::AddChain => {
                 let codec = self.codec.as_ref().ok_or("add chain: this network reads no chain specs")?;
                 let mut chain = codec.decode(&u.payload)?;
@@ -100,6 +90,9 @@ impl RegistryRules {
         Ok(())
     }
 }
+
+/// Treasury scripts are fixed at genesis: only a hard fork changes them.
+pub const TREASURY_FIXED: &str = "set treasury: treasury addresses change only by a hard fork";
 
 impl GovernancePolicy for RegistryRules {
     /// The update must apply to the registry of the earlier uncancelled updates (all of them,

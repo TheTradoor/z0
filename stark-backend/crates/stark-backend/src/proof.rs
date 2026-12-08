@@ -125,14 +125,11 @@ pub struct BatchConstraintProof<SC: StarkProtocolConfig> {
     pub sumcheck_round_polys: Vec<Vec<SC::EF>>,
 
     /// Per AIR **in sorted AIR order**, per AIR part, per column index in that part, openings for
-    /// the prismalinear column polynomial and (optionally) its rotational convolution. All column
-    /// openings are stored in a flat way, so only column openings or them interleaved with
-    /// rotations.
-    /// For example, if the rotated claims are included for a trace part, then the corresponding
-    /// list of openings will look like [col_1, rot_1, col_2, rot_2, ...], and should be treated
-    /// as "the i-th column's plain and rotated claims are (col_i, rot_i)".
-    /// Otherwise, it will look like [col_1, col_2, col_3, ...], and should be treated as "the
-    /// i-th column's plain and rotated claims are (col_i, 0)".
+    /// the prismalinear column polynomial and (optionally) its rotational convolution, flat.
+    /// A column read on the next row by a constraint or interaction of its AIR
+    /// ([`StarkVerifyingKey::rot_columns`](crate::keygen::types::StarkVerifyingKey::rot_columns))
+    /// has `[col_i, rot_i]`; any other column has `[col_i]` and its rotated claim is 0 and carries
+    /// no weight in the stacked reduction.
     /// The trace parts are ordered: [CommonMain (part 0), Preprocessed (if any), Cached(0),
     /// Cached(1), ...]
     pub column_openings: Vec<Vec<Vec<SC::EF>>>,
@@ -147,6 +144,17 @@ pub fn column_openings_by_rot<'a, EF: PrimeCharacteristicRing + Copy + 'a>(
     } else {
         Box::new(openings.iter().map(|&claim| (claim, EF::ZERO)))
     }
+}
+
+/// The (plain, rotated) claims of one opening part sent with rotations only where read: column `j`
+/// has `[col_j, rot_j]` when `rot[j]`, else `[col_j]` and the rotated claim is zero. `None` when
+/// the length is not the one `rot` gives.
+pub fn column_openings_by_rot_cols<EF: PrimeCharacteristicRing + Copy>(openings: &[EF], rot: &[bool]) -> Option<Vec<(EF, EF)>> {
+    if openings.len() != rot.len() + rot.iter().filter(|&&r| r).count() {
+        return None;
+    }
+    let mut it = openings.iter().copied();
+    Some(rot.iter().map(|&r| (it.next().unwrap(), if r { it.next().unwrap() } else { EF::ZERO })).collect())
 }
 
 #[derive(Derivative, Serialize, Deserialize)]
@@ -251,11 +259,21 @@ pub const PROOF_WIRE_VERSION: u32 = CODEC_VERSION;
 #[cfg(feature = "compact-proof")]
 pub const PROOF_WIRE_VERSION: u32 = CODEC_VERSION | 0x0100_0000;
 
+// The encoding flags of the version word are bits the codec version leaves clear.
+const _: () = assert!(
+    CODEC_VERSION
+        & (0x0100_0000
+            | crate::codec::WIRE_FLAG_PACKED31
+            | crate::pruned_paths::WIRE_FLAG_PRUNED_PATHS
+            | crate::pruned_paths::WIRE_REVISION_MASK)
+        == 0
+);
+
 impl<SC: EncodableConfig> Encode for Proof<SC> {
     fn encode<W: Write>(&self, writer: &mut W) -> Result<()> {
         // We explicitly implement Encode for Proof to add CODEC_VERSION
         // (z0 fork: the wire version, see `PROOF_WIRE_VERSION`).
-        PROOF_WIRE_VERSION.encode(writer)?;
+        (PROOF_WIRE_VERSION | SC::ENCODE_WIRE_FLAGS).encode(writer)?;
         SC::encode_digest(&self.common_main_commit, writer)?;
 
         // We encode trace_vdata by encoding the number of AIRs, encoding a bitmap of

@@ -14,7 +14,7 @@ use crate::{
     calculate_n_logup,
     keygen::types::MultiStarkVerifyingKey0,
     poly_common::{eval_eq_mle, eval_eq_sharp_uni, eval_eq_uni, UnivariatePoly},
-    proof::{column_openings_by_rot, BatchConstraintProof, GkrProof},
+    proof::{column_openings_by_rot_cols, BatchConstraintProof, GkrProof},
     verifier::{
         evaluator::VerifierConstraintEvaluator,
         fractional_sumcheck_gkr::{verify_gkr, GkrVerificationError},
@@ -51,6 +51,20 @@ pub enum BatchConstraintError<EF: core::fmt::Debug + core::fmt::Display + Partia
     #[cfg(feature = "zk")]
     #[error("zk: {0}")]
     Zk(String),
+
+    /// z0 fork: the verifier could not compute the preprocessed column openings.
+    #[error("preprocessed openings: {0}")]
+    Prep(String),
+}
+
+/// z0 fork: column openings of the preprocessed traces that the verifier computes itself.
+/// `fill` gets the batch point `rs`, the AIR and `n` of every present trace, and the column
+/// openings of the proof, and writes part 1 of every trace with a preprocessed trace. The result
+/// is kept in `filled` for the stacked reduction.
+pub struct PrepFill<'a, EF> {
+    #[allow(clippy::type_complexity)]
+    pub fill: &'a mut dyn FnMut(&[EF], &[usize], &[isize], &mut [Vec<Vec<EF>>]) -> Result<(), String>,
+    pub filled: Option<Vec<Vec<Vec<EF>>>>,
 }
 
 /// `public_values` should be in vkey (air_idx) order, including non-present AIRs.
@@ -68,7 +82,7 @@ pub fn verify_zerocheck_and_logup<SC: StarkProtocolConfig, TS: FiatShamirTranscr
 ) -> Result<Vec<SC::EF>, BatchConstraintError<SC::EF>> {
     verify_zerocheck_and_logup_with::<SC, TS>(
         transcript, mvk, public_values, gkr_proof, batch_proof, trace_id_to_air_id,
-        n_per_trace, omega_skip_pows, None,
+        n_per_trace, omega_skip_pows, None, None,
     )
 }
 
@@ -87,6 +101,7 @@ pub(crate) fn verify_zerocheck_and_logup_with<SC: StarkProtocolConfig, TS: FiatS
     n_per_trace: &[isize],
     omega_skip_pows: &[SC::F],
     mut zk: Option<&mut ZkV<'_, SC>>,
+    prep: Option<&mut PrepFill<'_, SC::EF>>,
 ) -> Result<Vec<SC::EF>, BatchConstraintError<SC::EF>> {
     let source = begin_logup_source::<SC, TS>(
         transcript, mvk, gkr_proof.logup_pow_witness, trace_id_to_air_id, n_per_trace,
@@ -128,7 +143,7 @@ pub(crate) fn verify_zerocheck_and_logup_with<SC: StarkProtocolConfig, TS: FiatS
 
     verify_source_batch_at_point::<SC, TS>(
         transcript, mvk, public_values, batch_proof, trace_id_to_air_id,
-        n_per_trace, omega_skip_pows, &source, xi, [p_xi_claim, q_xi_claim], zk,
+        n_per_trace, omega_skip_pows, &source, xi, [p_xi_claim, q_xi_claim], zk, prep,
     )
 }
 
@@ -275,6 +290,7 @@ pub(crate) fn verify_source_batch_at_point<SC: StarkProtocolConfig, TS: FiatSham
     mut xi: Vec<SC::EF>,
     claims: [SC::EF; 2],
     mut zk: Option<&mut ZkV<'_, SC>>,
+    prep: Option<&mut PrepFill<'_, SC::EF>>,
 ) -> Result<Vec<SC::EF>, BatchConstraintError<SC::EF>> {
     let l_skip = mvk.params.l_skip;
     let alpha_logup = source.alpha_logup;
@@ -407,6 +423,15 @@ pub(crate) fn verify_source_batch_at_point<SC: StarkProtocolConfig, TS: FiatSham
         rs.push(r);
     }
 
+    let column_openings = match prep {
+        Some(prep) => {
+            let mut openings = column_openings.clone();
+            (prep.fill)(&rs, trace_id_to_air_id, n_per_trace, &mut openings).map_err(BatchConstraintError::Prep)?;
+            &*prep.filled.insert(openings)
+        }
+        None => column_openings,
+    };
+
     // 7. Compute the same original block weights in present-trace order.
     let interaction_counts = trace_id_to_air_id.iter()
         .map(|&air_idx| mvk.per_air[air_idx].symbolic_constraints.interactions.len())
@@ -423,49 +448,44 @@ pub(crate) fn verify_source_batch_at_point<SC: StarkProtocolConfig, TS: FiatSham
     // 9. Compute the interaction/constraint evals and their hash
     let mut interactions_evals = Vec::new(); // len = 2 * num_traces
     let mut constraints_evals = Vec::new(); // len = num_traces
-    let need_rot_per_trace = trace_id_to_air_id
+    // Per trace, per part, per column: (plain, rotated) claims; a rotation nothing reads is not
+    // sent and is zero. Proof shape asserts the lengths.
+    let claims_per_trace = column_openings
         .iter()
-        .map(|&air_idx| mvk.per_air[air_idx].params.need_rot)
+        .zip(trace_id_to_air_id)
+        .map(|(parts, &air_idx)| {
+            zip(parts, mvk.per_air[air_idx].rot_columns())
+                .map(|(part, rot)| column_openings_by_rot_cols(part, &rot).expect("proof shape"))
+                .collect_vec()
+        })
         .collect_vec();
 
     // Observe common main openings first, and then preprocessed/cached
-    // Proof shape asserts that:
-    // - column_openings.len() == num_traces
-    // - air_openings.len() == vk.num_parts() > 0
-    for (trace_idx, air_openings) in column_openings.iter().enumerate() {
-        let need_rot = need_rot_per_trace[trace_idx];
-        // Proof shape asserts that air_openings[0].len() == width.common_main * (needs_rot ? 2 : 1)
-        for (claim, claim_rot) in column_openings_by_rot(&air_openings[0], need_rot) {
+    for parts in &claims_per_trace {
+        for &(claim, claim_rot) in &parts[0] {
             transcript.observe_ext(claim);
             transcript.observe_ext(claim_rot);
         }
     }
 
-    for (trace_idx, air_openings) in column_openings.iter().enumerate() {
+    for (trace_idx, parts) in claims_per_trace.iter().enumerate() {
         let air_idx = trace_id_to_air_id[trace_idx];
         let vk = &mvk.per_air[air_idx];
         let n = n_per_trace[trace_idx];
         let n_lift = n.max(0) as usize;
-        let need_rot = need_rot_per_trace[trace_idx];
 
-        // claim lengths are checked in proof shape
-        for claims in air_openings.iter().skip(1) {
-            // Proof shape asserts that claims.len() is always multiple of (needs_rot ? 2 : 1)
-            for (claim, claim_rot) in column_openings_by_rot(claims, need_rot) {
+        for claims in parts.iter().skip(1) {
+            for &(claim, claim_rot) in claims {
                 transcript.observe_ext(claim);
                 transcript.observe_ext(claim_rot);
             }
         }
 
         let has_preprocessed = vk.preprocessed_data.is_some();
-        let common_main = column_openings_by_rot(&air_openings[0], need_rot).collect::<Vec<_>>();
-        let preprocessed = has_preprocessed
-            .then(|| column_openings_by_rot(&air_openings[1], need_rot).collect::<Vec<_>>());
+        let common_main = parts[0].clone();
+        let preprocessed = has_preprocessed.then(|| parts[1].clone());
         let cached_idx = 1 + has_preprocessed as usize;
-        let mut partitioned_main: Vec<_> = air_openings[cached_idx..]
-            .iter()
-            .map(|opening| column_openings_by_rot(opening, need_rot).collect::<Vec<_>>())
-            .collect();
+        let mut partitioned_main: Vec<_> = parts[cached_idx..].to_vec();
         partitioned_main.push(common_main);
         let part_main_slices = partitioned_main
             .iter()

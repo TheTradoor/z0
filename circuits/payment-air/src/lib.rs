@@ -1,4 +1,4 @@
-//! z0 relation v2 prototype (milestone M7): dedicated AIRs on openvm-stark-backend v2.1.0.
+//! z0 payment circuits (relation v2): dedicated AIRs on openvm-stark-backend v2.1.0.
 //!
 //! Components: Keccak-f[1600] (OpenVM's p3-keccak-air wrapper), the generic Keccak sponge
 //! (SHA3-512, SHA3-256, SHAKE128, SHAKE256 with multi-block squeeze), the byte/assembler bus
@@ -21,12 +21,15 @@ pub mod mldsa_v1key;
 pub mod ntt;
 pub mod p2commit;
 pub mod payment;
+#[cfg(feature = "pqzk")]
+pub mod prep_cache;
 pub mod program;
 pub mod programs;
 pub mod prover;
 pub mod sponge;
 pub mod suite;
 pub mod verifier;
+pub mod wire;
 
 use eyre::eyre;
 use openvm_stark_backend::{
@@ -75,20 +78,25 @@ mod config {
 
 #[cfg(feature = "pqzk")]
 mod config {
-    use openvm_stark_sdk::config::pq::{pq_app_params, Pq128InnerConfig, PqCpuEngine};
+    use openvm_stark_sdk::config::pq::{pq_app_params_fold2_list, Pq128InnerConfig, PqCpuEngine, PQ_LIST_M};
 
     pub type SC = Pq128InnerConfig;
     pub type Engine = PqCpuEngine<SC>;
     /// The challenge (extension) field, BabyBear^10.
     pub type EF = openvm_stark_sdk::config::pq::Ef10;
     /// Proof parameter set id: the fork at 5b28f50 (`zk` = pq128 + hiding Merkle + masking, plus
-    /// `shared-preprocessed` and `compact-proof`), M-QROM 128 app preset. `-m5pre`: the M5 engine
-    /// format before `coset-as-leaf`; with it the id becomes `fork-pq128-zk-m5` (new keys).
-    pub const PARAMS_ID: &str = "fork-pq128-zk-m5pre";
+    /// `shared-preprocessed` and `compact-proof`), M-QROM 128 app preset with WHIR folding factor
+    /// 2 (`-k2`), every WHIR round in the list-decoding regime at multiplicity 4 (`-list4`).
+    /// `-m5pre`: the M5 engine format before `coset-as-leaf`.
+    pub const PARAMS_ID: &str = "fork-pq128-zk-m5pre-k2-list4";
 
-    /// The fork's M-QROM 128 app preset (BabyBear^10, zero grinding), checked by its PQ estimator.
+    /// The fork's M-QROM 128 app preset with folding factor 2 and WHIR queries up to the Johnson
+    /// radius at multiplicity 4 (BabyBear^10, rate 1/4, final polynomial 2^10, zero grinding),
+    /// checked by its PQ estimator. The estimator's 128 bits rest on the O(n) bound for mutual
+    /// correlated agreement of BCHKS25, which is not refereed; with the refereed O(n^2) bound the
+    /// same queries give about 118 bits.
     pub fn params(log_stacked_height: usize) -> openvm_stark_backend::SystemParams {
-        pq_app_params(log_stacked_height).expect("the pq128 app preset meets its target")
+        pq_app_params_fold2_list(log_stacked_height, PQ_LIST_M).expect("the pq128 app preset meets its target")
     }
 
     /// Peak GPU memory model (bytes): base + per input + per output. Measured on the RTX 4050

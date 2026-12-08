@@ -25,25 +25,26 @@
 use std::sync::Arc;
 
 use openvm_circuit_primitives::var_range::VariableRangeCheckerChip;
-use openvm_stark_backend::proof::Proof;
+use openvm_stark_backend::{proof::Proof, AirRef};
 use payment_air::{
     aes_air::{build_gcm_airs, register_gcm_lookups, GcmSpec},
     checks::opening,
+    kem::Encaps,
     kem_air::{add_kem_hashes, build_kem_airs, KemObjs, KemOut},
     merkle::DIG,
     mldsa::{D2Key, PK_BYTES, SIG_BYTES},
     mldsa_air::{add_mldsa_program, build_mldsa_airs, MldsaIn, MldsaNative, MldsaObjs, NTT_OUT, SIGNATURE_CONTEXT},
     mldsa_v1key::{add_v1_key_program, build_v1_key_airs, V1KeyObjs},
     ntt::{ntt_air, range_bus, ModParams, Q_DSA, Q_KEM},
-    program::{build, evaluate, frame_len, ObjId, Program, Seg, Witness},
+    program::{build, evaluate, frame_len, Native, ObjId, Program, Seg, Witness},
     programs::{MERKLE_LEAF_DOMAIN, MERKLE_NODE_DOMAIN},
     sponge::{RATE_SHA3_512, SHA3_DOMAIN},
-    verifier::{ExpectedStatement, ShapeVerifier, VerifyError},
+    verifier::{zero_witness, ExpectedStatement, ShapeVerifier, VerifyError},
     F, SC,
 };
 use z0_core::Amount;
 use z0_relation::{NoteOpening, NoteParameters, NotePolicy, RecipientCapability, NATIVE_ASSET_ID};
-use z0_stake::{BondExitStatement, TransportBondExitContext, StakeParams, UNLOCK_LAG_EPOCHS};
+use z0_stake::{BondExitStatement, TransportBondExitContext, StakeParams};
 
 use crate::create::{commitment_domain, NOTE_V2, NOTE_V3};
 use crate::{
@@ -198,7 +199,7 @@ pub fn public_exit_with(statement_bytes: &[u8], ctx: &TransportBondExitContext, 
     let max_unlock = if params.open_bonds() {
         u64::MAX
     } else {
-        st.exit_epoch.checked_sub(UNLOCK_LAG_EPOCHS).ok_or("exit before any unlock")?
+        st.exit_epoch.checked_sub(params.unlock_lag_epochs()).ok_or("exit before any unlock")?
     };
     let env = &st.output.envelope;
     if env.kem_ciphertext.len() != EK || env.ciphertext.len() != envelope_ct(params.note_version) {
@@ -510,7 +511,22 @@ pub fn build_exit_with(f: &ExitFields, expected: &TransportBondExitContext, para
     let aad = resolve_segs(&ids.out.gcm.aad, &nat0.vals);
     w.bytes.insert(ids.out.gcm.ct_obj, payment_air::aes::gcm_encrypt(&kdf, &pubs.nonce, &aad, &out_opening));
     let nv = evaluate(&p, &w);
-    let built = build(&p, &nv);
+    Ok(assemble(p, ids, &nv, &key, &nat, &en, &f.m))
+}
+
+/// The AIRs of the exit program for outputs of `note_version` without a witness, in key order;
+/// a verifier rebuilds the preprocessed commitment of the key from them.
+pub fn setup_airs(note_version: u16) -> Result<Vec<AirRef<SC>>, String> {
+    let (p, ids) = exit_program_v(note_version);
+    let nv = evaluate(&p, &zero_witness(&p));
+    let key = D2Key::from_pk(&[0; PK_BYTES]);
+    let nat = MldsaNative::new(&key.a_hat, &key.t1_2d_hat, &[0; SIG_BYTES]);
+    let en = payment_air::kem::encaps(&[0; EK], &[0; 32]).ok_or("ML-KEM sampling exceeded the fixed stream")?;
+    Ok(assemble(p, ids, &nv, &key, &nat, &en, &[0; 32]).airs)
+}
+
+fn assemble(p: Program, ids: ExitIds, nv: &Native, key: &D2Key, nat: &MldsaNative, en: &Encaps, m: &[u8; 32]) -> BuiltStake<ExitIds> {
+    let built = build(&p, nv);
     let n_program_airs = built.airs.len();
     let tally = built.byte_tally.clone();
     let mult = move |o: u32, off: usize| *tally.get(&(o, off)).unwrap_or(&0);
@@ -520,12 +536,12 @@ pub fn build_exit_with(f: &ExitFields, expected: &TransportBondExitContext, para
     airs.extend(a);
     traces.extend(t);
     let stream = nv.vals[ids.dsa.stream as usize].clone();
-    let din = MldsaIn { u: 0, objs: &ids.dsa, nat: &nat, a_hat: &key.a_hat, t1_2d_hat: &key.t1_2d_hat, stream: &stream };
+    let din = MldsaIn { u: 0, objs: &ids.dsa, nat, a_hat: &key.a_hat, t1_2d_hat: &key.t1_2d_hat, stream: &stream };
     let (a, t, trs) = build_mldsa_airs(&[din], &mult, &rc, NTT_OUT);
     airs.extend(a);
     traces.extend(t);
     dsa_trs.extend(trs);
-    let kouts = [KemOut { o: 0, objs: &ids.out.kem, en: &en, m: &f.m }];
+    let kouts = [KemOut { o: 0, objs: &ids.out.kem, en, m }];
     let (a, t, kem_trs) = build_kem_airs(&kouts, &mult, &rc);
     airs.extend(a);
     traces.extend(t);
@@ -543,7 +559,7 @@ pub fn build_exit_with(f: &ExitFields, expected: &TransportBondExitContext, para
     traces.push((nt, vec![]));
     traces.push((rc.generate_trace::<F>(), vec![]));
     airs.push(Arc::new(rc.air));
-    Ok(BuiltStake { program: p, ids, airs, traces, n_program_airs })
+    BuiltStake { program: p, ids, airs, traces, n_program_airs }
 }
 
 pub struct ExitVerifier {
@@ -557,14 +573,26 @@ impl ExitVerifier {
     pub fn new(engine: payment_air::Engine, setup: &BuiltStake<ExitIds>) -> Self {
         let extra = setup.airs[setup.n_program_airs..].to_vec();
         let params = StakeParams::DEV.with_note_version(setup.ids.note_version);
-        Self { inner: ShapeVerifier::new(engine, setup.program.clone(), extra), ids: setup.ids.clone(), params }
+        let inner = ShapeVerifier::new(engine, setup.program.clone(), extra)
+            .with_prep(&setup.airs)
+            .expect("the setup build's preprocessed commitment is its key's");
+        Self { inner, ids: setup.ids.clone(), params }
     }
 
     pub fn verify(&self, proof: &Proof<SC>, statement_bytes: &[u8], ctx: &TransportBondExitContext) -> Result<(), VerifyError> {
+        self.inner.verify(proof, &self.expected(statement_bytes, ctx)?)
+    }
+
+    /// [`Self::verify`] for proof bytes off the wire.
+    pub fn verify_bytes(&self, proof: &[u8], statement_bytes: &[u8], ctx: &TransportBondExitContext) -> Result<(), VerifyError> {
+        self.inner.verify_bytes(proof, &self.expected(statement_bytes, ctx)?)
+    }
+
+    fn expected(&self, statement_bytes: &[u8], ctx: &TransportBondExitContext) -> Result<ExpectedStatement, VerifyError> {
         if self.params.note_version != self.ids.note_version {
             return Err(VerifyError::Statement("note version differs from the verifier's program".into()));
         }
         let pubs = public_exit_with(statement_bytes, ctx, &self.params).map_err(VerifyError::Statement)?;
-        self.inner.verify(proof, &expected_statement(&self.ids, &pubs))
+        Ok(expected_statement(&self.ids, &pubs))
     }
 }

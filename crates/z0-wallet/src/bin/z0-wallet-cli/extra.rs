@@ -1,5 +1,5 @@
-//! `z0-wallet` commands for the recovery phrase, subaddresses, payment proofs, view keys and
-//! watch-only wallets (kept apart from the main command file).
+//! `z0-wallet` commands for the recovery phrase, subaddresses, payment proofs, view keys,
+//! watch-only wallets and reward accounts (kept apart from the main command file).
 
 use std::path::{Path, PathBuf};
 
@@ -7,10 +7,11 @@ use clap::Subcommand;
 use zeroize::Zeroizing;
 
 use z0_wallet::store::{refuse_existing, write_private};
+use z0_wallet::rewards::{self, RewardAccountState};
 use z0_wallet::viewkey::{ViewKey, ViewLevel};
 use z0_wallet::{format_amount, payproof, receive::receive_watch, sync, transfers, KdfParams, Wallet, WalletError};
 
-use super::{open, passphrase, report_migration, Cli, FormOpts, NodeOpts};
+use super::{open, passphrase, print_addresses, report_migration, Cli, FormOpts, NodeOpts};
 
 #[derive(Subcommand)]
 pub enum Extra {
@@ -75,6 +76,17 @@ pub enum Extra {
         #[arg(long, default_value_t = 0)]
         birthday: u64,
     },
+    /// The reward account of this wallet's address: mining credits not claimed yet.
+    Rewards {
+        #[command(flatten)]
+        node: NodeOpts,
+    },
+    /// Ask the node to claim the reward account: every mature credit as one note to this
+    /// wallet, in the next block built from that node's templates.
+    ClaimRewards {
+        #[command(flatten)]
+        node: NodeOpts,
+    },
 }
 
 fn key_err(e: WalletError) -> WalletError {
@@ -82,13 +94,15 @@ fn key_err(e: WalletError) -> WalletError {
 }
 
 /// `create`: a wallet from a fresh recovery phrase, shown once.
-pub fn create_with_phrase(cli: &Cli, network: &str, birthday: u64, form: &FormOpts) -> Result<Wallet, WalletError> {
+pub fn create_with_phrase(cli: &Cli, network: &str, birthday: u64, form: &FormOpts, node: &NodeOpts) -> Result<Wallet, WalletError> {
     let pass = passphrase(cli)?;
-    let (mut w, phrase) = form.with(|f| Wallet::create_with_phrase_as(network, pass.as_bytes(), KdfParams::default(), f))?;
+    let (mut w, phrase) = form.with(network, node, |f| Wallet::create_with_phrase_as(network, pass.as_bytes(), KdfParams::default(), f))?;
     w.scan_mut().birthday = birthday;
     w.save_new(&cli.wallet)?;
     println!("created {} on {}", cli.wallet.display(), w.network());
     println!("fingerprint: {}", w.fingerprint());
+    println!("note version: {}", if w.is_tagged() { 3 } else { 2 });
+    print_addresses(&w, Some(Some(z0_wallet::ShortState::NotRegistered)));
     println!();
     println!("RECOVERY PHRASE (24 words). Write it down on paper, in order, and keep it offline.");
     println!("Anyone who has these words can spend this wallet. They are shown only now");
@@ -113,13 +127,14 @@ fn read_phrase(file: &Option<PathBuf>, env: &Option<String>) -> Result<Zeroizing
 }
 
 /// `restore --phrase-file F | --phrase-env V [--birthday H]`.
-pub fn restore_from_phrase(cli: &Cli, network: &str, file: &Option<PathBuf>, env: &Option<String>, birthday: u64, form: &FormOpts) -> Result<(), WalletError> {
+pub fn restore_from_phrase(cli: &Cli, network: &str, file: &Option<PathBuf>, env: &Option<String>, birthday: u64, form: &FormOpts, node: &NodeOpts) -> Result<(), WalletError> {
     refuse_existing(&cli.wallet)?;
     let phrase = read_phrase(file, env)?;
     let pass = passphrase(cli)?;
-    let w = form.with(|f| Wallet::restore_from_phrase_as(network, &phrase, pass.as_bytes(), KdfParams::default(), birthday, f))?;
+    let w = form.with(network, node, |f| Wallet::restore_from_phrase_as(network, &phrase, pass.as_bytes(), KdfParams::default(), birthday, f))?;
     w.save_new(&cli.wallet)?;
     println!("restored {} on {}; fingerprint {}", cli.wallet.display(), w.network(), w.fingerprint());
+    println!("note version: {}", if w.is_tagged() { 3 } else { 2 });
     println!("scanning starts at height {birthday}: run `z0-wallet receive` to find its notes");
     Ok(())
 }
@@ -270,6 +285,29 @@ pub fn run(cli: &Cli, cmd: &Extra) -> Result<(), WalletError> {
             let w = Wallet::create_watch_only(&vk, pass.as_bytes(), KdfParams::default(), *birthday)?;
             w.save_new(&cli.wallet)?;
             println!("watch-only wallet {} on {}; fingerprint {}", cli.wallet.display(), w.network(), w.fingerprint());
+        }
+        Extra::Rewards { node } => {
+            let w = open(cli)?;
+            let mut rpc = node.connect()?;
+            match rewards::reward_account(&w, &mut rpc)? {
+                RewardAccountState::Unsupported => println!("this network has no reward accounts for this wallet"),
+                RewardAccountState::Unregistered => println!("no reward account: this wallet's address is not registered (`send --to self --amount 0 --register`)"),
+                RewardAccountState::Account(a) => {
+                    println!("reward account: {}, claimable now {}", format_amount(a.total), format_amount(a.claimable));
+                    for (height, atoms) in &a.credits {
+                        println!("  credit at {height:>10}  {:>22}  claimable from {}", format_amount(*atoms), height.saturating_add(a.maturity_blocks));
+                    }
+                }
+            }
+        }
+        Extra::ClaimRewards { node } => {
+            let w = open(cli)?;
+            let mut rpc = node.connect()?;
+            match rewards::claim_rewards(&w, &mut rpc)? {
+                0 => println!("claim requested; nothing is mature yet, the node claims as credits mature"),
+                n => println!("claim requested: {} as one note to this wallet in the next block built from this node's templates", format_amount(n)),
+            }
+            println!("the request stays on this node only: it must mine, or serve the templates of a miner");
         }
     }
     Ok(())

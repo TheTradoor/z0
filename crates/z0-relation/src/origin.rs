@@ -364,6 +364,26 @@ impl OriginFrontier {
         Self { chain: self.chain, count: self.count, root: self.root,
             branches: self.branches, empty: self.empty }
     }
+    /// Count, branches and root, for [`Self::from_parts`].
+    pub fn parts(&self) -> (u64, [Option<Digest64>; ORIGIN_DEPTH], Digest64) {
+        (self.count, self.branches, self.root)
+    }
+    /// The frontier with these parts; `None` unless the branches give the root.
+    pub fn from_parts(chain: ChainId, count: u64, branches: [Option<Digest64>; ORIGIN_DEPTH], root: Digest64) -> Option<Self> {
+        if count > ORIGIN_CAPACITY { return None; }
+        let mut f = Self::new(chain);
+        f.count = count;
+        f.branches = branches;
+        f.root = root;
+        if count == ORIGIN_CAPACITY { return Some(f); }
+        let mut r = f.empty[0];
+        for level in 0..ORIGIN_DEPTH {
+            r = if (count >> level) & 1 == 1 {
+                parent(&chain, level, &f.branches[level]?, &r)
+            } else { parent(&chain, level, &r, &f.empty[level]) };
+        }
+        (r == root).then_some(f)
+    }
     pub fn snapshot(&self) -> OriginSnapshot {
         OriginSnapshot { chain: self.chain, count: self.count, root: self.root }
     }

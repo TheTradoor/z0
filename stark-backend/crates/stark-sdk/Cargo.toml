@@ -83,6 +83,9 @@ pq128 = [
 zk = ["pq128", "hiding-merkle", "openvm-stark-backend/zk", "openvm-cpu-backend?/zk"]
 # z0 fork, M5: compact proof encoding (see openvm-stark-backend).
 compact-proof = ["openvm-stark-backend/compact-proof"]
+# z0 fork: the Poseidon2-BabyBear-24 configs write field sequences of a proof at 31 bits per
+# element (flagged codec version). Encoded bytes only; transcripts and keys are unchanged.
+packed-proof = ["pq128"]
 # z0 fork, M5: shared preprocessed commitment (see openvm-stark-backend).
 shared-preprocessed = ["openvm-stark-backend/shared-preprocessed", "openvm-cpu-backend?/shared-preprocessed"]
 parallel = ["openvm-stark-backend/parallel", "openvm-cpu-backend?/parallel"]

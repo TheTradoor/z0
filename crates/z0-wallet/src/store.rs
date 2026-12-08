@@ -19,11 +19,13 @@
 //!   "keys": { "wrap_nonce": hex12, "wrapped_recovery_key": hex48, "encrypted_backup": hex },
 //!   "scan": { "recent", "notes", "undecrypted", "nullifiers", "pending", "finalized",
 //!             "claim_watch", "expected_outputs" },
-//!   "staking": { "next_index", "bonds", "keystore_key", "auto_attest" } }   // optional
+//!   "staking": { "next_index", "bonds", "keystore_key", "auto_attest" },    // optional
+//!   "address_form": { "note_version": 3, "binding": "pa2-d2-pqzk" } }       // optional
 //! ```
 //!
 //! `staking` (`crate::stake`) is omitted while empty. It holds the bond list and the keystore
-//! key `K_s`.
+//! key `K_s`. `address_form` ([`AddressForm`]) is written by this release; a file without it
+//! gets it from its keys when opened. On main and test a wallet of another form is refused.
 //!
 //! Keys: `master = Argon2id(passphrase, salt, params)` (32 bytes), then two subkeys split off
 //! with SHA3-256 as a PRF (HKDF-style expand with distinct labels):
@@ -169,6 +171,9 @@ struct Payload {
     watch: Option<WatchKeys>,
     #[serde(default, skip_serializing_if = "StakingState::is_empty")]
     staking: StakingState,
+    /// The address form the capability was made with ([`AddressForm`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    address_form: Option<AddressForm>,
 }
 
 /// The key bundle sealed by `WalletKeys::encrypted_backup` and its wrapped recovery key.
@@ -259,6 +264,7 @@ pub struct Wallet {
     phrase: Option<SealedPhrase>,
     addresses: Vec<AddressEntry>,
     watch: Option<WatchKeys>,
+    form: Option<AddressForm>,
     /// Not stored: the d2 owner binding of the chain's payment suite ([`OwnerBinder`]).
     owner_binder: Option<OwnerBinder>,
 }
@@ -505,15 +511,133 @@ pub(crate) fn rewrite_v1(path: &Path, old: &[u8], new: &[u8], verify: impl FnOnc
 }
 
 /// Which capability a new wallet gets. It must be the note version of the wallet's chain
-/// (`getinfo.note_version`, [`crate::node::capability_form`]).
+/// (`getinfo.note_version`, [`crate::node::capability_form`]). Main and test accept only the
+/// form their rules fix ([`AddressForm::main`]).
 #[derive(Clone, Copy)]
 pub enum CapabilityForm<'a> {
     /// Note version 2: a version 2 capability, subaddresses with their own nullifier secrets.
     V2,
-    /// Note version 3: a version 3 capability, subaddresses by tag. The function gives the owner
-    /// key binding the chain's payment suite proves for an ML-DSA-87 public key (the d2 binding,
-    /// from `pa2-prover binding`); `None`: `SHA3-512(pk)`, what the v1-binding suites prove.
-    V3(Option<&'a dyn Fn(&[u8]) -> Result<[u8; 64], WalletError>>),
+    /// Note version 3: a version 3 capability, subaddresses by tag. The suite kind names the
+    /// owner key binding and the function computes it for an ML-DSA-87 public key (the d2
+    /// binding, from `pa2-prover binding`); `None`: `SHA3-512(pk)`, what the v1-binding suites
+    /// prove.
+    V3(Option<(&'a str, &'a dyn Fn(&[u8]) -> Result<[u8; 64], WalletError>)>),
+}
+
+impl CapabilityForm<'static> {
+    /// The main form with a stand-in binding ([`test_binding`]), for tests.
+    #[doc(hidden)]
+    pub fn main_for_tests() -> Self {
+        Self::V3(Some((crate::node::MAIN_PAYMENT_KIND, &test_binding)))
+    }
+}
+
+/// A stand-in for the d2 binding in tests: the pinned value for the key of the check phrase
+/// (so the binder check passes), else a hash of the key that is not `SHA3-512(pk)`.
+#[doc(hidden)]
+pub fn test_binding(pk: &[u8]) -> Result<[u8; 64], WalletError> {
+    if pk == check_key()?.as_slice() {
+        return Ok(main_check_binding());
+    }
+    let mut out = [0u8; 64];
+    crate::recovery::shake_framed(&[b"z0.wallet.test-binding", pk], &mut out);
+    Ok(out)
+}
+
+/// The address form of a wallet: the note version of its capability and, on note version 3,
+/// the payment suite kind whose owner key binding it carries (`None`: `SHA3-512(pk)`). Stored
+/// in the wallet file; the same words give the same address only under the same form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddressForm {
+    pub note_version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<String>,
+}
+
+impl AddressForm {
+    /// The form of main and test: note version 3, the pa2-d2-pqzk owner binding.
+    pub fn main() -> Self {
+        Self { note_version: crate::node::MAIN_NOTE_VERSION, binding: Some(crate::node::MAIN_PAYMENT_KIND.into()) }
+    }
+
+    /// The form the rules of `network` fix (main and test), if any.
+    pub fn fixed_for(network: &str) -> Option<Self> {
+        crate::node::mainnet_rules(network).then(Self::main)
+    }
+
+    /// The form of `capability` held by `keys`.
+    fn of(capability: &RecipientCapability, keys: &WalletKeys) -> Result<Self, WalletError> {
+        if capability.version() != z0_relation::TAGGED_CAPABILITY_VERSION {
+            return Ok(Self { note_version: capability.version(), binding: None });
+        }
+        let sha3 = z0_relation::key_binding(&keys.authorization_key().public_key()).map_err(keys_err)?;
+        let binding = (capability.owner_key_binding() != sha3).then(|| crate::node::MAIN_PAYMENT_KIND.to_string());
+        Ok(Self { note_version: capability.version(), binding })
+    }
+
+    /// Refuse a form other than the one the rules of `network` fix.
+    pub fn check(&self, network: &str) -> Result<(), WalletError> {
+        match Self::fixed_for(network) {
+            Some(fixed) if *self != fixed => Err(WalletError::Format(format!(
+                "{network} addresses have {fixed}; this wallet has {self}, which is not the address its recovery phrase has on {network}. \
+                 Restore the wallet from its 24 words with this release"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl fmt::Display for AddressForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.note_version, &self.binding) {
+            (3, Some(kind)) => write!(f, "note version 3 with the {kind} owner binding"),
+            (3, None) => f.write_str("note version 3 with the SHA3-512 owner binding"),
+            (v, _) => write!(f, "note version {v}"),
+        }
+    }
+}
+
+/// A wallet's address on another network ([`Wallet::address_on`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkAddress {
+    pub network: String,
+    pub capability: Vec<u8>,
+    pub address: String,
+    pub short: String,
+}
+
+/// `main` and `test` as the profile names (`z0-main`, `z0-test`); other names unchanged.
+pub fn network_name(name: &str) -> String {
+    match name {
+        "main" | "mainnet" => "z0-main".into(),
+        "test" | "testnet" => "z0-test".into(),
+        n => n.into(),
+    }
+}
+
+/// The ML-DSA-87 public key of the all-zero phrase ("abandon" x 23, "art"), the binder check key.
+fn check_key() -> Result<Vec<u8>, WalletError> {
+    Ok(crate::recovery::keys_from_entropy(&[0; 32])?.authorization_key().public_key())
+}
+
+/// The d2 owner binding of [`check_key`] (tests/address_golden.rs pins the same value).
+pub const MAIN_CHECK_BINDING: &str = "576e9fcc03f9864aa870fece61310c6079c98a0de077769fa4cd8dabe0b1c1cab1688ce31ad310b87068d197992e22cdb57454eee3a7ca48c2d29449a2d99005";
+
+fn main_check_binding() -> [u8; 64] {
+    hex::decode(MAIN_CHECK_BINDING).ok().and_then(|b| b.try_into().ok()).expect("pinned binding is 64 bytes")
+}
+
+/// Check a binder against the pinned d2 binding: a prover whose binding changed would give
+/// every phrase another address.
+pub fn check_binder(binding: &dyn Fn(&[u8]) -> Result<[u8; 64], WalletError>) -> Result<(), WalletError> {
+    if binding(&check_key()?)? != main_check_binding() {
+        return Err(WalletError::Format(format!(
+            "the payment prover computes another {} owner binding than this wallet release pins: its addresses would not be the ones these words have. Use the pa2-prover of this release",
+            crate::node::MAIN_PAYMENT_KIND
+        )));
+    }
+    Ok(())
 }
 
 /// The owner key binding a d2 payment suite proves for an ML-DSA-87 public key
@@ -556,15 +680,42 @@ impl fmt::Debug for OwnerBinder {
 }
 
 impl CapabilityForm<'_> {
-    fn capability(&self, keys: &WalletKeys, chain_id: [u8; 32]) -> Result<Vec<u8>, WalletError> {
-        Ok(match self {
+    pub fn form(&self) -> AddressForm {
+        match self {
+            Self::V2 => AddressForm { note_version: 2, binding: None },
+            Self::V3(b) => AddressForm { note_version: 3, binding: b.map(|(kind, _)| kind.to_string()) },
+        }
+    }
+
+    fn capability(&self, network: &str, keys: &WalletKeys, chain_id: [u8; 32]) -> Result<(Vec<u8>, AddressForm), WalletError> {
+        let form = self.form();
+        form.check(network)?;
+        let pk = keys.authorization_key().public_key();
+        let cap = match self {
             Self::V2 => keys.recipient_capability(chain_id),
             Self::V3(None) => keys.recipient_capability_v3(chain_id, None),
-            Self::V3(Some(binding)) => keys.recipient_capability_v3(chain_id, Some(binding(&keys.authorization_key().public_key())?)),
+            Self::V3(Some((_, binding))) => {
+                if AddressForm::fixed_for(network).is_some() {
+                    check_binder(binding)?;
+                }
+                let b = binding(&pk)?;
+                if b == z0_relation::key_binding(&pk).map_err(keys_err)? {
+                    return Err(WalletError::Format("the binder gave SHA3-512 of the key, not the suite's owner binding".into()));
+                }
+                keys.recipient_capability_v3(chain_id, Some(b))
+            }
         }
-        .map_err(keys_err)?
-        .to_bytes())
+        .map_err(keys_err)?;
+        Ok((cap.to_bytes(), form))
     }
+}
+
+/// The form of the constructors that take none: version 2, which main and test cannot pay.
+fn dev_form(network: &str) -> Result<CapabilityForm<'static>, WalletError> {
+    if crate::node::mainnet_rules(network) {
+        return Err(WalletError::Format(format!("{network} makes note version 3 notes: create the wallet with the network's address form (node::new_wallet_form)")));
+    }
+    Ok(CapabilityForm::V2)
 }
 
 impl Wallet {
@@ -579,24 +730,28 @@ impl Wallet {
         self.owner_binder.as_ref()
     }
 
-    /// A new wallet with fresh keys for `network`.
+    /// A new wallet with fresh keys and a note version 2 address, for a dev network only (main
+    /// and test are refused: use [`from_keys_as`](Self::from_keys_as) with the chain's form).
     pub fn create(network: &str, passphrase: &[u8], kdf: KdfParams) -> Result<Self, WalletError> {
         let keys = WalletKeys::generate().map_err(keys_err)?;
         Self::from_keys(&keys, network, passphrase, kdf)
     }
 
-    /// A wallet holding `keys` for `network`, sealed under `passphrase`.
+    /// A wallet holding `keys` for `network`, sealed under `passphrase`, with a note version 2
+    /// address: dev networks only, as [`create`](Self::create).
     pub fn from_keys(keys: &WalletKeys, network: &str, passphrase: &[u8], kdf: KdfParams) -> Result<Self, WalletError> {
-        Self::from_keys_as(keys, network, passphrase, kdf, CapabilityForm::V2)
+        Self::from_keys_as(keys, network, passphrase, kdf, dev_form(network)?)
     }
 
     /// [`from_keys`](Self::from_keys) with the capability form of the wallet's chain.
     pub fn from_keys_as(keys: &WalletKeys, network: &str, passphrase: &[u8], kdf: KdfParams, form: CapabilityForm<'_>) -> Result<Self, WalletError> {
         check_passphrase(passphrase)?;
         let chain_id = chain_id_for_network(network);
-        let capability = form.capability(keys, chain_id)?;
+        let (capability, form) = form.capability(network, keys, chain_id)?;
         let (sealed, recovery) = keys.encrypted_backup(&backup_context(chain_id, PROTOCOL_VERSION)).map_err(keys_err)?;
-        Self::assemble(network, chain_id, PROTOCOL_VERSION, capability, &sealed, &recovery, passphrase, kdf, None)
+        let mut w = Self::assemble(network, chain_id, PROTOCOL_VERSION, capability, &sealed, &recovery, passphrase, kdf, None)?;
+        w.form = Some(form);
+        Ok(w)
     }
 
     /// Restore from a backup file and its recovery key; the new file is sealed under
@@ -618,9 +773,13 @@ impl Wallet {
             .map_err(|e| bad(format!("encrypted_backup: {e}")))?;
         let recovery = BackupRecoveryKey::from_bytes(recovery_key);
         // Authenticates the ciphertext with the recovery key and re-derives the capability.
-        WalletKeys::recover_backup(&backup_context(chain_id, backup.protocol_version), &sealed, &recovery, &expected)
+        let keys = WalletKeys::recover_backup(&backup_context(chain_id, backup.protocol_version), &sealed, &recovery, &expected)
             .map_err(|_| WalletError::Keys("backup does not open with this recovery key (or does not match its capability)".into()))?;
-        Self::assemble(&backup.network, chain_id, backup.protocol_version, capability, &sealed, &recovery, passphrase, kdf, None)
+        let form = AddressForm::of(&expected, &keys)?;
+        form.check(&backup.network)?;
+        let mut w = Self::assemble(&backup.network, chain_id, backup.protocol_version, capability, &sealed, &recovery, passphrase, kdf, None)?;
+        w.form = Some(form);
+        Ok(w)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -662,6 +821,7 @@ impl Wallet {
             phrase: None,
             addresses: Vec::new(),
             watch: None,
+            form: None,
             owner_binder: None,
         };
         w.phrase = phrase;
@@ -690,9 +850,15 @@ impl Wallet {
             return Err(bad("chain_id does not match network"));
         }
         let capability = hex::decode(&p.capability).map_err(|_| bad("capability: not hex"))?;
-        RecipientCapability::from_bytes(&capability, h.chain_id).map_err(|e| bad(format!("capability: {e:?}")))?;
+        let cap = RecipientCapability::from_bytes(&capability, h.chain_id).map_err(|e| bad(format!("capability: {e:?}")))?;
         if p.keys.is_empty() != p.watch.is_some() {
             return Err(bad("a wallet holds either spending keys or watch-only view keys"));
+        }
+        if let Some(f) = &p.address_form {
+            if f.note_version != cap.version() || (f.binding.is_some() && f.note_version != 3) {
+                return Err(bad("address form does not match the capability"));
+            }
+            f.check(&h.network)?;
         }
         Ok(Self {
             network: h.network.clone(),
@@ -710,6 +876,7 @@ impl Wallet {
             phrase: p.phrase,
             addresses: p.addresses,
             watch: p.watch,
+            form: p.address_form,
             owner_binder: None,
         })
     }
@@ -777,6 +944,7 @@ impl Wallet {
             phrase: None,
             addresses: Vec::new(),
             watch: None,
+            form: None,
             owner_binder: None,
         };
         Ok((w, fk))
@@ -809,6 +977,7 @@ impl Wallet {
             addresses: self.addresses.clone(),
             watch: self.watch.clone(),
             staking: self.staking.clone(),
+            address_form: self.form.clone(),
         };
         let plain = Zeroizing::new(serde_json::to_vec(&payload).expect("wallet payload serializes"));
         let (nonce, ct) = seal(&self.data_key, |n| header_ad(VERSION, &self.network, &self.kdf, &self.salt, n), &plain)?;
@@ -830,6 +999,12 @@ impl Wallet {
     fn open_inner(path: &Path, passphrase: &[u8]) -> Result<(Self, FileKeys), WalletError> {
         let bytes = Zeroizing::new(std::fs::read(path)?);
         let (mut w, fk, v1) = Self::parse_any(&bytes, passphrase)?;
+        if w.form.is_none() && w.watch.is_none() {
+            let cap = RecipientCapability::from_bytes(&w.capability, w.chain_id).map_err(keys_err)?;
+            let form = AddressForm::of(&cap, &w.keys_with(&fk.wrap)?)?;
+            form.check(&w.network)?;
+            w.form = Some(form);
+        }
         if v1 {
             let new = w.to_bytes()?;
             let notice = rewrite_v1(path, &bytes, &new, |back| {
@@ -936,6 +1111,18 @@ impl Wallet {
         &self.network
     }
 
+    /// The chain timing this wallet applies: its network's on main and test, otherwise the
+    /// reward maturity learned at sync with the dev epoch and block time.
+    pub fn chain_timing(&self) -> crate::ChainTiming {
+        crate::ChainTiming::for_network(&self.network).unwrap_or_else(|| crate::ChainTiming::for_maturity(self.scan.maturity()))
+    }
+
+    /// The reward maturity this wallet applies ([`Self::chain_timing`]), also before its first
+    /// sync.
+    pub fn reward_maturity(&self) -> u64 {
+        self.chain_timing().reward_maturity
+    }
+
     pub fn chain_id(&self) -> [u8; 32] {
         self.chain_id
     }
@@ -953,6 +1140,12 @@ impl Wallet {
         &self.capability_hex
     }
 
+    /// The address form stored in the wallet file (`None`: a watch-only wallet from before
+    /// forms were stored).
+    pub fn address_form(&self) -> Option<&AddressForm> {
+        self.form.as_ref()
+    }
+
     /// The z0 address of the receive identity (`z0dev1...` on dev networks, see `address`).
     pub fn address(&self) -> String {
         crate::address::encode_unchecked(&self.capability, crate::address::hrp_for_chain(&self.chain_id))
@@ -961,6 +1154,24 @@ impl Wallet {
     /// The display fingerprint: the short form of [`address`](Self::address).
     pub fn fingerprint(&self) -> String {
         fingerprint(&self.capability)
+    }
+
+    /// The address `keys` have on `network` (main or test), offline: the form the network's
+    /// rules fix with the binding of `binder`. What a wallet restored from the same words on
+    /// that network shows; genesis takes the capability.
+    pub fn address_on(&self, keys: &WalletKeys, network: &str, binder: &dyn Fn(&[u8]) -> Result<[u8; 64], WalletError>) -> Result<NetworkAddress, WalletError> {
+        if !self.owns(keys)? {
+            return Err(WalletError::Keys("these keys are not this wallet's".into()));
+        }
+        let network = network_name(network);
+        let Some(fixed) = AddressForm::fixed_for(&network) else {
+            return Err(WalletError::Format(format!("{network} has no fixed address form: offline addresses are for main and test")));
+        };
+        let kind = fixed.binding.clone().unwrap_or_default();
+        let chain_id = chain_id_for_network(&network);
+        let (capability, _) = CapabilityForm::V3(Some((&kind, binder))).capability(&network, keys, chain_id)?;
+        let short = crate::address::short::ShortAddress::of_capability(&chain_id, &capability).encode(&chain_id);
+        Ok(NetworkAddress { address: crate::address::encode_unchecked(&capability, crate::address::hrp_for_chain(&chain_id)), short, capability, network })
     }
 
     pub fn scan(&self) -> &ScanState {
@@ -1002,9 +1213,10 @@ impl Wallet {
 impl Wallet {
     /// A new wallet whose keys come from fresh 256-bit entropy, returned as its 24-word recovery
     /// phrase. Show the words to the user once; they can be shown again later with the
-    /// passphrase ([`recovery_phrase`](Self::recovery_phrase)).
+    /// passphrase ([`recovery_phrase`](Self::recovery_phrase)). A note version 2 address: dev
+    /// networks only, as [`create`](Self::create).
     pub fn create_with_phrase(network: &str, passphrase: &[u8], kdf: KdfParams) -> Result<(Self, Zeroizing<String>), WalletError> {
-        Self::create_with_phrase_as(network, passphrase, kdf, CapabilityForm::V2)
+        Self::create_with_phrase_as(network, passphrase, kdf, dev_form(network)?)
     }
 
     /// [`create_with_phrase`](Self::create_with_phrase) with the capability form of the chain.
@@ -1015,9 +1227,10 @@ impl Wallet {
     }
 
     /// Restore from a 24-word phrase. Scanning starts at `birthday` (a height at or below the
-    /// wallet's first transaction; 0 scans the whole chain).
+    /// wallet's first transaction; 0 scans the whole chain). A note version 2 address: dev
+    /// networks only, as [`create`](Self::create).
     pub fn restore_from_phrase(network: &str, phrase: &str, passphrase: &[u8], kdf: KdfParams, birthday: u64) -> Result<Self, WalletError> {
-        Self::restore_from_phrase_as(network, phrase, passphrase, kdf, birthday, CapabilityForm::V2)
+        Self::restore_from_phrase_as(network, phrase, passphrase, kdf, birthday, dev_form(network)?)
     }
 
     /// [`restore_from_phrase`](Self::restore_from_phrase) with the capability form of the chain
@@ -1031,10 +1244,11 @@ impl Wallet {
         check_passphrase(passphrase)?;
         let keys = crate::recovery::keys_from_entropy(entropy)?;
         let chain_id = chain_id_for_network(network);
-        let capability = form.capability(&keys, chain_id)?;
+        let (capability, form) = form.capability(network, &keys, chain_id)?;
         let (sealed, recovery) = keys.encrypted_backup(&backup_context(chain_id, PROTOCOL_VERSION)).map_err(keys_err)?;
         let mut w = Self::assemble(network, chain_id, PROTOCOL_VERSION, capability, &sealed, &recovery, passphrase, kdf, Some(entropy))?;
         w.scan.birthday = birthday;
+        w.form = Some(form);
         Ok(w)
     }
 
@@ -1103,6 +1317,7 @@ impl Wallet {
             phrase: None,
             addresses: view.addresses.clone(),
             watch: Some(view.watch_keys()),
+            form: None,
             owner_binder: None,
         };
         w.scan.birthday = birthday;
@@ -1348,6 +1563,7 @@ pub(crate) mod tests {
             valid_until_height: 70,
             created_unix: 1,
             mined_height: None,
+            registration: false,
         });
         s.finalized = 7;
         s
@@ -1735,11 +1951,76 @@ pub(crate) mod tests {
         // An owner key binding given by the payment suite (d2): kept in the address, and the
         // keys still open the wallet.
         let binding = |_: &[u8]| -> Result<[u8; 64], WalletError> { Ok([9; 64]) };
-        let (d2, _) = Wallet::create_with_phrase_as("z0-dev", PASS, kdf(), CapabilityForm::V3(Some(&binding))).unwrap();
+        let (d2, _) = Wallet::create_with_phrase_as("z0-dev", PASS, kdf(), CapabilityForm::V3(Some(("pa2-d2", &binding)))).unwrap();
         let d2_keys = d2.unlock(PASS).unwrap();
         assert_eq!(RecipientCapability::from_bytes(d2.capability(), d2.chain_id()).unwrap().owner_key_binding(), [9; 64]);
         assert!(d2.owns(&d2_keys).unwrap());
         let failing = |_: &[u8]| -> Result<[u8; 64], WalletError> { Err(WalletError::Format("no prover".into())) };
-        assert!(Wallet::create_with_phrase_as("z0-dev", PASS, kdf(), CapabilityForm::V3(Some(&failing))).is_err());
+        assert!(Wallet::create_with_phrase_as("z0-dev", PASS, kdf(), CapabilityForm::V3(Some(("pa2-d2", &failing)))).is_err());
+    }
+
+    #[test]
+    fn main_and_test_take_only_their_form() {
+        let kdf = KdfParams::insecure_for_tests;
+        let phrase = format!("{} art", ["abandon"; 23].join(" "));
+        let sha3 = |pk: &[u8]| z0_relation::key_binding(pk).map_err(keys_err);
+        let drifted = |pk: &[u8]| test_binding(pk).map(|mut b| {
+            b[0] ^= 1;
+            b
+        });
+        for net in ["z0-main", "z0-test"] {
+            let w = Wallet::restore_from_phrase_as(net, &phrase, PASS, kdf(), 0, CapabilityForm::main_for_tests()).unwrap();
+            assert_eq!(w.address_form(), Some(&AddressForm::main()));
+            let refused = [
+                CapabilityForm::V2,
+                CapabilityForm::V3(None),
+                CapabilityForm::V3(Some(("pa3-d3-pqzk", &test_binding))),
+                CapabilityForm::V3(Some((crate::node::MAIN_PAYMENT_KIND, &sha3))),
+                CapabilityForm::V3(Some((crate::node::MAIN_PAYMENT_KIND, &drifted))),
+            ];
+            for form in refused {
+                assert!(Wallet::restore_from_phrase_as(net, &phrase, PASS, kdf(), 0, form).is_err(), "{net} {}", form.form());
+            }
+
+            // Stored and checked on open; a file without the form gets it from its keys.
+            let back = Wallet::from_bytes(&w.to_bytes().unwrap(), PASS).unwrap();
+            assert_eq!(back.address_form(), Some(&AddressForm::main()));
+            let d = std::env::temp_dir().join(format!("z0wallet-form-{net}-{}", std::process::id()));
+            std::fs::create_dir_all(&d).unwrap();
+            let mut old = w.clone();
+            old.form = None;
+            old.save(&d.join("old.json")).unwrap();
+            assert_eq!(Wallet::open(&d.join("old.json"), PASS).unwrap().address_form(), Some(&AddressForm::main()));
+
+            // The fallback form, as a release that inferred it from the node made it: refused.
+            let mut fallback = Wallet::restore_from_phrase_as("z0-dev", &phrase, PASS, kdf(), 0, CapabilityForm::V3(None)).unwrap();
+            let keys = fallback.unlock(PASS).unwrap();
+            let chain = chain_id_for_network(net);
+            let cap = keys.recipient_capability_v3(chain, None).unwrap().to_bytes();
+            let (sealed, recovery) = keys.encrypted_backup(&backup_context(chain, PROTOCOL_VERSION)).unwrap();
+            fallback = Wallet::assemble(net, chain, PROTOCOL_VERSION, cap, &sealed, &recovery, PASS, kdf(), None).unwrap();
+            fallback.save(&d.join("fallback.json")).unwrap();
+            let e = Wallet::open(&d.join("fallback.json"), PASS).unwrap_err().to_string();
+            assert!(e.contains("SHA3-512 owner binding") && e.contains("pa2-d2-pqzk"), "{e}");
+            let (backup, rk) = fallback.export_backup(PASS).unwrap();
+            assert!(Wallet::restore(&backup, rk, PASS, kdf()).is_err());
+            std::fs::remove_dir_all(&d).ok();
+        }
+        let dev = Wallet::restore_from_phrase_as("z0-dev", &phrase, PASS, kdf(), 0, CapabilityForm::V3(None)).unwrap();
+        assert_eq!(dev.address_form(), Some(&AddressForm { note_version: 3, binding: None }));
+    }
+
+    #[test]
+    fn maturity_before_the_first_sync() {
+        let phrase = format!("{} art", ["abandon"; 23].join(" "));
+        let test = z0_core::EmissionParams::test().reward_maturity_blocks;
+        let main = if z0_core::ONE_DAY { 2880 } else { 20_160 };
+        for (net, maturity) in [("z0-main", main), ("z0-test", test)] {
+            let w = Wallet::restore_from_phrase_as(net, &phrase, PASS, KdfParams::insecure_for_tests(), 0, CapabilityForm::main_for_tests()).unwrap();
+            assert_eq!(w.scan().reward_maturity, 0, "not synced");
+            assert_eq!(w.reward_maturity(), maturity, "{net}");
+        }
+        let dev = Wallet::restore_from_phrase_as("z0-dev", &phrase, PASS, KdfParams::insecure_for_tests(), 0, CapabilityForm::V3(None)).unwrap();
+        assert_eq!(dev.reward_maturity(), crate::REWARD_MATURITY);
     }
 }

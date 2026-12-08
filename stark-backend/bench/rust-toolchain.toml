@@ -1,0 +1,4 @@
+[toolchain]
+# Same toolchain as the pinned OpenVM v2.1.0 checkout (the fork root pins 1.90.0 for the backend).
+channel = "1.91.1"
+components = ["clippy", "rustfmt"]

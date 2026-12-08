@@ -2,7 +2,8 @@
 //!
 //! The registry here is a dev one over synthetic regtest-style chains (`fPowNoRetargeting`
 //! bits 0x207fffff): a SHA256d chain in the parent position (eCash-like, `XEC`), Dogecoin
-//! (`DOGE`, parent or co-child, chain id 0x62), and the stubbed DigiByte and Quantus entries.
+//! (`DOGE`, parent or co-child, chain id 0x62), the stubbed DigiByte and Quantus entries, and
+//! for the Scrypt parent rule a Litecoin-shaped parent (`LTC`).
 
 use z0_ledger::{BlockBody, ChainParams, PaymentProofVerifier, RewardPolicy};
 use z0_mining::anchor::{AnchorProof, AnchorSection, BlockSeal};
@@ -161,6 +162,7 @@ fn work_params() -> WorkParams {
         block_spacing: z0_mining::work::SPACING,
         half_life: z0_mining::work::HALF_LIFE,
         future_limit: z0_mining::work::FUTURE_LIMIT,
+        family_min_spacing: 0,
         treasury: TreasuryParams::dev(),
     }
 }
@@ -562,6 +564,218 @@ fn relay_rules() {
 }
 
 #[test]
+fn a_template_leaves_out_parent_headers_too_new_for_its_time() {
+    let mut c = chain_with(same_script_registry(u64::MAX));
+    let g = c.ledger().genesis_id();
+    let cp = sha256d(&xec_genesis());
+    let t = G + 60;
+    // A parent block stamped at the edge of what its own chain allows, seen by a z0 miner whose
+    // clock is a second behind: it is 7201 s ahead of the z0 header time.
+    let a = header80(0x2000_0000, cp, [1; 32], G - 600, REG, Some(PowHash::Sha256d));
+    let b = header80(0x2000_0000, sha256d(&a), [2; 32], t + 7201, REG, Some(PowHash::Sha256d));
+    let d = header80(0x2000_0000, sha256d(&b), [3; 32], t + 7202, REG, Some(PowHash::Sha256d));
+    let pool: Vec<Vec<u8>> = [a, b, d].iter().map(|h| h.to_vec()).collect();
+    for raw in &pool {
+        c.prevalidate_relay(XEC, raw).unwrap();
+    }
+    let mine_plain = |aux: [u8; 32], t: &U320| Built { seal: Seal::AuxPow(z0_mining::miner::mine(aux, Z0_ID, t, None, 0)), anchors: vec![] };
+    // The whole pool in one block is what the rule refuses, so a template must not plan it.
+    let all = RelayBatch { chain: XEC, headers: pool.clone() };
+    assert!(matches!(submit(&mut c, g, SHA, t, vec![all], vec![], mine_plain), Err(ChainError::Anchor(AnchorError::Relay(RelayError::TimeTooNew)))));
+    assert_eq!(c.plan_relay(&g, XEC, &pool, t), pool[..1].to_vec());
+    assert_eq!(c.plan_relay(&g, XEC, &pool, t + 1), pool[..2].to_vec());
+    assert_eq!(c.plan_relay(&g, XEC, &pool, t + 2), pool);
+    // What is planned is accepted, and the rest follows as soon as the z0 time allows.
+    let first = RelayBatch { chain: XEC, headers: c.plan_relay(&g, XEC, &pool, t) };
+    let (b1, _) = submit(&mut c, g, SHA, t, vec![first], vec![], mine_plain).unwrap();
+    let rest = RelayBatch { chain: XEC, headers: c.plan_relay(&b1, XEC, &pool, t + 2) };
+    assert_eq!(rest.headers, pool[1..].to_vec());
+    let (b2, _) = submit(&mut c, b1, SHA, t + 2, vec![rest], vec![], mine_plain).unwrap();
+    assert_eq!(c.relay_tip(&b2, XEC).unwrap().0, sha256d(&d));
+}
+
+#[test]
+fn relay_views_below_the_final_block_are_released() {
+    let mut c = chain_with(same_script_registry(u64::MAX));
+    let mine_plain = |aux: [u8; 32], t: &U320| Built { seal: Seal::AuxPow(z0_mining::miner::mine(aux, Z0_ID, t, None, 0)), anchors: vec![] };
+    let mut tip = c.ledger().genesis_id();
+    let mut prev = sha256d(&xec_genesis());
+    let mut retained = Vec::new();
+    // 400 z0 blocks, each relaying two parent headers; the block 20 below the tip is final.
+    for k in 0..400u64 {
+        let hs = xec_headers(prev, 2, G - 3000 + 90 * k);
+        prev = sha256d(&hs[1]);
+        tip = submit(&mut c, tip, SHA, G + 100 * (k + 1), vec![batch(XEC, &hs)], vec![], mine_plain).unwrap().0;
+        if k >= 20 {
+            c.finalize(k - 19).unwrap();
+        }
+        if k % 100 == 99 {
+            retained.push(c.relay_entries_retained());
+        }
+    }
+    // Every header is in the view of the tip. The views of blocks below the final one are gone,
+    // so what is held grows with the headers relayed, not with their square.
+    let relayed = 800;
+    assert!(c.relay_view(&tip).unwrap().contains(&same_script_registry(0).chains[0], &prev));
+    assert!(retained[3] >= relayed && retained[3] <= 2 * relayed + 128, "{retained:?}");
+    // A block on a parent below the final height is refused before its relay section is read.
+    let old = c.ledger().block_at(100).unwrap();
+    let hs = xec_headers(prev, 1, G + 40_000);
+    assert!(matches!(
+        submit(&mut c, old, SHA, G + 100 * 102, vec![batch(XEC, &hs)], vec![], mine_plain),
+        Err(ChainError::Ledger(z0_ledger::LedgerError::AtOrBelowFinalized))
+    ));
+}
+
+#[test]
+fn finality_releases_the_views_of_every_branch_below_it() {
+    let mut c = chain_with(same_script_registry(u64::MAX));
+    let mine_plain = |aux: [u8; 32], t: &U320| Built { seal: Seal::AuxPow(z0_mining::miner::mine(aux, Z0_ID, t, None, 0)), anchors: vec![] };
+    let genesis = c.ledger().genesis_id();
+    let mut main = vec![genesis];
+    let mut prev = sha256d(&xec_genesis());
+    for k in 0..8u64 {
+        let hs = xec_headers(prev, 2, G - 3000 + 90 * k);
+        prev = sha256d(&hs[1]);
+        main.push(submit(&mut c, main[k as usize], SHA, G + 100 * (k + 1), vec![batch(XEC, &hs)], vec![], mine_plain).unwrap().0);
+    }
+    // Side blocks at heights 3 and 6, one with a relay section of its own.
+    let side3 = submit(&mut c, main[2], SHA, G + 300, vec![], vec![], mine_plain).unwrap().0;
+    let other = xec_headers(sha256d(&xec_genesis()), 1, G - 2000);
+    let side6 = submit(&mut c, main[5], SHA, G + 600, vec![batch(XEC, &other)], vec![], mine_plain).unwrap().0;
+    assert!(side3 != main[3] && side6 != main[6]);
+    c.finalize(4).unwrap();
+    assert!(c.relay_view(&genesis).is_none());
+    assert!(c.relay_view(&side3).is_none());
+    assert!((1..4).all(|h| c.relay_view(&main[h]).is_none()));
+    assert!((4..9).all(|h| c.relay_view(&main[h]).is_some()));
+    assert!(c.relay_view(&side6).is_some());
+    c.finalize(7).unwrap();
+    assert!(c.relay_view(&side6).is_none());
+    assert!(c.relay_view(&main[6]).is_none() && c.relay_view(&main[7]).is_some());
+    // Asking again changes nothing.
+    c.finalize(7).unwrap();
+    assert!(c.relay_view(&main[7]).is_some() && c.relay_view(&main[8]).is_some());
+}
+
+#[test]
+fn a_pooled_header_below_the_window_is_no_longer_pending() {
+    use z0_mining::relay::RELAY_WINDOW;
+    let mut p = same_script_registry(u64::MAX);
+    p.chains[0].max_headers_per_block = 64;
+    let mut c = chain_with(p);
+    let mine_plain = |aux: [u8; 32], t: &U320| Built { seal: Seal::AuxPow(z0_mining::miner::mine(aux, Z0_ID, t, None, 0)), anchors: vec![] };
+    let blocks = RELAY_WINDOW / 64 + 2;
+    let main = xec_run(sha256d(&xec_genesis()), 64 * blocks, G - 3000);
+    let mut tip = c.ledger().genesis_id();
+    for k in 0..blocks {
+        tip = submit(&mut c, tip, SHA, G + 100 * (k + 1), vec![batch(XEC, &main[(64 * k) as usize..(64 * k + 64) as usize])], vec![], mine_plain).unwrap().0;
+    }
+    let top = XEC_CP + 64 * blocks;
+    let at = |height: u64| sha256d(&main[(height - XEC_CP - 1) as usize]);
+    let on = |height: u64, salt: u8| header80(0x2000_0000, at(height), [salt; 32], G - 3000 + (height - XEC_CP), REG, Some(PowHash::Sha256d)).to_vec();
+    let edge = top - RELAY_WINDOW;
+    let (deep, inside, next) = (on(edge - 1, 7), on(edge, 7), on(top, 1));
+    for h in [&deep, &inside, &next] {
+        c.prevalidate_relay(XEC, h).unwrap();
+    }
+    assert!(!c.relay_pending(&tip, XEC, &deep));
+    assert!(c.relay_pending(&tip, XEC, &inside));
+    assert!(c.relay_pending(&tip, XEC, &next));
+    assert!(!c.relay_pending(&tip, XEC, &main.last().unwrap()[..]));
+    // Not admitted, or not a header of this chain.
+    assert!(!c.relay_pending(&tip, XEC, &on(top, 2)));
+    assert!(!c.relay_pending(&tip, XEC, &next[..79]));
+    // Once `next` is relayed the window has moved past `inside`.
+    tip = submit(&mut c, tip, SHA, G + 100 * (blocks + 1), vec![RelayBatch { chain: XEC, headers: vec![next.clone()] }], vec![], mine_plain).unwrap().0;
+    assert!(!c.relay_pending(&tip, XEC, &next));
+    assert!(!c.relay_pending(&tip, XEC, &inside));
+}
+
+/// `n` XEC headers on `prev`, one second apart from `t0`.
+fn xec_run(prev: [u8; 32], n: u64, t0: u64) -> Vec<[u8; 80]> {
+    let mut out = Vec::new();
+    let mut p = prev;
+    for k in 0..n {
+        let h = header80(0x2000_0000, p, [1; 32], t0 + k, REG, Some(PowHash::Sha256d));
+        p = sha256d(&h);
+        out.push(h);
+    }
+    out
+}
+
+#[test]
+fn finality_prunes_the_relay_store() {
+    use z0_mining::relay::RELAY_STORE_DEPTH;
+    let mut p = same_script_registry(u64::MAX);
+    p.chains[0].max_headers_per_block = 64;
+    let mut c = chain_with(p);
+    let mine_plain = |aux: [u8; 32], t: &U320| Built { seal: Seal::AuxPow(z0_mining::miner::mine(aux, Z0_ID, t, None, 0)), anchors: vec![] };
+    let mut tip = c.ledger().genesis_id();
+    let mut prev = sha256d(&xec_genesis());
+    let blocks = (RELAY_STORE_DEPTH + 3_000) / 64 + 1;
+    let mut first = None;
+    let mut most = 0;
+    // 64 parent headers a block; the block 20 below the tip is final.
+    for k in 0..blocks {
+        let hs = xec_run(prev, 64, G - 3000 + 64 * k);
+        first.get_or_insert(sha256d(&hs[0]));
+        prev = sha256d(&hs[63]);
+        tip = submit(&mut c, tip, SHA, G + 100 * (k + 1), vec![batch(XEC, &hs)], vec![], mine_plain).unwrap().0;
+        if k >= 20 {
+            c.finalize(k - 19).unwrap();
+        }
+        most = most.max(c.relay_headers_stored() as u64);
+    }
+    // The depth no rule reads below, one pruning step, what 21 blocks relay above the final
+    // one, and the four checkpoints.
+    assert!(most >= RELAY_STORE_DEPTH && most <= RELAY_STORE_DEPTH + 1_024 + 21 * 64 + 5, "{most}");
+    assert!(c.relay_node(XEC, &first.unwrap()).is_none());
+    assert_eq!(c.relay_tip(&tip, XEC).unwrap().1.height, XEC_CP + 64 * blocks);
+    let hs = xec_run(prev, 64, G - 3000 + 64 * blocks);
+    assert!(submit(&mut c, tip, SHA, G + 100 * (blocks + 1), vec![batch(XEC, &hs)], vec![], mine_plain).is_ok());
+}
+
+#[test]
+fn a_template_keeps_inside_the_window() {
+    use z0_mining::relay::RELAY_WINDOW;
+    let mut p = same_script_registry(u64::MAX);
+    p.chains[0].max_headers_per_block = 64;
+    let mut c = chain_with(p);
+    let mine_plain = |aux: [u8; 32], t: &U320| Built { seal: Seal::AuxPow(z0_mining::miner::mine(aux, Z0_ID, t, None, 0)), anchors: vec![] };
+    let cp = sha256d(&xec_genesis());
+    let blocks = RELAY_WINDOW / 64 + 2;
+    let main = xec_run(cp, 64 * blocks, G - 3000);
+    let mut tip = c.ledger().genesis_id();
+    for k in 0..blocks {
+        tip = submit(&mut c, tip, SHA, G + 100 * (k + 1), vec![batch(XEC, &main[(64 * k) as usize..(64 * k + 64) as usize])], vec![], mine_plain).unwrap().0;
+    }
+    let top = XEC_CP + 64 * blocks;
+    let at = |height: u64| sha256d(&main[(height - XEC_CP - 1) as usize]);
+    let on = |height: u64, salt: u8| header80(0x2000_0000, at(height), [salt; 32], G - 3000 + (height - XEC_CP), REG, Some(PowHash::Sha256d)).to_vec();
+    let edge = top - RELAY_WINDOW;
+    let (deep, inside, next) = (on(edge - 1, 7), on(edge, 7), on(top, 1));
+    let on_checkpoint = header80(0x2000_0000, cp, [7; 32], G - 2999, REG, Some(PowHash::Sha256d)).to_vec();
+    let t = G + 100 * (blocks + 1);
+    // Only what the window admits goes into a template, in an order a block may carry: after
+    // `next` the window has moved and `inside` is below it.
+    let pool = vec![deep.clone(), on_checkpoint.clone(), inside.clone(), next.clone()];
+    assert_eq!(c.plan_relay(&tip, XEC, &pool, t), vec![inside.clone(), next.clone()]);
+    assert_eq!(c.plan_relay(&tip, XEC, &[next.clone(), inside.clone()], t), vec![next.clone()]);
+    let err = |r: Result<_, ChainError>| match r {
+        Err(ChainError::Anchor(AnchorError::Relay(e))) => e,
+        other => panic!("{other:?}"),
+    };
+    let one = |h: &Vec<u8>| vec![RelayBatch { chain: XEC, headers: vec![h.clone()] }];
+    assert!(matches!(err(submit(&mut c, tip, SHA, t, one(&deep), vec![], mine_plain)), RelayError::TooDeep | RelayError::UnknownPrev));
+    assert_eq!(err(submit(&mut c, tip, SHA, t, one(&on_checkpoint), vec![], mine_plain)), RelayError::TooDeep);
+    let wrong_order = vec![RelayBatch { chain: XEC, headers: vec![next.clone(), inside.clone()] }];
+    assert_eq!(err(submit(&mut c, tip, SHA, t, wrong_order, vec![], mine_plain)), RelayError::TooDeep);
+    let planned = vec![RelayBatch { chain: XEC, headers: c.plan_relay(&tip, XEC, &pool, t) }];
+    assert!(submit(&mut c, tip, SHA, t, planned, vec![], mine_plain).is_ok());
+}
+
+#[test]
 fn relay_views_are_per_z0_branch_and_forks_follow_most_work() {
     let mut c = chain_with(same_script_registry(u64::MAX));
     let g = c.ledger().genesis_id();
@@ -737,50 +951,120 @@ fn activation_heights_gate_relay_and_anchors() {
     .unwrap();
 }
 
-// ---------- Dogecoin: co-child and parent anchors ----------
+// ---------- Scrypt: Litecoin parent, Dogecoin co-child and parent ----------
 
-/// A Scrypt seal whose AuxPoW parent is `parent_version`/`parent_prev` (a synthetic header, or
-/// a Litecoin block: z0 cannot tell, and does not need to), with DOGE as a co-child anchor.
-fn doge_cochild_seal(aux: [u8; 32], z0_target: &U320, doge_prev: [u8; 32], doge_height: u64, doge_pay: Vec<(u64, Vec<u8>)>, tamper: impl Fn(&mut AnchorProof)) -> Built {
+const LTC: u8 = 5;
+const LTC_CP: u64 = 9000;
+
+fn ltc_treasury() -> Vec<u8> {
+    [vec![0x00, 0x14], vec![0x33; 20]].concat()
+}
+
+fn ltc_genesis() -> [u8; 80] {
+    header80(0x2000_0000, [0; 32], [3; 32], G - 3600, REG, None)
+}
+
+fn ltc_headers(prev: [u8; 32], n: usize, t0: u64) -> Vec<[u8; 80]> {
+    let mut out = Vec::new();
+    let mut p = prev;
+    for k in 0..n {
+        let h = header80(0x2000_0000, p, [k as u8 + 0x60; 32], t0 + 150 * k as u64, REG, Some(PowHash::Scrypt));
+        p = sha256d(&h);
+        out.push(h);
+    }
+    out
+}
+
+/// The test registry plus a Litecoin-shaped Scrypt parent (no co-child position).
+fn ltc_registry(required_from: u64) -> AnchorParams {
+    let mut p = registry(required_from);
+    let parent_only = Positions { parent: true, cochild: None };
+    p.chains.push(entry(LTC, "LTC", vec![ProofFamily::ScryptAuxPow], parent_only, HeaderFormat::Bitcoin80(PowHash::Scrypt), DifficultyRule::Fixed { bits: REG }, checkpoint_of(&ltc_genesis(), LTC_CP), 3, ltc_treasury()));
+    p
+}
+
+/// The parent of a Scrypt seal: an LTC block on `prev` at `height` paying `pay`, or (None) a
+/// synthetic header that belongs to no chain, paying the dev script.
+struct LtcParent {
+    prev: [u8; 32],
+    height: u64,
+    pay: Vec<(u64, Vec<u8>)>,
+}
+
+fn ltc_parent(prev: [u8; 32], height: u64) -> Option<LtcParent> {
+    Some(LtcParent { prev, height, pay: vec![(50_000, ltc_treasury())] })
+}
+
+/// A Scrypt seal with DOGE as a co-child anchor next to z0, under `parent`.
+fn doge_cochild_seal(aux: [u8; 32], z0_target: &U320, parent: &Option<LtcParent>, doge_prev: [u8; 32], doge_height: u64, doge_pay: Vec<(u64, Vec<u8>)>, tamper: impl Fn(&mut AnchorProof)) -> Built {
     let doge_cb = coinbase(doge_height, None, &doge_pay);
     let doge_hdr = header80(0x0062_0104, doge_prev, sha256d(&doge_cb), G + 30, REG, None);
     let t = tree(aux, Some(sha256d(&doge_hdr)), 2);
-    // The parent coinbase (a synthetic or Litecoin parent) pays the dev rule; z0 commits here.
-    let parent_cb = coinbase(123, Some((t.root, t.size, t.nonce)), &[(1, test_script())]);
-    let seal = auxpow(parent_cb, &t, 0x2000_0000, [0xAA; 32], G + 30, 0x1e0f_ffff, PowHash::Scrypt, z0_target);
+    let mm = Some((t.root, t.size, t.nonce));
+    let (seal, mut anchors) = match parent {
+        Some(p) => (auxpow(coinbase(p.height, mm, &p.pay), &t, 0x2000_0000, p.prev, G + 30, REG, PowHash::Scrypt, z0_target), vec![AnchorProof::Parent { chain: LTC }]),
+        None => (auxpow(coinbase(123, mm, &[(1, test_script())]), &t, 0x2000_0000, [0xAA; 32], G + 30, 0x1e0f_ffff, PowHash::Scrypt, z0_target), vec![]),
+    };
     let (branch, index) = t.doge.unwrap();
     let mut proof = AnchorProof::CoChild { chain: DOGE, child_header: doge_hdr, chain_index: index, chain_branch: branch, child_coinbase: doge_cb, coinbase_branch: vec![] };
     tamper(&mut proof);
-    Built { seal: Seal::ScryptAuxPow(seal), anchors: vec![proof] }
+    anchors.push(proof);
+    Built { seal: Seal::ScryptAuxPow(seal), anchors }
 }
 
-fn doge_chain(required_from: u64) -> (Chain, [u8; 64], Vec<[u8; 80]>) {
-    let mut c = chain_with(registry(required_from));
+/// An LTC-parent Scrypt seal without co-children.
+fn ltc_seal(aux: [u8; 32], z0_target: &U320, p: &LtcParent) -> Built {
+    let t = tree(aux, None, 0);
+    let cb = coinbase(p.height, Some((t.root, t.size, t.nonce)), &p.pay);
+    Built { seal: Seal::ScryptAuxPow(auxpow(cb, &t, 0x2000_0000, p.prev, G + 30, REG, PowHash::Scrypt, z0_target)), anchors: vec![AnchorProof::Parent { chain: LTC }] }
+}
+
+const LD: [(u8, u8); 2] = [(0, LTC), (1, DOGE)];
+
+/// Block 1 (QPoW, exempt under the dev flag) relays three DOGE and three LTC headers.
+fn doge_chain(required_from: u64) -> (Chain, [u8; 64], Vec<[u8; 80]>, [u8; 32]) {
+    let mut c = chain_with(ltc_registry(required_from));
     let g = c.ledger().genesis_id();
     let hs = doge_headers(sha256d(&doge_genesis()), 3, G - 300);
-    // The relay is family-agnostic: a QPoW block (exempt under the dev flag) relays DOGE.
+    let ls = ltc_headers(sha256d(&ltc_genesis()), 3, G - 500);
     let qpow = |aux: [u8; 32], t: &U320| Built {
         seal: Seal::Qpow(z0_qpow::mine(z0_qpow::test_header(2, TreasuryParams::dev().quantus_rewards_preimage), aux, &t.to_be_bytes().unwrap(), 1 << 20).unwrap()),
         anchors: vec![],
     };
-    let (b1, _) = submit(&mut c, g, QPOW, G + 60, vec![batch(DOGE, &hs)], vec![], qpow).unwrap();
-    (c, b1, hs)
+    let (b1, _) = submit(&mut c, g, QPOW, G + 60, vec![batch(DOGE, &hs), batch(LTC, &ls)], vec![], qpow).unwrap();
+    (c, b1, hs, sha256d(&ls[2]))
 }
 
 #[test]
-fn doge_only_cochild_anchoring() {
-    let (mut c, b1, hs) = doge_chain(2);
+fn a_cochild_alone_never_anchors_a_seal() {
+    for required_from in [2, 100] {
+        let (mut c, b1, hs, _) = doge_chain(required_from);
+        let tip = sha256d(&hs[2]);
+        let r = submit(&mut c, b1, SCRYPT, G + 120, vec![], vec![(1, DOGE)], |aux, t| doge_cochild_seal(aux, t, &None, tip, DOGE_CP + 4, vec![(50_000, doge_treasury())], |_| {}));
+        assert_eq!(anchor_err(r), AnchorError::NoParent, "required from {required_from}");
+    }
+    // Before `required_from` a seal without anchors keeps the network-wide SOAP rule.
+    let (mut c, b1, _, _) = doge_chain(100);
+    let plain = |aux: [u8; 32], t: &U320| Built { seal: Seal::ScryptAuxPow(z0_mining::miner::mine_with_pow(aux, Z0_ID, t, None, 0, PowHash::Scrypt, |r, n, k| z0_mining::miner::coinbase_with_commitment(r, n, k, b"soap"))), anchors: vec![] };
+    submit(&mut c, b1, SCRYPT, G + 120, vec![], vec![], plain).unwrap();
+}
+
+#[test]
+fn ltc_parent_with_doge_cochild() {
+    let (mut c, b1, hs, ltc) = doge_chain(2);
     let tip = sha256d(&hs[2]);
     let pay = vec![(50_000, doge_treasury())];
     let h = DOGE_CP + 4;
-    // A DOGE-only (or LTC + DOGE) pool: valid with the DOGE co-child anchor alone.
-    let (b2, how) = submit(&mut c, b1, SCRYPT, G + 120, vec![], vec![(1, DOGE)], |aux, t| doge_cochild_seal(aux, t, tip, h, pay.clone(), |_| {})).unwrap();
-    assert_eq!(how, Submitted::Extended);
+    let lp = ltc_parent(ltc, LTC_CP + 4);
+    // LTC alone, and LTC + DOGE: both coinbases pay their own treasury.
+    submit(&mut c, b1, SCRYPT, G + 120, vec![], vec![(0, LTC)], |aux, t| ltc_seal(aux, t, lp.as_ref().unwrap())).unwrap();
+    let (b2, _) = submit(&mut c, b1, SCRYPT, G + 120, vec![], LD.to_vec(), |aux, t| doge_cochild_seal(aux, t, &lp, tip, h, pay.clone(), |_| {})).unwrap();
     let bad = |tamper: fn(&mut AnchorProof), prev: [u8; 32], height: u64, pay: Vec<(u64, Vec<u8>)>| {
-        move |aux, t: &U320| doge_cochild_seal(aux, t, prev, height, pay.clone(), tamper)
+        let lp = ltc_parent(ltc, LTC_CP + 4);
+        move |aux, t: &U320| doge_cochild_seal(aux, t, &lp, prev, height, pay.clone(), tamper)
     };
-    let mut try_ = |f| anchor_err(submit(&mut c, b2, SCRYPT, G + 180, vec![], vec![(1, DOGE)], f));
-    // DOGE coinbase not paying the treasury.
+    let mut try_ = |f| anchor_err(submit(&mut c, b2, SCRYPT, G + 180, vec![], LD.to_vec(), f));
+    // A passing LTC parent does not excuse a declared DOGE co-child that underpays.
     assert_eq!(try_(bad(|_| {}, tip, h, vec![(50_000, vec![0x51])])), AnchorError::Underpaid { paid: 0, required: 50_000 });
     // Wrong slot index, or a branch that does not lead to z0's tree root.
     assert_eq!(try_(bad(|p| if let AnchorProof::CoChild { chain_index, .. } = p { *chain_index ^= 1 }, tip, h, pay.clone())), AnchorError::ChildSlot);
@@ -789,50 +1073,146 @@ fn doge_only_cochild_anchoring() {
     assert_eq!(try_(bad(|p| if let AnchorProof::CoChild { child_header, .. } = p { child_header[68] ^= 1 }, tip, h, pay.clone())), AnchorError::ChildSlot);
     // A DOGE coinbase not in the DOGE header's merkle root.
     assert_eq!(try_(bad(|p| if let AnchorProof::CoChild { child_coinbase, .. } = p { child_coinbase.push(0) }, tip, h, pay.clone())), AnchorError::CoinbaseMerkle);
-    // A fake DOGE tip, and a stale one.
+    // A fake DOGE tip.
     assert_eq!(try_(bad(|_| {}, [0x99; 32], h, pay.clone())), AnchorError::UnknownAnchor);
     // A DOGE child header without the AuxPoW flag.
     assert_eq!(try_(bad(|p| if let AnchorProof::CoChild { child_header, .. } = p { child_header[1] = 0 }, tip, h, pay.clone())), AnchorError::ChildVersion);
 }
 
 #[test]
-fn doge_stale_tip_and_freshness_window() {
-    let (mut c, b1, hs) = doge_chain(0);
+fn the_ltc_parent_coinbase_always_pays_the_ltc_treasury() {
+    let (mut c, b1, hs, ltc) = doge_chain(2);
+    let tip = sha256d(&hs[2]);
+    let doge_pay = vec![(50_000, doge_treasury())];
+    let with = |pay: Vec<(u64, Vec<u8>)>, height: u64| Some(LtcParent { prev: ltc, height, pay });
+    let mut try_ = |p: Option<LtcParent>| anchor_err(submit(&mut c, b1, SCRYPT, G + 120, vec![], LD.to_vec(), |aux, t| doge_cochild_seal(aux, t, &p, tip, DOGE_CP + 4, doge_pay.clone(), |_| {})));
+    // Paying the miners, the DOGE treasury or the network-wide script is not paying LTC's.
+    for script in [vec![0x51], doge_treasury(), test_script()] {
+        assert_eq!(try_(with(vec![(50_000, script)], LTC_CP + 4)), AnchorError::Underpaid { paid: 0, required: 50_000 });
+    }
+    // Part of it: 100% is the share.
+    assert_eq!(try_(with(vec![(49_999, ltc_treasury()), (1, vec![0x51])], LTC_CP + 4)), AnchorError::Underpaid { paid: 49_999, required: 50_000 });
+    // Below the LTC subsidy, and a BIP34 height that is not the anchor's next.
+    assert_eq!(try_(with(vec![(10_000, ltc_treasury())], LTC_CP + 4)), AnchorError::Underpaid { paid: 10_000, required: 50_000 });
+    assert_eq!(try_(with(vec![(50_000, ltc_treasury())], LTC_CP + 3)), AnchorError::Bip34);
+    // A parent header on a tip nobody relayed (a synthetic or unknown-chain block declared as LTC).
+    assert_eq!(try_(Some(LtcParent { prev: [0xAA; 32], height: LTC_CP + 4, pay: vec![(50_000, ltc_treasury())] })), AnchorError::UnknownAnchor);
+}
+
+#[test]
+fn parent_declarations_unknown_duplicate_and_two_parents() {
+    let (mut c, b1, hs, ltc) = doge_chain(0);
+    let tip = sha256d(&hs[2]);
     let pay = vec![(50_000, doge_treasury())];
+    let lp = ltc_parent(ltc, LTC_CP + 4);
+    let mut with = |declared: Vec<(u8, u8)>, edit: fn(&mut Vec<AnchorProof>)| {
+        anchor_err(submit(&mut c, b1, SCRYPT, G + 120, vec![], declared, |aux, t| {
+            let mut b = doge_cochild_seal(aux, t, &lp, tip, DOGE_CP + 4, pay.clone(), |_| {});
+            edit(&mut b.anchors);
+            b
+        }))
+    };
+    // A parent from a chain the registry does not list.
+    assert_eq!(with(vec![(0, 99), (1, DOGE)], |a| a[0] = AnchorProof::Parent { chain: 99 }), AnchorError::UnknownChain(99));
+    // DOGE declared twice, and two parents (one header cannot be both).
+    assert_eq!(with(vec![(0, LTC), (1, DOGE), (1, DOGE)], |a| a.push(a[1].clone())), AnchorError::Duplicate(DOGE));
+    assert_eq!(with(vec![(0, LTC), (0, DOGE), (1, DOGE)], |a| a.insert(1, AnchorProof::Parent { chain: DOGE })), AnchorError::Duplicate(DOGE));
+    assert_eq!(with(vec![(0, LTC), (0, XEC)], |a| a[1] = AnchorProof::Parent { chain: XEC }), AnchorError::FamilyNotAnchored(XEC));
+    let mut p = ltc_registry(0);
+    p.chains.push(entry(6, "LTC2", vec![ProofFamily::ScryptAuxPow], Positions { parent: true, cochild: None }, HeaderFormat::Bitcoin80(PowHash::Scrypt), DifficultyRule::Fixed { bits: REG }, checkpoint_of(&ltc_genesis(), LTC_CP), 3, ltc_treasury()));
+    let mut c2 = chain_with(p);
+    let g = c2.ledger().genesis_id();
+    let ls = ltc_headers(sha256d(&ltc_genesis()), 3, G - 500);
+    let r = submit(&mut c2, g, SCRYPT, G + 60, vec![batch(LTC, &ls)], vec![(0, LTC), (0, 6)], |aux, t| {
+        let mut b = ltc_seal(aux, t, &LtcParent { prev: sha256d(&ls[2]), height: LTC_CP + 4, pay: vec![(50_000, ltc_treasury())] });
+        b.anchors.push(AnchorProof::Parent { chain: 6 });
+        b
+    });
+    assert_eq!(anchor_err(r), AnchorError::NoParent);
+}
+
+#[test]
+fn doge_stale_tip_and_freshness_window() {
+    let (mut c, b1, hs, ltc) = doge_chain(0);
+    let pay = vec![(50_000, doge_treasury())];
+    let lp = ltc_parent(ltc, LTC_CP + 4);
     // Relay 5 more DOGE headers: the old tip hs[2] is then 5 below (N = 5, valid), hs[1] is 6.
     let more = doge_headers(sha256d(&hs[2]), 5, G - 200);
-    let (b2, _) = submit(&mut c, b1, SCRYPT, G + 120, vec![batch(DOGE, &more)], vec![(1, DOGE)], |aux, t| {
-        doge_cochild_seal(aux, t, sha256d(&more[4]), DOGE_CP + 9, pay.clone(), |_| {})
+    let (b2, _) = submit(&mut c, b1, SCRYPT, G + 120, vec![batch(DOGE, &more)], LD.to_vec(), |aux, t| {
+        doge_cochild_seal(aux, t, &lp, sha256d(&more[4]), DOGE_CP + 9, pay.clone(), |_| {})
     })
     .unwrap();
-    assert!(submit(&mut c, b2, SCRYPT, G + 180, vec![], vec![(1, DOGE)], |aux, t| doge_cochild_seal(aux, t, sha256d(&hs[2]), DOGE_CP + 4, pay.clone(), |_| {})).is_ok());
-    let r = submit(&mut c, b2, SCRYPT, G + 180, vec![], vec![(1, DOGE)], |aux, t| doge_cochild_seal(aux, t, sha256d(&hs[1]), DOGE_CP + 3, pay.clone(), |_| {}));
+    assert!(submit(&mut c, b2, SCRYPT, G + 180, vec![], LD.to_vec(), |aux, t| doge_cochild_seal(aux, t, &lp, sha256d(&hs[2]), DOGE_CP + 4, pay.clone(), |_| {})).is_ok());
+    let r = submit(&mut c, b2, SCRYPT, G + 180, vec![], LD.to_vec(), |aux, t| doge_cochild_seal(aux, t, &lp, sha256d(&hs[1]), DOGE_CP + 3, pay.clone(), |_| {}));
+    assert_eq!(anchor_err(r), AnchorError::Stale);
+    // A fresh DOGE co-child does not carry a stale LTC parent: LTC N = 3.
+    let more = ltc_headers(ltc, 4, G - 50);
+    let (b3, _) = submit(&mut c, b2, SCRYPT, G + 180, vec![batch(LTC, &more)], LD.to_vec(), |aux, t| {
+        doge_cochild_seal(aux, t, &ltc_parent(sha256d(&more[3]), LTC_CP + 8), sha256d(&hs[2]), DOGE_CP + 4, pay.clone(), |_| {})
+    })
+    .unwrap();
+    let r = submit(&mut c, b3, SCRYPT, G + 240, vec![], LD.to_vec(), |aux, t| doge_cochild_seal(aux, t, &lp, sha256d(&hs[2]), DOGE_CP + 4, pay.clone(), |_| {}));
     assert_eq!(anchor_err(r), AnchorError::Stale);
 }
 
 #[test]
 fn doge_as_parent_anchor() {
-    let (mut c, b1, hs) = doge_chain(0);
+    let (mut c, b1, hs, _) = doge_chain(0);
     let tip = sha256d(&hs[2]);
-    let make = |version: u32| {
+    let make = |version: u32, pay: Vec<u8>| {
         move |aux: [u8; 32], tgt: &U320| {
             let t = tree(aux, None, 0);
-            // The coinbase pays the dev script (the network-wide SOAP rule needs 100% there).
-            let cb = coinbase(DOGE_CP + 4, Some((t.root, t.size, t.nonce)), &[(50_000, test_script())]);
+            let cb = coinbase(DOGE_CP + 4, Some((t.root, t.size, t.nonce)), &[(50_000, pay)]);
             Built { seal: Seal::ScryptAuxPow(auxpow(cb, &t, version, tip, G + 30, REG, PowHash::Scrypt, tgt)), anchors: vec![AnchorProof::Parent { chain: DOGE }] }
         }
     };
-    // With the registry's DOGE treasury script, a coinbase paying only the dev script fails R5.
-    assert_eq!(anchor_err(submit(&mut c, b1, SCRYPT, G + 120, vec![], vec![(0, DOGE)], make(0x0062_0004))), AnchorError::Underpaid { paid: 0, required: 50_000 });
-    // Same-script registry: a plain DOGE block mined as z0's parent is a valid anchor.
-    let mut p = same_script_registry(0);
-    p.chains[1].treasury.script = test_script();
-    let mut c2 = chain_with(p);
-    let g = c2.ledger().genesis_id();
-    let (d1, _) = submit(&mut c2, g, SCRYPT, G + 60, vec![batch(DOGE, &hs)], vec![(0, DOGE)], make(0x0062_0004)).unwrap();
+    // A DOGE block mined directly as z0's parent pays the DOGE treasury; the dev script is not it.
+    assert_eq!(anchor_err(submit(&mut c, b1, SCRYPT, G + 120, vec![], vec![(0, DOGE)], make(0x0062_0004, test_script()))), AnchorError::Underpaid { paid: 0, required: 50_000 });
+    let (d1, _) = submit(&mut c, b1, SCRYPT, G + 120, vec![], vec![(0, DOGE)], make(0x0062_0004, doge_treasury())).unwrap();
     // A DOGE parent with the AuxPoW flag, or without DOGE's chain id, is not a DOGE block.
-    assert_eq!(anchor_err(submit(&mut c2, d1, SCRYPT, G + 120, vec![], vec![(0, DOGE)], make(0x0062_0104))), AnchorError::ParentVersion);
-    assert_eq!(anchor_err(submit(&mut c2, d1, SCRYPT, G + 120, vec![], vec![(0, DOGE)], make(0x2000_0000))), AnchorError::ParentVersion);
+    assert_eq!(anchor_err(submit(&mut c, d1, SCRYPT, G + 180, vec![], vec![(0, DOGE)], make(0x0062_0104, doge_treasury()))), AnchorError::ParentVersion);
+    assert_eq!(anchor_err(submit(&mut c, d1, SCRYPT, G + 180, vec![], vec![(0, DOGE)], make(0x2000_0000, doge_treasury()))), AnchorError::ParentVersion);
+}
+
+#[test]
+fn both_digibyte_lanes_pay_the_digibyte_treasury() {
+    let dgb_treasury = [vec![0x00, 0x14], vec![0x44; 20]].concat();
+    let both = vec![ProofFamily::Sha256dAuxPow, ProofFamily::ScryptAuxPow];
+    let cp = header80(0x2000_0202, [0; 32], [4; 32], G - 3600, REG, None);
+    let mut p = registry(0);
+    p.chains.retain(|c| c.id != DGB);
+    p.chains.push(entry(DGB, "DGB", both, Positions { parent: true, cochild: None }, HeaderFormat::DgbMultiAlgo { odo_interval: 864_000 }, DifficultyRule::Fixed { bits: REG }, checkpoint_of(&cp, 1000), 20, dgb_treasury.clone()));
+    let mut c = chain_with(p);
+    let g = c.ledger().genesis_id();
+    let mut hs = Vec::new();
+    let mut prev = sha256d(&cp);
+    for k in 0..3u8 {
+        let h = header80(0x2000_0202, prev, [k + 0x70; 32], G - 300 + 75 * k as u64, REG, Some(PowHash::Sha256d));
+        prev = sha256d(&h);
+        hs.push(h);
+    }
+    let tip = sha256d(&hs[2]);
+    let seal = |scrypt: bool, version: u32, pay: Vec<u8>| {
+        move |aux: [u8; 32], tgt: &U320| {
+            let t = tree(aux, None, 0);
+            let cb = coinbase(1004, Some((t.root, t.size, t.nonce)), &[(50_000, pay)]);
+            let pow = if scrypt { PowHash::Scrypt } else { PowHash::Sha256d };
+            let a = auxpow(cb, &t, version, tip, G + 30, REG, pow, tgt);
+            Built { seal: if scrypt { Seal::ScryptAuxPow(a) } else { Seal::AuxPow(a) }, anchors: vec![AnchorProof::Parent { chain: DGB }] }
+        }
+    };
+    let relay = || vec![batch(DGB, &hs)];
+    // SHA256d lane: the DGB coinbase pays the DGB treasury, not the network-wide script.
+    let r = submit(&mut c, g, SHA, G + 60, relay(), vec![(0, DGB)], seal(false, 0x2000_0202, test_script()));
+    assert_eq!(anchor_err(r), AnchorError::Underpaid { paid: 0, required: 50_000 });
+    let (b1, _) = submit(&mut c, g, SHA, G + 60, relay(), vec![(0, DGB)], seal(false, 0x2000_0202, dgb_treasury.clone())).unwrap();
+    // Scrypt lane: the parent carries the scrypt algo and pays the same DGB treasury.
+    let mut try_ = |version: u32, pay: Vec<u8>| submit(&mut c, b1, SCRYPT, G + 120, vec![], vec![(0, DGB)], seal(true, version, pay));
+    assert_eq!(anchor_err(try_(0x2000_0202, dgb_treasury.clone())), AnchorError::ParentVersion);
+    assert_eq!(anchor_err(try_(0x2000_0002, test_script())), AnchorError::Underpaid { paid: 0, required: 50_000 });
+    try_(0x2000_0002, dgb_treasury.clone()).unwrap();
+    let plain = |aux: [u8; 32], t: &U320| Built { seal: Seal::ScryptAuxPow(z0_mining::miner::mine_with_pow(aux, Z0_ID, t, None, 0, PowHash::Scrypt, |r, n, k| z0_mining::miner::coinbase_with_commitment(r, n, k, b"soap"))), anchors: vec![] };
+    assert_eq!(anchor_err(submit(&mut c, b1, SCRYPT, G + 120, vec![], vec![], plain)), AnchorError::Missing);
 }
 
 // ---------- stubs: DigiByte and Quantus ----------
@@ -974,45 +1354,14 @@ mod governance {
     }
 
     #[test]
-    fn treasury_switches_at_activation_and_follows_reorgs() {
+    fn treasury_change_is_refused() {
         let mut c = gov_chain();
         let g = c.ledger().genesis_id();
         let set = update(&c, 0, 1 + DELAY, ActionKind::SetTreasury, encode_set_treasury(TreasuryTarget::Sha256d, &new_script()));
-        let (b1, _) = submit_stake(&mut c, g, SHA, G + 60, vec![], vec![], vec![set], plain(test_script())).unwrap();
-        assert_eq!(c.governance(&b1).unwrap().pending_at(1).count(), 1);
-        let (b2, _) = submit(&mut c, b1, SHA, G + 90, vec![], vec![], plain(test_script())).unwrap();
-        // Height 3: still the old script; the new one underpays.
-        assert!(matches!(submit(&mut c, b2, SHA, G + 120, vec![], vec![], plain(new_script())), Err(ChainError::Treasury(_))));
-        let (b3, _) = submit(&mut c, b2, SHA, G + 120, vec![], vec![], plain(test_script())).unwrap();
-        assert_eq!(c.tip_registry().treasury.sha256d_script, new_script(), "the next block is at the activation height");
-        // Height 4 = activation: the old script is refused, the new one is valid.
-        assert!(matches!(submit(&mut c, b3, SHA, G + 150, vec![], vec![], plain(test_script())), Err(ChainError::Treasury(_))));
-        let (b4, how) = submit(&mut c, b3, SHA, G + 150, vec![], vec![], plain(new_script())).unwrap();
-        assert_eq!(how, Submitted::Extended);
-        assert_eq!(c.ledger().tip_id(), b4);
-
-        // A heavier branch from genesis without the update keeps the old script at height 4+.
-        let mut parent = g;
-        for k in 0..6u64 {
-            let (id, _) = submit(&mut c, parent, SHA, G + 61 + 30 * k, vec![], vec![], plain(test_script())).unwrap();
-            parent = id;
-        }
-        assert_eq!(c.ledger().tip_id(), parent, "reorganized to the branch without the update");
-        assert_eq!(c.ledger().governance_state().next_sequence(), 0);
-        assert_eq!(c.tip_registry().treasury.sha256d_script, test_script());
-        assert!(matches!(submit(&mut c, parent, SHA, G + 300, vec![], vec![], plain(new_script())), Err(ChainError::Treasury(_))));
-    }
-
-    #[test]
-    fn cancelled_treasury_change_never_applies() {
-        let mut c = gov_chain();
-        let g = c.ledger().genesis_id();
-        let set = update(&c, 0, 1 + DELAY, ActionKind::SetTreasury, encode_set_treasury(TreasuryTarget::Sha256d, &new_script()));
-        let (b1, _) = submit_stake(&mut c, g, SHA, G + 60, vec![], vec![], vec![set], plain(test_script())).unwrap();
-        let cancel = update(&c, 1, 2, ActionKind::Cancel, 0u64.to_be_bytes().to_vec());
-        let (b2, _) = submit_stake(&mut c, b1, SHA, G + 90, vec![], vec![], vec![cancel], plain(test_script())).unwrap();
-        let (b3, _) = submit(&mut c, b2, SHA, G + 120, vec![], vec![], plain(test_script())).unwrap();
-        let (_b4, _) = submit(&mut c, b3, SHA, G + 150, vec![], vec![], plain(test_script())).unwrap();
+        let r = submit_stake(&mut c, g, SHA, G + 60, vec![], vec![], vec![set], plain(test_script()));
+        assert!(matches!(r, Err(ChainError::Governance(GovernanceReject::Policy(ref why))) if why.contains("hard fork")), "{r:?}");
+        let (b1, _) = submit(&mut c, g, SHA, G + 60, vec![], vec![], plain(test_script())).unwrap();
+        assert!(matches!(submit(&mut c, b1, SHA, G + 90, vec![], vec![], plain(new_script())), Err(ChainError::Treasury(_))));
         assert_eq!(c.tip_registry().treasury.sha256d_script, test_script());
     }
 
@@ -1036,7 +1385,7 @@ mod governance {
             refused(submit_stake(&mut c, g, SHA, G + 60, vec![], vec![], vec![tx], plain(test_script())));
         }
         // One signature of two.
-        let tx = update(&c, 0, 1 + DELAY, ActionKind::SetTreasury, encode_set_treasury(TreasuryTarget::Sha256d, &new_script()));
+        let tx = update(&c, 0, 1 + DELAY, ActionKind::AddChain, b"XEC2".to_vec());
         let mut u = RegistryUpdate::from_bytes(&tx.statement).unwrap();
         u.signatures.truncate(1);
         let r = submit_stake(&mut c, g, SHA, G + 60, vec![], vec![], vec![u.to_stake_tx()], plain(test_script()));

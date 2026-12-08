@@ -20,17 +20,17 @@
 use std::sync::Arc;
 
 use openvm_circuit_primitives::var_range::VariableRangeCheckerChip;
-use openvm_stark_backend::proof::Proof;
+use openvm_stark_backend::{proof::Proof, AirRef};
 use payment_air::{
     merkle::DIG,
     mldsa::{D2Key, PK_BYTES, SIG_BYTES},
     mldsa_air::{add_mldsa_program, build_mldsa_airs, MldsaIn, MldsaNative, MldsaObjs, NTT_OUT, SIGNATURE_CONTEXT},
     mldsa_v1key::{add_v1_key_program, build_v1_key_airs, V1KeyObjs},
     ntt::{ntt_air, range_bus, ModParams, Q_DSA},
-    program::{build, evaluate, ObjId, Program, Seg, Witness},
+    program::{build, evaluate, Native, ObjId, Program, Seg, Witness},
     programs::{MERKLE_LEAF_DOMAIN, MERKLE_NODE_DOMAIN},
     sponge::{RATE_SHA3_512, SHA3_DOMAIN},
-    verifier::{ExpectedStatement, ShapeVerifier, VerifyError},
+    verifier::{zero_witness, ExpectedStatement, ShapeVerifier, VerifyError},
     SC,
 };
 use z0_stake::{leave_epoch_in_range, StakeParams, TransportUnbondContext, UnbondStatement};
@@ -137,7 +137,7 @@ pub fn public_unbond_with(statement_bytes: &[u8], ctx: &TransportUnbondContext, 
         return Err("anchor not accepted".into());
     }
     let epoch = ctx.parent_height.checked_add(1).map(|h| params.epoch_of(h)).ok_or("height exhausted")?;
-    if st.request_epoch != epoch || !leave_epoch_in_range(epoch, st.leave_epoch) {
+    if st.request_epoch != epoch || !leave_epoch_in_range(params, epoch, st.leave_epoch) {
         return Err("wrong request epoch".into());
     }
     if !params.is_denomination(st.denomination) {
@@ -275,7 +275,21 @@ pub fn build_unbond_with(f: &UnbondFields, expected: &TransportUnbondContext, pa
     w.bytes.insert(ids.dsa.w1e, nat.w1e.clone());
     w.bits = (0..DEPTH).map(|l| (f.index >> l) & 1 == 1).collect();
     let nv = evaluate(&p, &w);
-    let built = build(&p, &nv);
+    Ok(assemble(p, ids, &nv, &key, &nat))
+}
+
+/// The AIRs of the unbond program without a witness, in key order; a verifier rebuilds the
+/// preprocessed commitment of the key from them.
+pub fn setup_airs() -> Vec<AirRef<SC>> {
+    let (p, ids) = unbond_program();
+    let nv = evaluate(&p, &zero_witness(&p));
+    let key = D2Key::from_pk(&[0; PK_BYTES]);
+    let nat = MldsaNative::new(&key.a_hat, &key.t1_2d_hat, &[0; SIG_BYTES]);
+    assemble(p, ids, &nv, &key, &nat).airs
+}
+
+fn assemble(p: Program, ids: UnbondIds, nv: &Native, key: &D2Key, nat: &MldsaNative) -> BuiltStake<UnbondIds> {
+    let built = build(&p, nv);
     let n_program_airs = built.airs.len();
     let tally = built.byte_tally.clone();
     let mult = move |o: u32, off: usize| *tally.get(&(o, off)).unwrap_or(&0);
@@ -285,7 +299,7 @@ pub fn build_unbond_with(f: &UnbondFields, expected: &TransportUnbondContext, pa
     airs.extend(a);
     traces.extend(t);
     let stream = nv.vals[ids.dsa.stream as usize].clone();
-    let din = MldsaIn { u: 0, objs: &ids.dsa, nat: &nat, a_hat: &key.a_hat, t1_2d_hat: &key.t1_2d_hat, stream: &stream };
+    let din = MldsaIn { u: 0, objs: &ids.dsa, nat, a_hat: &key.a_hat, t1_2d_hat: &key.t1_2d_hat, stream: &stream };
     let (a, t, trs) = build_mldsa_airs(&[din], &mult, &rc, NTT_OUT);
     airs.extend(a);
     traces.extend(t);
@@ -298,7 +312,7 @@ pub fn build_unbond_with(f: &UnbondFields, expected: &TransportUnbondContext, pa
     traces.push((nt, vec![]));
     traces.push((rc.generate_trace::<payment_air::F>(), vec![]));
     airs.push(Arc::new(rc.air));
-    Ok(BuiltStake { program: p, ids, airs, traces, n_program_airs })
+    BuiltStake { program: p, ids, airs, traces, n_program_airs }
 }
 
 pub struct UnbondVerifier {
@@ -310,7 +324,16 @@ pub struct UnbondVerifier {
 
 impl UnbondVerifier {
     pub fn verify(&self, proof: &Proof<SC>, statement_bytes: &[u8], ctx: &TransportUnbondContext) -> Result<(), VerifyError> {
+        self.inner.verify(proof, &self.expected(statement_bytes, ctx)?)
+    }
+
+    /// [`Self::verify`] for proof bytes off the wire.
+    pub fn verify_bytes(&self, proof: &[u8], statement_bytes: &[u8], ctx: &TransportUnbondContext) -> Result<(), VerifyError> {
+        self.inner.verify_bytes(proof, &self.expected(statement_bytes, ctx)?)
+    }
+
+    fn expected(&self, statement_bytes: &[u8], ctx: &TransportUnbondContext) -> Result<ExpectedStatement, VerifyError> {
         let pubs = public_unbond_with(statement_bytes, ctx, &self.params).map_err(VerifyError::Statement)?;
-        self.inner.verify(proof, &expected_statement(&self.ids, &pubs))
+        Ok(expected_statement(&self.ids, &pubs))
     }
 }

@@ -1,6 +1,7 @@
 //! The finality voting duty (`z0_wallet::vote_duty`) against a scripted node: the journal
-//! refuses double and surround votes (also after reopening), and two installations paired
-//! with the same bond never both vote (only the registered installation's key votes).
+//! refuses double and surround votes (also after reopening), a copy of it on another machine is
+//! refused, and two installations paired with the same bond never both vote (only the
+//! registered installation's key votes).
 
 use serde_json::{json, Value};
 use z0_ledger::finality::{key_id, VoteLink};
@@ -48,6 +49,25 @@ fn journal_refuses_double_and_surround_votes_across_restarts() {
 }
 
 #[test]
+fn journal_refuses_a_surround_across_its_own_key_change() {
+    let d = tmp("keychange");
+    let p = d.join("w.votes");
+    let (b, other) = ([1u8; 32], [2u8; 32]);
+    let (k240, k241) = ([9u8; 64], [10u8; 64]);
+    {
+        let mut j = VoteJournal::open_or_create(&p, CHAIN).unwrap();
+        assert_eq!(j.reserve_for(&link(240, 1441, 1442, 1), &k240, &b).unwrap(), Ok(()));
+    }
+    let mut j = VoteJournal::open_or_create(&p, CHAIN).unwrap();
+    let outer = link(241, 1440, 1446, 1);
+    assert_eq!(j.reserve_for(&outer, &k241, &b).unwrap(), Err(JournalRefusal::SurroundVote), "the next period's key, after a restart");
+    assert_eq!(j.reserve(&outer, &k241).unwrap(), Ok(()), "without the bond only the key's own records count");
+    assert_eq!(j.reserve_for(&link(241, 1440, 1447, 1), &[11; 64], &other).unwrap(), Ok(()), "another bond");
+    assert_eq!(j.reserve_for(&link(242, 1442, 1452, 1), &[12; 64], &b).unwrap(), Ok(()), "a consecutive link is honest");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
 fn journal_writes_are_atomic_and_damage_fails_closed() {
     let d = tmp("atomic");
     let p = d.join("w.votes");
@@ -87,6 +107,34 @@ fn journal_writes_are_atomic_and_damage_fails_closed() {
     // Restored: everything is back.
     std::fs::write(&p, &good).unwrap();
     assert_eq!(VoteJournal::open_or_create(&p, CHAIN).unwrap().records().len(), 20);
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn a_journal_copied_to_another_machine_does_not_vote() {
+    let d = tmp("host");
+    let p = d.join("w.votes");
+    let kid = [9u8; 64];
+    let (here, there) = (Some([1u8; 32]), Some([2u8; 32]));
+    {
+        let mut j = VoteJournal::open_on(&p, CHAIN, None).unwrap();
+        assert_eq!(j.reserve(&link(5, 10, 12, 1), &kid).unwrap(), Ok(()));
+    }
+    // A journal without a host is bound to the first machine that opens it.
+    let installation = VoteJournal::open_on(&p, CHAIN, here).unwrap().installation();
+    let bound = std::fs::read(&p).unwrap();
+    let e = VoteJournal::open_on(&p, CHAIN, there).err().expect("opened on another machine");
+    assert!(e.to_string().contains("another machine"), "{e}");
+    assert_eq!(std::fs::read(&p).unwrap(), bound, "left as it was");
+    let mut j = VoteJournal::open_on(&p, CHAIN, here).unwrap();
+    assert_eq!((j.installation(), j.records().len()), (installation, 1));
+    assert_eq!(j.reserve(&link(5, 11, 12, 2), &kid).unwrap(), Err(JournalRefusal::DoubleVote));
+    drop(j);
+    // Moved aside, the other machine starts a new installation: other session keys.
+    std::fs::rename(&p, d.join("w.votes.old")).unwrap();
+    let fresh = VoteJournal::open_on(&p, CHAIN, there).unwrap();
+    assert_ne!(fresh.installation(), installation);
+    assert!(fresh.records().is_empty());
     std::fs::remove_dir_all(&d).ok();
 }
 

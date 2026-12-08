@@ -1,0 +1,457 @@
+//! Compact block relay: a block announced as header, seal, rewards and short transaction ids,
+//! which the receiver rebuilds from its own pools (`p2p` module docs, "Block relay").
+//!
+//! The header binds every body byte through its body root, so a rebuilt block is either
+//! exactly the block the miner sealed or it is refused here, before anything is forwarded or
+//! verified. Short ids only select candidates; they are never trusted.
+
+use std::collections::HashMap;
+
+use sha3::{Digest, Sha3_256};
+use z0_ledger::stake::MAX_BLOCK_STAKE_TXS;
+use z0_ledger::{decode_block_body, encode_block_body, BlockBody, BlockId, PaymentTx, StakeKind, StakeTx, MAX_BLOCK_PAYMENTS};
+use z0_mining::header::{body_root_from_digests, ChildHeader, TxDigests};
+use z0_mining::BlockSeal;
+
+use crate::store::StoredBlock;
+
+pub const SHORT_ID_BYTES: usize = 8;
+pub type ShortId = [u8; SHORT_ID_BYTES];
+/// Key of a block in the relay messages: its header commitment.
+pub type BlockKey = [u8; 64];
+
+/// Short id of a transaction within the block `block`. It covers the whole transaction: kind
+/// (0 for a payment, else the stake kind byte), statement and proof (by digest), reference
+/// height and proof suite. Keyed by the block, so a collision cannot be prepared before the
+/// block exists.
+pub fn short_id(block: &BlockKey, kind: u8, digests: &TxDigests, reference_height: u64, proof_suite: u16) -> ShortId {
+    let mut h = Sha3_256::new();
+    h.update(b"z0.p2p.short-id.v1");
+    h.update(block);
+    h.update([kind]);
+    h.update(digests.statement);
+    h.update(digests.proof);
+    h.update(reference_height.to_be_bytes());
+    h.update(proof_suite.to_be_bytes());
+    let digest = h.finalize();
+    let mut id = [0u8; SHORT_ID_BYTES];
+    id.copy_from_slice(&digest[..SHORT_ID_BYTES]);
+    id
+}
+
+/// A whole transaction of a block on the wire, with its position: payments count from 0, the
+/// stake transactions follow them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireTx {
+    pub index: u32,
+    /// 0 for a payment, else the stake kind byte.
+    pub kind: u8,
+    pub statement: Vec<u8>,
+    pub proof: Vec<u8>,
+    pub reference_height: u64,
+    pub proof_suite: u16,
+}
+
+impl WireTx {
+    fn payment(index: u32, tx: &PaymentTx) -> Self {
+        Self { index, kind: 0, statement: tx.statement.clone(), proof: tx.proof.clone(), reference_height: tx.reference_height, proof_suite: tx.proof_suite }
+    }
+
+    fn stake(index: u32, tx: &StakeTx) -> Self {
+        Self { index, kind: tx.kind as u8, statement: tx.statement.clone(), proof: tx.proof.clone(), reference_height: tx.reference_height, proof_suite: tx.proof_suite }
+    }
+
+    /// Statement and proof bytes (serve-rate accounting).
+    pub fn wire_size(&self) -> usize {
+        self.statement.len() + self.proof.len()
+    }
+}
+
+/// The `CompactBlock` message. `rewards` is the block body encoding without payments and
+/// without a stake section; `payments` and `stake` are the short ids in block order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Compact {
+    pub header: Vec<u8>,
+    pub seal: Vec<u8>,
+    pub rewards: Vec<u8>,
+    pub payments: Vec<ShortId>,
+    pub stake: Vec<ShortId>,
+    pub prefilled: Vec<WireTx>,
+}
+
+/// A whole block with the digests of its transactions: what this node announces, and what it
+/// answers `GetBlockTxs` and `GetBlock` from.
+pub struct RelayBlock {
+    pub key: BlockKey,
+    pub parent: BlockId,
+    pub header: Vec<u8>,
+    pub seal: Vec<u8>,
+    pub body: BlockBody,
+    pub stake: Vec<StakeTx>,
+    pub payment_digests: Vec<TxDigests>,
+    pub stake_digests: Vec<TxDigests>,
+}
+
+impl RelayBlock {
+    /// Decode a stored block. `pooled` may supply digests it already has for the payments and
+    /// stake transactions (same order, `None` or missing: hashed here).
+    pub fn from_stored(b: &StoredBlock, pooled: impl FnOnce(&[PaymentTx], &[StakeTx]) -> (Vec<Option<TxDigests>>, Vec<Option<TxDigests>>)) -> Option<Self> {
+        let header = ChildHeader::from_bytes(&b.header)?;
+        let (body, stake) = decode_block_body(&b.body)?;
+        let (p, s) = pooled(&body.payments, &stake);
+        let or_hash = |known: &[Option<TxDigests>], i: usize, statement: &[u8], proof: &[u8]| known.get(i).copied().flatten().unwrap_or_else(|| TxDigests::of(statement, proof));
+        let payment_digests = body.payments.iter().enumerate().map(|(i, tx)| or_hash(&p, i, &tx.statement, &tx.proof)).collect();
+        let stake_digests = stake.iter().enumerate().map(|(i, tx)| or_hash(&s, i, &tx.statement, &tx.proof)).collect();
+        Some(Self { key: header.commitment(), parent: header.parent, header: b.header.clone(), seal: b.seal.clone(), body, stake, payment_digests, stake_digests })
+    }
+
+    /// Statement and proof bytes held.
+    pub fn bytes(&self) -> usize {
+        self.body.payments.iter().map(|t| t.statement.len() + t.proof.len()).sum::<usize>() + self.stake.iter().map(|t| t.statement.len() + t.proof.len()).sum::<usize>()
+    }
+
+    pub fn body_bytes(&self) -> Vec<u8> {
+        encode_block_body(&self.body, &self.stake)
+    }
+
+    /// The announcement. Vote batches travel whole: the miner assembled them from single
+    /// votes, so no pool holds them.
+    pub fn compact(&self) -> Compact {
+        let rewards = BlockBody {
+            header_commitment: self.body.header_commitment,
+            reward_outputs: self.body.reward_outputs.clone(),
+            payments: vec![],
+            reward_openings: self.body.reward_openings.clone(),
+        };
+        let payments = self.body.payments.iter().zip(&self.payment_digests).map(|(tx, d)| short_id(&self.key, 0, d, tx.reference_height, tx.proof_suite)).collect();
+        let mut stake = Vec::with_capacity(self.stake.len());
+        let mut prefilled = Vec::new();
+        for (i, (tx, d)) in self.stake.iter().zip(&self.stake_digests).enumerate() {
+            stake.push(short_id(&self.key, tx.kind as u8, d, tx.reference_height, tx.proof_suite));
+            if tx.kind == StakeKind::VoteBatch {
+                prefilled.push(WireTx::stake((self.body.payments.len() + i) as u32, tx));
+            }
+        }
+        Compact { header: self.header.clone(), seal: self.seal.clone(), rewards: encode_block_body(&rewards, &[]), payments, stake, prefilled }
+    }
+
+    /// The transaction at `index` (payments first, then stake transactions).
+    pub fn wire_tx(&self, index: u32) -> Option<WireTx> {
+        let i = index as usize;
+        match self.body.payments.get(i) {
+            Some(tx) => Some(WireTx::payment(index, tx)),
+            None => self.stake.get(i - self.body.payments.len()).map(|tx| WireTx::stake(index, tx)),
+        }
+    }
+}
+
+enum Slot<T> {
+    Empty,
+    /// Taken from a pool by short id.
+    Pooled(T, TxDigests),
+    /// Sent by the peer, whole.
+    Given(T, TxDigests),
+    /// Two different pooled transactions share the short id: asked for like a missing one.
+    Clash,
+}
+
+impl<T> Slot<T> {
+    fn missing(&self) -> bool {
+        matches!(self, Slot::Empty | Slot::Clash)
+    }
+
+    fn offer(&mut self, tx: &T, d: &TxDigests)
+    where
+        T: Clone + PartialEq,
+    {
+        match self {
+            Slot::Empty => *self = Slot::Pooled(tx.clone(), *d),
+            Slot::Pooled(have, _) if *have != *tx => *self = Slot::Clash,
+            _ => {}
+        }
+    }
+
+    fn take(self) -> Option<(T, TxDigests)> {
+        match self {
+            Slot::Pooled(tx, d) | Slot::Given(tx, d) => Some((tx, d)),
+            Slot::Empty | Slot::Clash => None,
+        }
+    }
+}
+
+/// A block being rebuilt from a `CompactBlock`.
+pub struct Partial {
+    pub key: BlockKey,
+    pub header: ChildHeader,
+    pub seal: BlockSeal,
+    header_bytes: Vec<u8>,
+    seal_bytes: Vec<u8>,
+    rewards: BlockBody,
+    payments: Vec<Slot<PaymentTx>>,
+    stake: Vec<Slot<StakeTx>>,
+    /// Positions by short id (a short id may repeat within a block).
+    payment_ids: HashMap<ShortId, Vec<usize>>,
+    stake_ids: HashMap<ShortId, Vec<usize>>,
+    /// Positions asked for with `GetBlockTxs`.
+    pub asked: Vec<u32>,
+}
+
+fn positions(ids: &[ShortId]) -> HashMap<ShortId, Vec<usize>> {
+    let mut map: HashMap<ShortId, Vec<usize>> = HashMap::new();
+    for (i, id) in ids.iter().enumerate() {
+        map.entry(*id).or_default().push(i);
+    }
+    map
+}
+
+impl Partial {
+    /// Decode an announcement; the error says what is malformed. Nothing here depends on the
+    /// chain: a message that fails is the sender's fault.
+    pub fn decode(c: Compact) -> Result<Self, &'static str> {
+        let header = ChildHeader::from_bytes(&c.header).ok_or("header does not decode")?;
+        let seal = BlockSeal::from_bytes(&c.seal).ok_or("seal does not decode")?;
+        let (rewards, no_stake) = decode_block_body(&c.rewards).ok_or("rewards part does not decode")?;
+        if !rewards.payments.is_empty() || !no_stake.is_empty() {
+            return Err("rewards part carries transactions");
+        }
+        let key = header.commitment();
+        if rewards.header_commitment != key {
+            return Err("rewards part is not for this header");
+        }
+        if c.payments.len() > MAX_BLOCK_PAYMENTS || c.stake.len() > MAX_BLOCK_STAKE_TXS {
+            return Err("too many short ids");
+        }
+        let mut partial = Self {
+            key,
+            header,
+            seal,
+            header_bytes: c.header,
+            seal_bytes: c.seal,
+            rewards,
+            payments: c.payments.iter().map(|_| Slot::Empty).collect(),
+            stake: c.stake.iter().map(|_| Slot::Empty).collect(),
+            payment_ids: positions(&c.payments),
+            stake_ids: positions(&c.stake),
+            asked: vec![],
+        };
+        partial.give(c.prefilled)?;
+        Ok(partial)
+    }
+
+    /// Place whole transactions sent by the peer: positions strictly increasing and in range,
+    /// a payment in a payment position and a stake transaction in a stake position.
+    fn give(&mut self, txs: Vec<WireTx>) -> Result<(), &'static str> {
+        let mut last = None;
+        for tx in txs {
+            if last.is_some_and(|l| tx.index <= l) {
+                return Err("transaction positions out of order");
+            }
+            last = Some(tx.index);
+            let i = tx.index as usize;
+            let (statement, proof) = (tx.statement, tx.proof);
+            let digests = TxDigests::of(&statement, &proof);
+            let payments = self.payments.len();
+            if i < payments {
+                if tx.kind != 0 {
+                    return Err("stake transaction in a payment position");
+                }
+                self.payments[i] = Slot::Given(PaymentTx { statement, proof, reference_height: tx.reference_height, proof_suite: tx.proof_suite }, digests);
+            } else if let Some(slot) = self.stake.get_mut(i - payments) {
+                let kind = StakeKind::from_byte(tx.kind).ok_or("stake kind")?;
+                *slot = Slot::Given(StakeTx { kind, statement, proof, reference_height: tx.reference_height, proof_suite: tx.proof_suite }, digests);
+            } else {
+                return Err("transaction position out of range");
+            }
+        }
+        Ok(())
+    }
+
+    /// Offer a pooled payment: it is taken if its short id is one of the block's.
+    pub fn offer_payment(&mut self, tx: &PaymentTx, d: &TxDigests) {
+        if self.payments.is_empty() {
+            return;
+        }
+        if let Some(at) = self.payment_ids.get(&short_id(&self.key, 0, d, tx.reference_height, tx.proof_suite)) {
+            for i in at {
+                self.payments[*i].offer(tx, d);
+            }
+        }
+    }
+
+    /// Offer a pooled stake transaction.
+    pub fn offer_stake(&mut self, tx: &StakeTx, d: &TxDigests) {
+        if self.stake.is_empty() {
+            return;
+        }
+        if let Some(at) = self.stake_ids.get(&short_id(&self.key, tx.kind as u8, d, tx.reference_height, tx.proof_suite)) {
+            for i in at {
+                self.stake[*i].offer(tx, d);
+            }
+        }
+    }
+
+    /// Positions still without a transaction.
+    pub fn missing(&self) -> Vec<u32> {
+        let n = self.payments.len();
+        let payments = self.payments.iter().enumerate().filter(|(_, s)| s.missing()).map(|(i, _)| i as u32);
+        payments.chain(self.stake.iter().enumerate().filter(|(_, s)| s.missing()).map(|(i, _)| (n + i) as u32)).collect()
+    }
+
+    /// Take the answer to `GetBlockTxs`: exactly the positions asked for, in order.
+    pub fn answer(&mut self, txs: Vec<WireTx>) -> Result<(), &'static str> {
+        if txs.len() != self.asked.len() || txs.iter().zip(&self.asked).any(|(tx, asked)| tx.index != *asked) {
+            return Err("not the transactions asked for");
+        }
+        self.give(txs)
+    }
+
+    /// The whole block, if every position is filled and the body root of the result is the
+    /// header's. `None` on a mismatch: a short id collision or a wrong transaction.
+    pub fn complete(self) -> Option<RelayBlock> {
+        let mut body = self.rewards;
+        let mut payment_digests = Vec::with_capacity(self.payments.len());
+        for slot in self.payments {
+            let (tx, d) = slot.take()?;
+            body.payments.push(tx);
+            payment_digests.push(d);
+        }
+        let mut stake = Vec::with_capacity(self.stake.len());
+        let mut stake_digests = Vec::with_capacity(self.stake.len());
+        for slot in self.stake {
+            let (tx, d) = slot.take()?;
+            stake.push(tx);
+            stake_digests.push(d);
+        }
+        let anchors = self.seal.anchors.as_ref().and_then(|s| s.digest());
+        let root = body_root_from_digests(&body, &stake, &payment_digests, &stake_digests, anchors.as_ref())?;
+        if root != self.header.body_root {
+            return None;
+        }
+        Some(RelayBlock { key: self.key, parent: self.header.parent, header: self.header_bytes, seal: self.seal_bytes, body, stake, payment_digests, stake_digests })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use z0_mining::header::{body_root_full, HEADER_VERSION};
+
+    fn payment(n: u8) -> PaymentTx {
+        PaymentTx::new(vec![n; 40], vec![n ^ 0xFF; 300], 7)
+    }
+
+    fn stake(n: u8, kind: StakeKind) -> StakeTx {
+        StakeTx::new(kind, vec![n; 20], vec![n; 50], 0)
+    }
+
+    /// A block of these transactions with a consistent header (no valid seal is needed here).
+    fn block(payments: Vec<PaymentTx>, stake: Vec<StakeTx>) -> StoredBlock {
+        let mut body = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[3; 64]], payments, reward_openings: vec![vec![1, 2, 3]] };
+        let header = ChildHeader { version: HEADER_VERSION, family: 1, parent: [5; 64], height: 9, body_root: body_root_full(&body, &stake), time: 77, target: [0xFF; 32] };
+        body.header_commitment = header.commitment();
+        let seal = z0_mining::Seal::Qpow(z0_qpow::mine(z0_qpow::test_header(1, [0; 32]), header.aux_hash(), &[0xFF; 32], 1 << 10).unwrap());
+        StoredBlock { header: header.to_bytes().to_vec(), seal: seal.to_bytes(), body: encode_block_body(&body, &stake) }
+    }
+
+    fn relay(b: &StoredBlock) -> RelayBlock {
+        RelayBlock::from_stored(b, |_, _| (vec![], vec![])).unwrap()
+    }
+
+    #[test]
+    fn a_block_is_rebuilt_from_pooled_transactions_and_the_answer() {
+        let stored = block(vec![payment(1), payment(2), payment(3)], vec![stake(4, StakeKind::Attestation), stake(5, StakeKind::VoteBatch)]);
+        let whole = relay(&stored);
+        let compact = whole.compact();
+        // The vote batch travels whole; everything else by short id.
+        assert_eq!(compact.prefilled.iter().map(|t| t.index).collect::<Vec<_>>(), vec![4]);
+        assert_eq!((compact.payments.len(), compact.stake.len()), (3, 2));
+
+        let mut p = Partial::decode(compact).unwrap();
+        assert_eq!(p.missing(), vec![0, 1, 2, 3]);
+        // The pools hold two of the payments, the attestation and things the block does not carry.
+        for tx in [payment(1), payment(3), payment(9)] {
+            p.offer_payment(&tx, &TxDigests::of(&tx.statement, &tx.proof));
+        }
+        for tx in [stake(4, StakeKind::Attestation), stake(4, StakeKind::BondExit)] {
+            p.offer_stake(&tx, &TxDigests::of(&tx.statement, &tx.proof));
+        }
+        assert_eq!(p.missing(), vec![1]);
+        p.asked = p.missing();
+        assert!(p.answer(vec![whole.wire_tx(2).unwrap()]).is_err(), "not the position asked for");
+        p.answer(vec![whole.wire_tx(1).unwrap()]).unwrap();
+        let rebuilt = p.complete().expect("the body root of the header");
+        assert_eq!((rebuilt.key, rebuilt.body_bytes(), &rebuilt.header, &rebuilt.seal), (whole.key, stored.body.clone(), &stored.header, &stored.seal));
+        assert_eq!(rebuilt.payment_digests, whole.payment_digests);
+    }
+
+    #[test]
+    fn a_wrong_transaction_under_the_right_short_id_is_caught_by_the_body_root() {
+        let stored = block(vec![payment(1)], vec![]);
+        let whole = relay(&stored);
+        // The announcement names another transaction's short id, and the pool holds that one.
+        let other = payment(2);
+        let d = TxDigests::of(&other.statement, &other.proof);
+        let mut compact = whole.compact();
+        compact.payments = vec![short_id(&whole.key, 0, &d, other.reference_height, other.proof_suite)];
+        let mut p = Partial::decode(compact).unwrap();
+        p.offer_payment(&other, &d);
+        assert!(p.missing().is_empty());
+        assert!(p.complete().is_none());
+    }
+
+    #[test]
+    fn two_pooled_transactions_under_one_short_id_count_as_missing() {
+        let stored = block(vec![payment(1)], vec![]);
+        let whole = relay(&stored);
+        let mut p = Partial::decode(whole.compact()).unwrap();
+        // Offered under the digests of the block's payment, as a short id collision would be.
+        let d = whole.payment_digests[0];
+        p.offer_payment(&payment(1), &d);
+        p.offer_payment(&payment(1), &d);
+        assert!(p.missing().is_empty(), "the same transaction twice is one candidate");
+        let mut clash = payment(1);
+        clash.proof[0] ^= 1;
+        p.offer_payment(&clash, &d);
+        assert_eq!(p.missing(), vec![0]);
+        p.asked = vec![0];
+        p.answer(vec![whole.wire_tx(0).unwrap()]).unwrap();
+        assert!(p.complete().is_some());
+    }
+
+    #[test]
+    fn short_ids_bind_the_block_and_every_part_of_the_transaction() {
+        let d = TxDigests::of(b"statement", b"proof");
+        let id = short_id(&[1; 64], 0, &d, 5, 1);
+        assert_ne!(id, short_id(&[2; 64], 0, &d, 5, 1));
+        assert_ne!(id, short_id(&[1; 64], 3, &d, 5, 1));
+        assert_ne!(id, short_id(&[1; 64], 0, &TxDigests::of(b"statement", b"proof2"), 5, 1));
+        assert_ne!(id, short_id(&[1; 64], 0, &TxDigests::of(b"statement2", b"proof"), 5, 1));
+        assert_ne!(id, short_id(&[1; 64], 0, &d, 6, 1));
+        assert_ne!(id, short_id(&[1; 64], 0, &d, 5, 2));
+    }
+
+    #[test]
+    fn malformed_announcements_do_not_decode() {
+        let stored = block(vec![payment(1)], vec![stake(4, StakeKind::Attestation)]);
+        let whole = relay(&stored);
+        let good = whole.compact();
+        assert!(Partial::decode(good.clone()).is_ok());
+        let tx = |index| whole.wire_tx(index).unwrap();
+        let bad = [
+            Compact { header: good.header[..100].to_vec(), ..good.clone() },
+            Compact { seal: vec![0xFF], ..good.clone() },
+            Compact { payments: vec![[0; SHORT_ID_BYTES]; MAX_BLOCK_PAYMENTS + 1], ..good.clone() },
+            Compact { stake: vec![[0; SHORT_ID_BYTES]; MAX_BLOCK_STAKE_TXS + 1], ..good.clone() },
+            // The rewards part must carry no transactions and be the header's.
+            Compact { rewards: stored.body.clone(), ..good.clone() },
+            Compact { prefilled: vec![tx(1), tx(0)], ..good.clone() },
+            Compact { prefilled: vec![tx(0), tx(0)], ..good.clone() },
+            Compact { prefilled: vec![WireTx { index: 2, ..tx(1) }], ..good.clone() },
+            Compact { prefilled: vec![WireTx { index: 0, ..tx(1) }], ..good.clone() },
+            Compact { prefilled: vec![WireTx { kind: 99, ..tx(1) }], ..good.clone() },
+        ];
+        for (i, c) in bad.into_iter().enumerate() {
+            assert!(Partial::decode(c).is_err(), "case {i}");
+        }
+    }
+}

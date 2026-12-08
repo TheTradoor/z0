@@ -3,10 +3,9 @@
 mod fixture;
 
 use fixture::{build, build_v, encode, Keys, Opts, PARENT};
-use openvm_stark_backend::{codec::Encode, StarkEngine};
 use payment_air::{
     engine,
-    payment::{build_payment, KeyMode, DEV_MATURITY},
+    payment::{build_payment, KeyMode, Shape, DEV_MATURITY},
     prove_raw,
     prover::Prover,
     suite::{encode_vk, note_line, read_suite_manifest, sha3_hex, SuiteVerifier, MANIFEST},
@@ -29,7 +28,8 @@ fn pinned_suite_verifies_and_refuses() {
     let pin = sha3_hex(manifest.as_bytes());
     assert!(SuiteVerifier::load(&dir, &"0".repeat(128), KeyMode::D2, 20).is_err(), "wrong manifest pin");
     let s = SuiteVerifier::load(&dir, &pin, KeyMode::D2, 20).expect("suite loads");
-    let proof = prove_raw(&engine(20), built.airs, built.traces).unwrap().encode_to_vec().unwrap();
+    let proof = prove_raw(&engine(20), built.airs, built.traces).unwrap();
+    let proof = s.shape(Shape::new(1, 2).unwrap()).unwrap().encode(&proof).unwrap();
     s.verify(&a.fields.statement, &proof, &a.fields.context).expect("valid payment verifies");
     assert!(s.verify(&b.fields.statement, &proof, &b.fields.context).is_err(), "proof bound to its statement");
     let mut bad = proof.clone();
@@ -114,4 +114,51 @@ fn pinned_suite_of_note_version_3() {
         assert!(s2.verify(&a.fields.statement, &proof, &a.fields.context).is_err());
     }
     std::fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(feature = "pqzk")]
+#[test]
+fn cached_commitments_are_checked_and_rebuilt() {
+    let dir = std::env::temp_dir().join(format!("pa2-cache-{}", std::process::id()));
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&dir).unwrap();
+    let keys = Keys::generate(1, 2);
+    let o = Opts { reward: false, fee: 2, multi_asset: false, skew: 0 };
+    let a = build(&keys, 61, true, o);
+    let built = build_payment(&a.fields, &a.fields.context, KeyMode::D2).unwrap();
+    let (_, vk) = payment_air::keygen(&engine(20), &built.airs);
+    let bytes = encode_vk(&vk);
+    std::fs::write(dir.join("vk_1x2.bin"), &bytes).unwrap();
+    let manifest = format!("1 2 {} vk_1x2.bin\n", sha3_hex(&bytes));
+    std::fs::write(dir.join(MANIFEST), &manifest).unwrap();
+    let pin = sha3_hex(manifest.as_bytes());
+    let file = cache.join(format!("pa2-{}", &pin[..32])).join("prep_1x2.bin");
+    let proof = prove_raw(&engine(20), built.airs, built.traces).unwrap();
+
+    let load = || SuiteVerifier::load_cached(&dir, &pin, KeyMode::D2, 20, Some(&cache)).expect("suite loads");
+    let s = load();
+    assert!(!file.exists(), "nothing is built before a shape is used");
+    let wire = s.shape(Shape::new(1, 2).unwrap()).unwrap().encode(&proof).unwrap();
+    s.verify(&a.fields.statement, &wire, &a.fields.context).expect("verifies, cache written");
+    let written = std::fs::read(&file).expect("cache file");
+    drop(s);
+    load().verify(&a.fields.statement, &wire, &a.fields.context).expect("verifies from the cache");
+
+    // a damaged file and a file of another key are rebuilt, then verify again
+    let mut bad = written.clone();
+    bad[written.len() / 3] ^= 1;
+    std::fs::write(&file, &bad).unwrap();
+    load().verify(&a.fields.statement, &wire, &a.fields.context).expect("verifies after a rebuild");
+    assert_eq!(std::fs::read(&file).unwrap(), written, "rebuilt as before");
+    let o1 = build(&Keys::generate(1, 1), 62, true, o);
+    let other = build_payment(&o1.fields, &o1.fields.context, KeyMode::D2).unwrap();
+    let (_, other_vk) = payment_air::keygen(&engine(20), &other.airs);
+    let elsewhere = dir.join("other.bin");
+    let other_prep = payment_air::wire::prep_tree(&engine(20), &other_vk, &other.airs).unwrap().unwrap();
+    payment_air::prep_cache::write(&other_prep, &elsewhere).unwrap();
+    assert!(payment_air::prep_cache::read(&engine(20), &vk, &elsewhere).is_err(), "a tree of another key");
+    std::fs::copy(&elsewhere, &file).unwrap();
+    load().verify(&a.fields.statement, &wire, &a.fields.context).expect("verifies after a rebuild");
+    assert_eq!(std::fs::read(&file).unwrap(), written);
+    std::fs::remove_dir_all(&dir).ok();
 }

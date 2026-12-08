@@ -113,6 +113,17 @@ impl<F, Digest: Clone> StackedPcsData<F, Digest> {
     pub fn mat_view(&self, unstacked_mat_idx: usize) -> StridedColMajorMatrixView<'_, F> {
         self.layout.mat_view(unstacked_mat_idx, &self.matrix)
     }
+
+    /// The same data without the codeword and the Merkle layers below the root.
+    #[cfg(feature = "shared-preprocessed")]
+    pub(crate) fn without_tree(mut self) -> Self {
+        let root = self.tree.digest_layers.pop().unwrap_or_default();
+        self.tree.backing_matrix = ColMajorMatrix::empty();
+        self.tree.digest_layers = vec![root];
+        #[cfg(feature = "hiding-merkle")]
+        self.tree.salts.clear();
+        self
+    }
 }
 
 #[instrument(level = "info", skip_all)]

@@ -1,4 +1,4 @@
-//! z0d payments without the OpenVM feature: RPC refusal on a node without a verifier, and the
+//! z0d payments on suite 1: RPC refusal on a node without a verifier, and the
 //! mempool / template / chain path with a TEST DOUBLE verifier that accepts a "proof" only if it
 //! equals SHA3-512(statement || ledger-derived context). It is not a proof system; it shows the
 //! node hands the verifier exactly the context the ledger will use when connecting the block.
@@ -126,7 +126,15 @@ fn openvm_payment_pins_refuse_to_start() {
     let mut p = params();
     p.payments = Some(PaymentPins { vk_path: "app.vk".into(), vk_sha3_512: "00".repeat(64), exe_commit: "0x00".into() });
     match Node::open_with(&dir("nofeature"), p) {
-        Err(NodeError::Params(e)) => assert!(e.contains("has no OpenVM verifier"), "{e}"),
+        Err(NodeError::Params(e)) => assert!(e.contains("no longer supports"), "{e}"),
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("must refuse to start"),
+    }
+    let pins = || PaymentPins { vk_path: "app.vk".into(), vk_sha3_512: "00".repeat(64), exe_commit: "0x00".into() };
+    let mut p = params();
+    p.staking_proofs = Some(z0_node::stake_verifier::StakingProofPins { bond: pins(), stake: pins() });
+    match Node::open_with(&dir("nostake"), p) {
+        Err(NodeError::Params(e)) => assert!(e.contains("`staking_proofs`") && e.contains("no longer supports"), "{e}"),
         Err(e) => panic!("{e:?}"),
         Ok(_) => panic!("must refuse to start"),
     }
@@ -280,7 +288,7 @@ fn payment_proven_at_an_older_tip_is_mined_later() {
 }
 
 #[test]
-fn depth_finality_advances_and_refuses_forks_below_it() {
+fn depth_finalizes_nothing_and_deep_forks_are_taken_by_header() {
     let mut p = params();
     p.finality_depth = Some(2);
     let d = dir("finality");
@@ -288,30 +296,32 @@ fn depth_finality_advances_and_refuses_forks_below_it() {
     let side = template(&node, T0 + 61); // a competing child of genesis, mined later
     for h in 1..=5 {
         mine_template(&node, &template(&node, T0 + 60 * h), T0 + 60 * h);
-        assert_eq!(node.lock().unwrap().finalized_height(), h.saturating_sub(2));
+        assert_eq!(node.lock().unwrap().finalized_height(), 0, "no stake checkpoint, nothing final");
+        assert_eq!(node.lock().unwrap().depth_hint_height(), Some(h.saturating_sub(2)));
     }
-    assert_eq!(rpc::handle(&node, &json!({"method": "getinfo"}))["result"]["finalized_height"], 3);
+    assert_eq!(rpc::handle(&node, &json!({"method": "getinfo"}))["result"]["finalized_height"], 0);
+    // A fork five blocks below the tip is not refused for its depth. It is lighter, so the
+    // tip stays; the node keeps its header and no body.
     let seal = seal_for(&side);
     let r = node.lock().unwrap().submit(&side.header.to_bytes(), &seal.to_bytes(), &Node::encode_body(&side.body), T0 + 400);
-    assert!(
-        matches!(r, Err(NodeError::Rejected(z0_mining::ChainError::Ledger(z0_ledger::LedgerError::AtOrBelowFinalized)))),
-        "{r:?}"
-    );
-    // Restart: replay applies the same finality.
+    assert!(matches!(r, Ok(Submitted::SideBranch)), "{r:?}");
+    assert_eq!(node.lock().unwrap().chain().detached_len(), 1);
+    // Restart: the detached block was not stored; the replay ends on the same tip.
     let tip = node.lock().unwrap().chain().ledger().tip_id();
     drop(node);
     let (n, report) = Node::open_with_verifier(&d, p, Arc::new(ContextBound)).unwrap();
-    assert_eq!((report.replayed, n.finalized_height(), n.chain().ledger().tip_id()), (5, 3, tip));
+    assert_eq!((report.replayed, n.finalized_height(), n.chain().ledger().tip_id()), (5, 0, tip));
 }
 
 #[test]
-fn peer_on_a_fork_below_finality_is_refused_without_disconnect() {
+fn a_heavier_chain_is_followed_below_the_depth_hint() {
     use z0_node::p2p::Network;
     let mut p = params();
     p.finality_depth = Some(2);
     let a = Arc::new(open_with("deep-a", p.clone()));
     let b = Arc::new(open_with("deep-b", p));
-    // A: 4 blocks (final at 2). B: an independent, heavier 7-block chain from genesis.
+    // A: 4 blocks, depth hint 2, nothing final. B: an independent, heavier 7-block chain from
+    // genesis. A locked at depth would refuse it for good; A follows it.
     for h in 1..=4 {
         mine_template(&a, &template(&a, T0 + 60 * h), T0 + 60 * h);
     }
@@ -324,21 +334,30 @@ fn peer_on_a_fork_below_finality_is_refused_without_disconnect() {
     let net_b = Network::new(b.clone(), test_now);
     let addr_a = net_a.listen("127.0.0.1:0").unwrap();
     net_b.connect(addr_a).unwrap();
-    // A asks B for blocks (B is higher), refuses the fork, keeps the connection.
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    // B keeps extending and relaying: still refused, still connected.
+    // A asks B for blocks (B is higher) and reorganizes four blocks deep.
+    let tip = |n: &Arc<Mutex<Node>>| n.lock().unwrap().chain().ledger().tip_id();
+    let wait = |what: &str, height: u64| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while a.lock().unwrap().height() != height || tip(&a) != tip(&b) {
+            assert!(std::time::Instant::now() < deadline, "timeout: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    wait("A moves to B's chain", 7);
+    assert_ne!(tip(&a), a_tip);
+    let stats = a.lock().unwrap().reorg_stats();
+    assert_eq!((stats.deep_count, stats.deepest, a.lock().unwrap().finalized_height()), (1, 4, 0));
+    // B keeps extending and relaying: A follows.
     let t = b.lock().unwrap().template(ProofFamily::Sha256dAuxPow, "other-miner", T0 + 480).unwrap();
     mine_template(&b, &t, T0 + 480);
     let stored = b.lock().unwrap().best_block_at(8).unwrap().1.clone();
     net_b.relay(&stored, None);
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    assert_eq!(a.lock().unwrap().chain().ledger().tip_id(), a_tip, "A keeps its finalized history");
-    assert_eq!(a.lock().unwrap().height(), 4);
-    assert_eq!((net_a.peer_count(), net_b.peer_count()), (1, 1), "no disconnect / reconnect loop");
+    wait("A takes the next block", 8);
+    assert_eq!((net_a.peer_count(), net_b.peer_count()), (1, 1));
 }
 
 #[test]
-fn reorg_drops_payments_and_replay_reverifies() {
+fn reorg_drops_payments_and_replay_reproduces_the_state() {
     let d = dir("reorg");
     let node = Mutex::new(Node::open_with_verifier(&d, params(), Arc::new(ContextBound)).unwrap().0);
     // Two competing children of genesis: A (with a payment) and B; then B2 on B wins.
@@ -350,7 +369,9 @@ fn reorg_drops_payments_and_replay_reverifies() {
     assert!(node.lock().unwrap().chain().ledger().is_spent(&[1; 64]));
     // A payment bound to A's tip is pending when the reorg happens.
     submit(&node, &payment(&node, &[2], 3)).unwrap();
-    assert_eq!(mine_template(&node, &side, T0 + 61), Submitted::SideBranch);
+    // Equal weight: the block with the smaller id becomes the tip. B2 decides either way.
+    let side_first = z0_ledger::block_id(&side.header.parent, side.height, &side.body) < node.lock().unwrap().chain().ledger().tip_id();
+    assert_eq!(mine_template(&node, &side, T0 + 61), if side_first { Submitted::Reorganized } else { Submitted::SideBranch });
     // Build B2 on the side block by hand: template() always extends the tip.
     let b2 = {
         let n = node.lock().unwrap();
@@ -370,9 +391,9 @@ fn reorg_drops_payments_and_replay_reverifies() {
         body.header_commitment = header.commitment();
         let commitment = header.aux_hash();
         let target_be = header.target_value().to_be_bytes().unwrap();
-        TemplateInfo { family: ProofFamily::Sha256dAuxPow, height: 2, header, body, stake: vec![], commitment, target_be, relay: vec![], declared: vec![] }
+        TemplateInfo { family: ProofFamily::Sha256dAuxPow, height: 2, header, body, stake: vec![], commitment, target_be, relay: vec![], declared: vec![], skipped: vec![] }
     };
-    assert_eq!(mine_template(&node, &b2, T0 + 180), Submitted::Reorganized);
+    assert_eq!(mine_template(&node, &b2, T0 + 180), if side_first { Submitted::Extended } else { Submitted::Reorganized });
     let n = node.lock().unwrap();
     // Payment 1 was only on A: unspent again; pending payment 2 was bound to A: dropped.
     assert!(!n.chain().ledger().is_spent(&[1; 64]));
@@ -380,7 +401,8 @@ fn reorg_drops_payments_and_replay_reverifies() {
     let digest = n.chain().ledger().state_digest();
     drop(n);
     drop(node);
-    // Restart: every stored block (including A with its payment) replays through the verifier.
+    // Restart: every stored block (including A with its payment) replays; stored proofs were
+    // verified before they were written.
     let (node, report) = Node::open_with_verifier(&d, params(), Arc::new(ContextBound)).unwrap();
     assert_eq!(report.replayed, 3);
     assert_eq!(node.chain().ledger().state_digest(), digest);
@@ -721,7 +743,7 @@ fn a_peer_sending_invalid_payment_proofs_is_dropped_and_banned() {
     let (s, _) = payment(&a, &[1], 3);
     // A well-formed statement with a proof that does not verify. Its reference height is the
     // tip, where an honest peer on another branch could fail our context: 25 points each.
-    let bad = Msg::NewPayment { statement: hex::encode(&s), proof: hex::encode([0u8; 64]), reference_height: 0, proof_suite: z0_ledger::DEFAULT_PROOF_SUITE };
+    let bad = Msg::NewPayment { statement: s.clone(), proof: vec![0u8; 64], reference_height: 0, proof_suite: z0_ledger::DEFAULT_PROOF_SUITE };
     let needed = 100 / SCORE_INVALID_PROOF_NEAR_TIP;
     for _ in 0..needed {
         let _ = c.send(&bad);
@@ -736,7 +758,7 @@ fn a_peer_sending_invalid_payment_proofs_is_dropped_and_banned() {
     // Another peer is served: its valid payment is admitted.
     let mut good = PeerConn::dial(addr, &Identity::generate().unwrap(), None).unwrap();
     let (s, p) = payment(&a, &[2], 3);
-    good.send(&Msg::NewPayment { statement: hex::encode(&s), proof: hex::encode(&p), reference_height: 0, proof_suite: z0_ledger::DEFAULT_PROOF_SUITE }).unwrap();
+    good.send(&Msg::NewPayment { statement: s.clone(), proof: p.clone(), reference_height: 0, proof_suite: z0_ledger::DEFAULT_PROOF_SUITE }).unwrap();
     wait_until("the honest peer's payment", &|| a.lock().unwrap().mempool().len() == 1);
     assert_eq!(net.peer_count(), 1);
 }

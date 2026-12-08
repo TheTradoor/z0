@@ -113,7 +113,6 @@ fn staking_daemon_pre_proves_registrations_and_finalizes_checkpoints() {
     let w = Wallet::create("z0-dev", PASS, KdfParams::insecure_for_tests()).unwrap();
     w.save_new(&wpath).unwrap();
     let chain = w.chain_id();
-    let mut w = w;
     mine(&node, &[RewardOpening { role: RewardRole::Miner, capability: w.capability().to_vec(), amount: D1000, serial: [0x22; 32], blinding: [0x5A; 32] }]);
     mine_to(&node, 10_080 + 2 + 70);
     let mut rpc = Local(&node);
@@ -136,13 +135,13 @@ fn staking_daemon_pre_proves_registrations_and_finalizes_checkpoints() {
     let r = daemon.step(&mut rpc).unwrap();
     assert!(r.messages.is_empty(), "{r:?}");
 
-    // Online once in epoch 9: one step proves every registration whose window is open (periods
-    // 240.. up to the epoch-9 deadline 14399), queued with independent random release heights.
+    // Online once in epoch 9: one step proves every registration of that epoch, periods 240
+    // and 241 (242 and later register in epoch 10), queued with independent random release
+    // heights up to the epoch-9 deadline 14399.
     let queue = wpath.with_extension("registrations");
     let queued: Vec<Value> = serde_json::from_slice(&std::fs::read(&queue).unwrap()).unwrap();
     let periods: BTreeSet<u64> = queued.iter().map(|q| q["period"].as_u64().unwrap()).collect();
-    assert!(periods.contains(&240) && periods.contains(&241), "{periods:?}");
-    assert!(periods.iter().all(|q| *q >= 240), "no registrations for periods before activation");
+    assert_eq!(periods, BTreeSet::from([240, 241]));
     assert!(queued.iter().all(|q| q["deadline_height"].as_u64() == Some(A - 1)));
 
     // The wallet goes offline; only the voting part keeps running (it proves nothing).
@@ -161,8 +160,13 @@ fn staking_daemon_pre_proves_registrations_and_finalizes_checkpoints() {
     let f = fin(&mut rpc);
     assert!(f["final_slot"].as_u64().unwrap() >= ROOT + 1, "{f}");
     assert_eq!(f["mode"], json!("checkpoint"));
+    // Every vote was reserved in the journal first; those at or below the final slot are
+    // dropped again and the journal keeps the floor.
     let journal = std::fs::read_to_string(wpath.with_extension("votes")).unwrap();
-    assert!(journal.lines().count() > 5, "every vote was reserved in the journal first");
+    let mut lines = journal.lines().map(|l| serde_json::from_str::<Value>(l).unwrap());
+    let floor = lines.next().unwrap()["floor"].as_u64().expect("final records dropped");
+    let targets: Vec<u64> = lines.map(|r| r["target_slot"].as_u64().unwrap()).collect();
+    assert!(floor >= ROOT && !targets.is_empty() && targets.iter().all(|t| *t > floor), "{journal}");
 
     // A second installation of the same keys (another journal: a VPS paired with the same
     // bundle) sees the first installation's keys registered and stays silent.
@@ -211,8 +215,9 @@ fn a_slow_registration_proof_does_not_delay_votes() {
     drop((w, w2, keys));
 
     let (mut daemon, _) = StakingDaemon::start_with_rng(&wpath, key, chain, &mut rpc, cfg(), instant).unwrap();
-    // Periods 240 and 241 (the ones voted in below) prove at once; the next proof never ends
-    // until the daemon cancels it.
+    // Periods 240 and 241 (the ones voted in below) prove at once; the next proof (period 242,
+    // from the first registration height of epoch 10, A + 60) never ends until the daemon
+    // cancels it.
     let fast = [session_key_duty_id(240), session_key_duty_id(241)];
     let slow_started = Arc::new(AtomicUsize::new(0));
     let cancelled = Arc::new(AtomicUsize::new(0));
@@ -232,7 +237,7 @@ fn a_slow_registration_proof_does_not_delay_votes() {
     })));
     mine_to(&node, 13_900);
     let mut votes_during_slow_proof = 0;
-    while node.lock().unwrap().height() < A + 75 {
+    while node.lock().unwrap().height() < A + 120 {
         let t0 = Instant::now();
         let r = daemon.step(&mut rpc).unwrap();
         assert!(t0.elapsed() < Duration::from_secs(5), "a step waited for the registration prover: {r:?}");

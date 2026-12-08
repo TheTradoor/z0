@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    air_builders::symbolic::{symbolic_variable::SymbolicVariable, SymbolicConstraintsDag},
+    air_builders::symbolic::{
+        symbolic_variable::{Entry, SymbolicVariable},
+        SymbolicConstraintsDag, SymbolicExpressionNode,
+    },
     prover::stacked_pcs::StackedPcsData,
     StarkProtocolConfig, SystemParams,
 };
@@ -228,6 +231,61 @@ impl<Val, Com> StarkVerifyingKey<Val, Com> {
             index + 1 + self.preprocessed_data.is_some() as usize
         }
     }
+
+    /// Per opening part (common main, preprocessed if any, cached mains), per column: whether the
+    /// column has a rotated opening, that is whether a constraint or an interaction reads it on
+    /// the next row. Taken from the constraint DAG; all false without `need_rot`.
+    pub fn rot_columns(&self) -> Vec<Vec<bool>> {
+        let w = &self.params.width;
+        let mut main: Vec<Vec<bool>> = w.cached_mains.iter().chain([&w.common_main]).map(|&n| vec![false; n]).collect();
+        let mut prep = vec![false; w.preprocessed.unwrap_or(0)];
+        if self.params.need_rot {
+            for node in &self.symbolic_constraints.constraints.nodes {
+                let SymbolicExpressionNode::Variable(v) = node else { continue };
+                let col = match v.entry {
+                    Entry::Preprocessed { offset: 1 } => prep.get_mut(v.index),
+                    Entry::Main { part_index, offset: 1 } => main.get_mut(part_index).and_then(|p| p.get_mut(v.index)),
+                    _ => None,
+                };
+                if let Some(c) = col {
+                    *c = true;
+                }
+            }
+        }
+        let mut parts = vec![main.pop().unwrap()];
+        if self.preprocessed_data.is_some() {
+            parts.push(prep);
+        }
+        parts.extend(main);
+        parts
+    }
+}
+
+/// Per commitment of the stacked reduction (common main, the preprocessed commitments, the cached
+/// mains in trace order), per matrix, per column: whether the column has a rotated opening.
+/// `per_trace` are the verifying keys of the present traces in trace order.
+pub fn rot_columns_per_commit<Val, Com>(per_trace: &[&StarkVerifyingKey<Val, Com>]) -> Vec<Vec<Vec<bool>>> {
+    let rot: Vec<Vec<Vec<bool>>> = per_trace.iter().map(|vk| vk.rot_columns()).collect();
+    let mut out = vec![rot.iter().map(|r| r[0].clone()).collect::<Vec<_>>()];
+    let has_prep = |t: usize| per_trace[t].preprocessed_data.is_some();
+    #[cfg(feature = "shared-preprocessed")]
+    {
+        let prep: Vec<Vec<bool>> = (0..rot.len()).filter(|&t| has_prep(t)).map(|t| rot[t][1].clone()).collect();
+        if !prep.is_empty() {
+            out.push(prep);
+        }
+    }
+    for (t, r) in rot.iter().enumerate() {
+        let first = 1 + usize::from(has_prep(t));
+        #[cfg(not(feature = "shared-preprocessed"))]
+        if has_prep(t) {
+            out.push(vec![r[1].clone()]);
+        }
+        for cached in &r[first..] {
+            out.push(vec![cached.clone()]);
+        }
+    }
+    out
 }
 
 impl<SC: StarkProtocolConfig> MultiStarkProvingKey<SC> {

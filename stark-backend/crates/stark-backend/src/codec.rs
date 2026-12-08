@@ -51,6 +51,10 @@ pub trait Decode: Sized {
 /// [StarkProtocolConfig] that has encodable associated types.
 /// This is a separate trait to avoid Rust's orphan rule.
 pub trait EncodableConfig: StarkProtocolConfig {
+    /// z0 fork: bits set in the version word of an encoded proof when this config writes field
+    /// sequences in another layout than one little-endian word per element.
+    const ENCODE_WIRE_FLAGS: u32 = 0;
+
     fn encode_base_field<W: Write>(val: &Self::F, writer: &mut W) -> Result<()>;
 
     fn encode_extension_field<W: Write>(val: &Self::EF, writer: &mut W) -> Result<()>;
@@ -121,6 +125,9 @@ pub trait EncodableConfig: StarkProtocolConfig {
 /// [StarkProtocolConfig] that has decodable associated types.
 /// This is a separate trait to avoid Rust's orphan rule.
 pub trait DecodableConfig: StarkProtocolConfig {
+    /// z0 fork: see [`EncodableConfig::ENCODE_WIRE_FLAGS`]; the decoder refuses any other word.
+    const DECODE_WIRE_FLAGS: u32 = 0;
+
     fn decode_base_field<R: Read>(reader: &mut R) -> Result<Self::F>;
 
     fn decode_extension_field<R: Read>(reader: &mut R) -> Result<Self::EF>;
@@ -228,6 +235,55 @@ pub fn decode_prime_field32<F: PrimeField32, R: Read>(reader: &mut R) -> Result<
             F::ORDER_U32
         )))
     }
+}
+
+/// z0 fork: version-word flag of the packed layout ([`encode_packed31`]).
+pub const WIRE_FLAG_PACKED31: u32 = 0x8000_0000;
+
+/// z0 fork: writes values below 2^31 back to back, 31 bits each, least significant bit first,
+/// and pads the last byte with zero bits.
+pub fn encode_packed31<W: Write>(vals: impl Iterator<Item = u32>, writer: &mut W) -> Result<()> {
+    let (mut acc, mut bits) = (0u64, 0u32);
+    for v in vals {
+        debug_assert!(v < 1 << 31);
+        acc |= u64::from(v) << bits;
+        bits += 31;
+        while bits >= 8 {
+            writer.write_all(&[acc as u8])?;
+            acc >>= 8;
+            bits -= 8;
+        }
+    }
+    if bits > 0 {
+        writer.write_all(&[acc as u8])?;
+    }
+    Ok(())
+}
+
+/// z0 fork: reads `n` values written by [`encode_packed31`]. Refuses a value of `order` or more
+/// and a nonzero pad bit, so a sequence has one encoding.
+pub fn decode_packed31<R: Read>(reader: &mut R, n: usize, order: u32) -> Result<Vec<u32>> {
+    let mut out = vec_with_capped_capacity(n);
+    let (mut acc, mut bits) = (0u64, 0u32);
+    let mut byte = [0u8; 1];
+    for _ in 0..n {
+        while bits < 31 {
+            reader.read_exact(&mut byte)?;
+            acc |= u64::from(byte[0]) << bits;
+            bits += 8;
+        }
+        let v = (acc & 0x7fff_ffff) as u32;
+        if v >= order {
+            return Err(io::Error::other(format!("packed value {v} is not below the field order {order}")));
+        }
+        out.push(v);
+        acc >>= 31;
+        bits -= 31;
+    }
+    if acc != 0 {
+        return Err(io::Error::other("nonzero pad bits after packed values"));
+    }
+    Ok(out)
 }
 
 /// Encode an extension field element by encoding each basis coefficient.

@@ -710,7 +710,7 @@ fn test_defrag_various_scenarios() {
 }
 
 // ============================================================================
-// z0 fork: freed buffers are zeroed before reuse (feature zeroize-on-free)
+// z0 fork, PA-4: freed buffers are zeroed before reuse (feature zeroize-on-free)
 // ============================================================================
 #[cfg(feature = "zeroize-on-free")]
 #[test]

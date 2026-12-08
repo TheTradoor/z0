@@ -108,12 +108,18 @@ const V3_NETWORK: &str = "z0-dev-v3";
 /// Atoms burned per registered address on that network.
 const REGISTRY_BURN: u64 = 100_000;
 
-/// A dev network with note version 3 and an address registry.
+/// The fee floor of that network: atoms per payment, per input and per output.
+const FLOOR: (u64, u64) = (1_000, 1_000);
+/// The floor of a payment with one input and two outputs.
+const FLOOR_1X2: u64 = FLOOR.0 + 3 * FLOOR.1;
+
+/// A dev network with note version 3, an address registry and a fee floor.
 fn params_v3() -> z0_node::params::NetworkParams {
     let mut p = params();
     p.network = V3_NETWORK.into();
     p.note_version = Some(3);
     p.registry = Some(z0_node::params::RegistryPins { activation_height: 0, burn: REGISTRY_BURN, max_per_block: 4 });
+    p.fee_floor = Some(z0_node::params::FeeFloorPins { base: FLOOR.0, per_item: FLOOR.1 });
     // Owner keys (the dev set), so `getregistry` has a key set and a scheduled update.
     p.governance = Some(z0_node::params::GovernancePins::dev());
     p.with_dev_development()
@@ -216,10 +222,16 @@ impl Exchange {
         }
         let short = z0_address::short::ShortAddress::decode(address, &self.chain_id).unwrap();
         let r = self.node_rpc("resolveaddress", json!({"address": address}));
-        assert_eq!((r["found"].as_bool(), r["final"].as_bool()), (Some(true), Some(true)), "{address}: {r}");
+        assert_eq!((r["found"].as_bool(), r["settled"].as_bool()), (Some(true), Some(true)), "{address}: {r}");
         let capability = hex::decode(r["capability"].as_str().unwrap()).unwrap();
         assert!(short.matches(&self.chain_id, &capability), "the node's answer hashes to the address's handle");
         (capability, short.tag)
+    }
+
+    /// The node's fee floor of a payment of this shape (0 without one).
+    fn fee_floor(&self, inputs: usize, outputs: usize) -> u64 {
+        let f = &self.node_rpc("getinfo", json!({}))["fee_floor"];
+        f["base"].as_u64().unwrap_or(0) + f["per_item"].as_u64().unwrap_or(0) * (inputs + outputs) as u64
     }
 
     /// Submit a hand-built payment to `outputs` (address text, atoms); it waits in the mempool.
@@ -251,8 +263,8 @@ impl Exchange {
             validation_tag: ctx.validation_tag,
             anchor: ctx.anchor,
             input_nullifiers: vec![random()],
+            native_fee: Amount::from_atomic(FEE + self.fee_floor(1, outs.len())),
             outputs: outs,
-            native_fee: Amount::from_atomic(FEE),
             // A note version 3 network takes only statements with the attachment field.
             attachment: (self.note_version == 3).then(Vec::new),
         };
@@ -386,16 +398,16 @@ fn exchange_deposits_withdrawals_proofs_and_watch_only() {
     // Only what is new since a height (an exchange polls with the last height it processed).
     let newer = ex.hot("get_transfers", json!({"out": false, "min_height": d3.height}));
     assert_eq!(newer["transfers"].as_array().unwrap().len(), 2);
-    assert_eq!((newer["height"].as_u64(), newer["finalized_height"].as_u64()), (Some(tip), Some(tip - depth)));
+    assert_eq!((newer["height"].as_u64(), newer["finalized_height"].as_u64()), (Some(tip), Some(0)));
     // Balances: all of it counted, none of it spendable before finality.
     let bal = ex.hot("get_balance", json!({}));
-    assert_eq!((bal["balance"].as_u64(), bal["unlocked"].as_u64(), bal["height"].as_u64(), bal["finalized_height"].as_u64()), (Some(total), Some(0), Some(tip), Some(tip - depth)));
+    assert_eq!((bal["balance"].as_u64(), bal["unlocked"].as_u64(), bal["height"].as_u64(), bal["finalized_height"].as_u64()), (Some(total), Some(0), Some(tip), Some(0)));
     let per = per_subaddress(&bal);
     assert_eq!(per.len(), CUSTOMERS as usize + 1, "every address has a line");
     for (i, (balance, unlocked)) in &per {
         assert_eq!((*balance, *unlocked), (by_customer.get(i).copied().unwrap_or(0), 0), "customer {i}");
     }
-    assert_eq!(ex.hot("get_height", json!({})), json!({"height": tip, "finalized_height": tip - depth}));
+    assert_eq!(ex.hot("get_height", json!({})), json!({"height": tip, "finalized_height": 0}));
     // The payment as the node publishes it: id, fee and commitments; no amounts, no parties.
     let block = ex.node_rpc("getblockinfo", json!({"height": d2.height}));
     let p = &block["payments"][0];
@@ -405,19 +417,20 @@ fn exchange_deposits_withdrawals_proofs_and_watch_only() {
     let st = ex.node_rpc("gettxstatus", json!({"id": d2.id}));
     assert_eq!((st["found"].as_bool(), st["height"].as_u64(), st["block_id"].as_str(), st["final"].as_bool(), st["in_mempool"].as_bool()), (Some(true), Some(d2.height), block["id"].as_str(), Some(false), Some(false)));
 
-    // Finality: the block of the last deposit is `depth` blocks below the tip.
+    // The block of the last deposit goes `depth` blocks below the tip: spendable, and not final
+    // (this network has no stake checkpoints, and depth alone makes nothing final).
     ex.mine(depth - 1);
     let almost = incoming(&ex.hot_url);
-    assert!(almost[&d1.commitments[0]].4 && !almost[&d3.commitments[0]].4, "final by block, not all at once");
+    assert!(!almost[&d1.commitments[0]].4 && !almost[&d3.commitments[0]].4, "deep is not final");
     ex.mine(1);
     let tip = ex.tip();
     let info = ex.node_rpc("getinfo", json!({}));
-    assert_eq!((info["height"].as_u64(), info["finalized_height"].as_u64()), (Some(tip), Some(d3.height)));
+    assert_eq!((info["height"].as_u64(), info["finalized_height"].as_u64()), (Some(tip), Some(0)));
     let seen = incoming(&ex.hot_url);
     for (d, out, customer, amount) in &expected {
-        assert_eq!(seen[&d.commitments[*out]], (*customer, *amount, d.height, tip - d.height + 1, true), "customer {customer} final");
+        assert_eq!(seen[&d.commitments[*out]], (*customer, *amount, d.height, tip - d.height + 1, false), "customer {customer} deep, not final");
         let st = ex.node_rpc("gettxstatus", json!({"commitment": d.commitments[*out]}));
-        assert_eq!((st["final"].as_bool(), st["finalized_height"].as_u64(), st["tip_height"].as_u64()), (Some(true), Some(d3.height), Some(tip)));
+        assert_eq!((st["final"].as_bool(), st["finalized_height"].as_u64(), st["tip_height"].as_u64()), (Some(false), Some(0), Some(tip)));
     }
     let bal = ex.hot("get_balance", json!({}));
     assert_eq!((bal["balance"].as_u64(), bal["unlocked"].as_u64(), bal["pending_out"].as_u64()), (Some(total), Some(total), Some(0)));
@@ -490,9 +503,9 @@ fn exchange_deposits_withdrawals_proofs_and_watch_only() {
     }
     ex.mine(depth);
     let outs = ex.hot("get_transfers", json!({"in": false}));
-    assert!(outs["transfers"].as_array().unwrap().iter().all(|o| o["final"] == true && o["confirmations"].as_u64() == Some(depth + 1)));
+    assert!(outs["transfers"].as_array().unwrap().iter().all(|o| o["final"] == false && o["confirmations"].as_u64() == Some(depth + 1)));
     for w in [&w1, &w2] {
-        assert_eq!(ex.node_rpc("gettxstatus", json!({"id": w["payment_id"]}))["final"], true);
+        assert_eq!(ex.node_rpc("gettxstatus", json!({"id": w["payment_id"]}))["final"], false);
     }
     // The books: everything that came in, minus what went out with its fees. The change is back
     // (on the primary address) and spendable; nothing is pending.
@@ -503,7 +516,7 @@ fn exchange_deposits_withdrawals_proofs_and_watch_only() {
     let history = incoming(&ex.hot_url);
     for (d, out, customer, amount) in &expected {
         let h = history[&d.commitments[*out]];
-        assert_eq!((h.0, h.1, h.2, h.4), (*customer, *amount, d.height, true));
+        assert_eq!((h.0, h.1, h.2, h.4), (*customer, *amount, d.height, false));
     }
     // The customer's own wallet finds exactly what was sent.
     let mut rpc = InProcess(&ex.node);
@@ -525,7 +538,7 @@ fn exchange_deposits_withdrawals_proofs_and_watch_only() {
     let v = http(&watch_in, WALLET_TOKEN, "verify_payment", json!({"proof": proof, "address": customer.address()})).unwrap();
     assert_eq!(
         (v["valid"].as_bool(), v["amount"].as_u64(), v["address"].as_str(), v["height"].as_u64(), v["confirmations"].as_u64(), v["final"].as_bool(), v["creator"].as_str(), v["commitment"].as_str()),
-        (Some(true), Some(1_000_000), Some(customer.address().as_str()), Some(mined_at), Some(tip - mined_at + 1), Some(true), Some("sender"), w1["commitment"].as_str())
+        (Some(true), Some(1_000_000), Some(customer.address().as_str()), Some(mined_at), Some(tip - mined_at + 1), Some(false), Some("sender"), w1["commitment"].as_str())
     );
     assert_eq!(v["block_id"], ex.node_rpc("getblockinfo", json!({"height": mined_at}))["id"]);
     assert!(v["memo"].is_null());
@@ -539,7 +552,7 @@ fn exchange_deposits_withdrawals_proofs_and_watch_only() {
     // A deposit: the exchange proves which of its addresses a note paid, and how much.
     let dp = ex.hot("prove_payment", json!({"commitment": d2.commitments[0]}))["proof"].as_str().unwrap().to_string();
     let v = ex.hot("verify_payment", json!({"proof": dp, "address": ex.addresses[&17]}));
-    assert_eq!((v["valid"].as_bool(), v["amount"].as_u64(), v["height"].as_u64(), v["final"].as_bool(), v["creator"].as_str(), v["kind"].as_str()), (Some(true), Some(1_234_567), Some(d2.height), Some(true), Some("recipient"), Some("output")));
+    assert_eq!((v["valid"].as_bool(), v["amount"].as_u64(), v["height"].as_u64(), v["final"].as_bool(), v["creator"].as_str(), v["kind"].as_str()), (Some(true), Some(1_234_567), Some(d2.height), Some(false), Some("recipient"), Some("output")));
     assert!(http(&ex.hot_url, WALLET_TOKEN, "verify_payment", json!({"proof": dp, "address": ex.addresses[&18]})).is_err());
     // The deposit server (view key only) can produce that proof as well.
     assert_eq!(http(&watch_full, WALLET_TOKEN, "prove_payment", json!({"commitment": d2.commitments[0]})).unwrap()["proof"].as_str(), Some(dp.as_str()));
@@ -581,7 +594,7 @@ fn exchange_deposits_withdrawals_proofs_and_watch_only() {
 
     // ---- 7. what the exchange polls on the node: blocks, finality, supply ----
     let info = ex.node_rpc("getinfo", json!({}));
-    assert_eq!((info["network"].as_str(), info["height"].as_u64(), info["finalized_height"].as_u64(), info["payments"].as_bool(), info["mempool"].as_u64()), (Some("z0-dev"), Some(tip), Some(tip - depth), Some(true), Some(0)));
+    assert_eq!((info["network"].as_str(), info["height"].as_u64(), info["finalized_height"].as_u64(), info["payments"].as_bool(), info["mempool"].as_u64()), (Some("z0-dev"), Some(tip), Some(0), Some(true), Some(0)));
     let summary = ex.node_rpc("getblocksummary", json!({"from": mined_at, "count": 2}));
     let rows = summary["blocks"].as_array().unwrap();
     assert_eq!((rows[0]["height"].as_u64(), rows[0]["payments"].as_u64(), rows[1]["height"].as_u64()), (Some(mined_at), Some(2), Some(mined_at - 1)));
@@ -633,7 +646,7 @@ fn a_version_3_wallet_registers_with_its_first_payment() {
     assert_eq!(z0_wallet::auto_register(&w, &mut rpc, &burn).unwrap(), None);
     // The first payment registers.
     assert_eq!(z0_wallet::auto_register(&w, &mut rpc, &req).unwrap(), Some(REGISTRY_BURN));
-    let p = z0_wallet::prepare_send_with(&w, &keys, &mut rpc, &req, 1, &z0_wallet::SendOptions { tag: [0; 4], register: true }).unwrap();
+    let p = z0_wallet::prepare_send_with(&w, &keys, &mut rpc, &req, 1, &z0_wallet::SendOptions { tag: [0; 4], register: true, others: vec![] }).unwrap();
     let submitted = z0_wallet::submit(&mut rpc, &p, &proof_for(&p.statement, &p.context)).unwrap();
     z0_wallet::record_pending(&mut w, &p, &submitted, 0);
     // While it waits, the next payment does not register again.
@@ -646,8 +659,21 @@ fn a_version_3_wallet_registers_with_its_first_payment() {
     let short = w.short_address(0).unwrap();
     let r = ex.node_rpc("resolveaddress", json!({"address": short}));
     assert_eq!((r["found"].as_bool(), r["capability"].as_str()), (Some(true), Some(hex::encode(w.capability()).as_str())), "{r}");
-    assert_eq!(ex.node_rpc("getsupply", json!({}))["burned"].as_u64(), Some(REGISTRY_BURN));
-    assert_eq!(w.balance().total, 5_000_000 - 1_000_000 - FEE - REGISTRY_BURN);
+    assert_burns(&ex, REGISTRY_BURN, 0);
+    // The payment burned the fee floor of its shape (1 input, 2 outputs) on top of fee and burn.
+    assert_eq!(w.balance().total, 5_000_000 - 1_000_000 - FEE - REGISTRY_BURN - FLOOR_1X2);
+}
+
+/// The node's burns: `registrations` and `outputs` as given, and fee floors for the rest, one
+/// record per block with payments; `getsupply` agrees.
+fn assert_burns(ex: &Exchange, registrations: u64, outputs: u64) {
+    let burns = ex.node_rpc("getburns", json!({}));
+    let fees = burns["fees"].as_u64().unwrap();
+    assert!(fees > 0, "{burns}");
+    assert_eq!((burns["registrations"].as_u64(), burns["outputs"].as_u64(), burns["burned"].as_u64()), (Some(registrations), Some(outputs), Some(registrations + outputs + fees)), "{burns}");
+    let records: u64 = burns["burns"].as_array().unwrap().iter().filter(|b| b["kind"] == "fee").map(|b| b["amount"].as_u64().unwrap()).sum();
+    assert_eq!(records, fees);
+    assert_eq!(ex.node_rpc("getsupply", json!({}))["burned"].as_u64(), Some(registrations + outputs + fees));
 }
 
 /// An exchange on a note version 3 network. Its hot wallet registers its address once; every
@@ -689,12 +715,13 @@ fn version_3_exchange_registers_takes_short_tagged_deposits_and_burns() {
     let reg = ex.hot("get_registration", json!({}));
     assert_eq!((reg["registered"].as_bool(), reg["final"].as_bool(), reg["height"].as_u64()), (Some(true), Some(false), Some(registered_at)), "{reg}");
     ex.mine(depth);
-    assert_eq!(ex.hot("get_registration", json!({}))["final"], true);
+    assert_eq!(ex.hot("get_registration", json!({}))["final"], false);
     assert_eq!(ex.hot("register_address", json!({})), json!({"job": null, "status": "already registered"}));
-    // The registry burn left circulation; the wallet paid it on top of its fee.
-    let supply = ex.node_rpc("getsupply", json!({}));
-    assert_eq!(supply["burned"].as_u64(), Some(REGISTRY_BURN));
-    assert_eq!(ex.hot("get_balance", json!({}))["balance"].as_u64(), Some(5_000_000 - FEE - REGISTRY_BURN));
+    // The registry burn and the fee floors left circulation; the wallet paid its burn and the
+    // floor of its payment on top of its fee.
+    assert_eq!(ex.node_rpc("getinfo", json!({}))["fee_floor"], json!({"base": FLOOR.0, "per_item": FLOOR.1}));
+    assert_burns(&ex, REGISTRY_BURN, 0);
+    assert_eq!(ex.hot("get_balance", json!({}))["balance"].as_u64(), Some(5_000_000 - FEE - REGISTRY_BURN - FLOOR_1X2));
 
     // One short deposit address per customer: the same handle, another tag.
     ex.hand_out_addresses(3);
@@ -718,11 +745,11 @@ fn version_3_exchange_registers_takes_short_tagged_deposits_and_burns() {
     let balance = ex.hot("get_balance", json!({}));
     let per = per_subaddress(&balance);
     assert_eq!((per[&1], per[&2], per[&3]), ((700_000, 700_000), (300_000, 300_000), (0, 0)), "{balance}");
-    assert_eq!(per[&0].0, 5_000_000 - FEE - REGISTRY_BURN + 100_000);
+    assert_eq!(per[&0].0, 5_000_000 - FEE - REGISTRY_BURN - FLOOR_1X2 + 100_000);
     let seen = incoming(&ex.hot_url);
     assert_eq!((seen[&d.commitments[0]].0, seen[&d.commitments[0]].1, seen[&d.commitments[1]].0, seen[&d.commitments[1]].1), (1, 700_000, 2, 300_000));
     assert_eq!((seen[&plain.commitments[0]].0, seen[&plain.commitments[1]].0), (0, 0));
-    assert!(seen[&d.commitments[0]].4, "final");
+    assert!(!seen[&d.commitments[0]].4, "deep, not final");
 
     // A watch-only server (incoming view key) credits the same customers by tag.
     let watch = ex.watch_server(ViewLevel::Incoming, "watch-v3");
@@ -735,8 +762,11 @@ fn version_3_exchange_registers_takes_short_tagged_deposits_and_burns() {
     assert_eq!(sent["status"], "submitted", "{sent}");
     assert_eq!(mine(&ex.node, "someone-else"), 1);
     let old = Wallet::create(V3_NETWORK, PASS, KdfParams::insecure_for_tests()).unwrap();
-    let failed = ex.withdraw(&old.address(), 1_000);
-    assert!(failed["status"] == "failed" && failed["error"].as_str().unwrap().contains("note version 2"), "{failed}");
+    // An address of the other note version is refused in the answer, before a job or a proof.
+    let refused = http(&ex.hot_url, WALLET_TOKEN, "transfer", json!({"address": old.address(), "amount": 1_000, "fee": FEE})).unwrap_err();
+    assert!(refused.contains("note version 2") && refused.contains("cannot be converted"), "{refused}");
+    let checked = ex.hot("validate_address", json!({"address": old.address()}));
+    assert_eq!((checked["valid"].as_bool(), checked["payable"].as_bool(), checked["note_version"].as_u64()), (Some(true), Some(false), Some(2)), "{checked}");
     ex.mine(depth);
 
     // A burn: a transfer to the network's burn address. The node counts it out of circulation
@@ -750,13 +780,31 @@ fn version_3_exchange_registers_takes_short_tagged_deposits_and_burns() {
     assert_eq!(mine(&ex.node, "someone-else"), 1);
     let after = ex.node_rpc("getsupply", json!({}));
     let issued = after["issued"].as_u64().unwrap() - before["issued"].as_u64().unwrap();
-    assert_eq!(after["burned"].as_u64(), Some(before["burned"].as_u64().unwrap() + 250_000));
-    assert_eq!(after["circulating"].as_u64(), Some(before["circulating"].as_u64().unwrap() + issued - 250_000), "circulating fell by the burn");
+    // The burn and the floor of its payment.
+    assert_eq!(after["burned"].as_u64(), Some(before["burned"].as_u64().unwrap() + 250_000 + FLOOR_1X2));
+    assert_eq!(after["circulating"].as_u64(), Some(before["circulating"].as_u64().unwrap() + issued - 250_000 - FLOOR_1X2), "circulating fell by the burn");
+    assert_burns(&ex, REGISTRY_BURN, 250_000);
     let burns = ex.node_rpc("getburns", json!({}));
-    assert_eq!((burns["outputs"].as_u64(), burns["registrations"].as_u64(), burns["count"].as_u64()), (Some(250_000), Some(REGISTRY_BURN), Some(2)), "{burns}");
-    let newest = &burns["burns"][0];
-    assert_eq!((newest["kind"].as_str(), newest["amount"].as_u64(), &newest["payment_id"]), (Some("output"), Some(250_000), &burned["payment_id"]), "{burns}");
-    assert_eq!(ex.hot("get_balance", json!({}))["balance"].as_u64(), Some(wallet_before - 250_000 - FEE));
+    let output = burns["burns"].as_array().unwrap().iter().find(|b| b["kind"] == "output").unwrap();
+    assert_eq!((output["amount"].as_u64(), &output["payment_id"], &burns["burns"][0]["height"]), (Some(250_000), &burned["payment_id"], &output["height"]), "{burns}");
+    assert_eq!(ex.hot("get_balance", json!({}))["balance"].as_u64(), Some(wallet_before - 250_000 - FEE - FLOOR_1X2));
+
+    // Registering other wallets: one payment for two customers, each for the burn. An address
+    // registered already is left out.
+    ex.mine(depth);
+    let other = Wallet::create_with_phrase_as(V3_NETWORK, PASS, KdfParams::insecure_for_tests(), CapabilityForm::V3(None)).unwrap().0;
+    assert_eq!(ex.node_rpc("resolveaddress", json!({"address": customer.address()}))["found"], false);
+    let wallet_before = ex.hot("get_balance", json!({}))["balance"].as_u64().unwrap();
+    let job = ex.hot("register_addresses", json!({"addresses": [customer.address(), other.address(), long], "fee": FEE}));
+    assert_eq!(job["registering"], json!([customer.address(), other.address()]), "{job}");
+    assert_eq!(ex.wait_job(job["job"].as_u64().unwrap())["status"], "submitted");
+    assert_eq!(mine(&ex.node, "someone-else"), 1);
+    for a in [customer.address(), other.address()] {
+        assert_eq!(ex.node_rpc("resolveaddress", json!({"address": a}))["found"], true);
+    }
+    assert_eq!(ex.hot("get_balance", json!({}))["balance"].as_u64(), Some(wallet_before - 2 * REGISTRY_BURN - FEE - FLOOR_1X2));
+    let again = ex.hot("register_addresses", json!({"addresses": [customer.address()]}));
+    assert_eq!((&again["job"], &again["status"]), (&Value::Null, &json!("already registered")));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -963,7 +1011,8 @@ fn read(relative: &str) -> String {
 fn documented_rpc_is_what_the_servers_serve() {
     let exchanges = read("../../docs/exchanges.md");
     let explorer = read("../../docs/explorer.md");
-    let wallet_source = read("../z0-wallet/src/wallet_rpc.rs");
+    // The server's own code: the unit tests' node doubles answer node methods.
+    let wallet_source = read("../z0-wallet/src/wallet_rpc.rs").split("#[cfg(test)]\nmod tests").next().unwrap().to_string();
     let explorer_source = read("src/explorer.rs");
     let rpc_source = read("src/rpc.rs");
     let mut problems: Vec<String> = Vec::new();
@@ -1005,14 +1054,20 @@ fn documented_rpc_is_what_the_servers_serve() {
     for p in read_params.difference(&doc_params) {
         problems.push(format!("wallet parameter `{p}`: read by z0-wallet-rpc, not documented"));
     }
+    // An address of the note version this network does not make.
+    let other_version = Wallet::create_with_phrase_as("z0-dev", PASS, KdfParams::insecure_for_tests(), CapabilityForm::V3(None)).unwrap().0.address();
     let wallet_calls: Vec<(&str, Vec<Value>)> = vec![
         ("get_height", vec![json!({})]),
         ("refresh", vec![json!({})]),
         ("get_balance", vec![json!({})]),
         ("get_address", vec![json!({})]),
         ("register_address", vec![json!({"fee": 0})]),
+        ("register_addresses", vec![json!({"addresses": [customer.address()], "fee": 0})]),
         ("get_registration", vec![json!({})]),
+        ("get_reward_account", vec![json!({})]),
+        ("claim_rewards", vec![json!({})]),
         ("new_address", vec![json!({"label": "documented"})]),
+        ("getnewaddress", vec![json!({"label": "documented"})]),
         ("list_addresses", vec![json!({})]),
         ("get_transfers", vec![json!({}), json!({"in": true, "out": false, "min_height": 1, "subaddress": 1})]),
         ("transfer", vec![]),
@@ -1020,7 +1075,7 @@ fn documented_rpc_is_what_the_servers_serve() {
         ("get_transfer_status", vec![]),
         ("prove_payment", vec![json!({"id": sent["payment_id"]}), json!({"commitment": deposit.commitments[0]})]),
         ("verify_payment", vec![json!({"proof": proof, "address": customer.address()})]),
-        ("validate_address", vec![json!({"address": customer.address()}), json!({"address": "z0dev1nope"})]),
+        ("validate_address", vec![json!({"address": customer.address()}), json!({"address": other_version}), json!({"address": "z0dev1nope"})]),
     ];
     for (method, calls) in &wallet_calls {
         let Some(row) = table.iter().find(|r| r.method == *method) else { continue };
@@ -1085,19 +1140,19 @@ fn documented_rpc_is_what_the_servers_serve() {
     let v3_bucket = u16::from(v3_handle[0]) << 4 | u16::from(v3_handle[1] >> 4);
     // A registry update signed by two of the dev keys, scheduled DEV_DELAY blocks out.
     {
-        use z0_ledger::governance::{dev_key, payload, ActionKind, RegistryUpdate, DEV_DELAY};
+        use z0_ledger::governance::{dev_key, ActionKind, RegistryUpdate, DEV_DELAY};
         let (tip, ctx) = {
             let n = v3.node.lock().unwrap();
             (n.height(), n.chain().ledger().governance_context())
         };
-        let script = hex::decode(format!("a914{}87", "5c".repeat(20))).unwrap();
-        let mut u = RegistryUpdate::new(0, tip + 1 + DEV_DELAY, ActionKind::SetTreasury, payload::encode_set_treasury(payload::TreasuryTarget::Sha256d, &script));
+        let keys: Vec<_> = (0u8..3).map(|i| dev_key(i).public_key()).collect();
+        let mut u = RegistryUpdate::new(0, tip + 1 + DEV_DELAY, ActionKind::RotateKeys, z0_ledger::governance::encode_key_set(&keys, 2));
         for i in [0u8, 1] {
             u.add_signature(i, dev_key(i).sign(&ctx, &u.signing_bytes()).unwrap());
         }
         v3.node_rpc("submitregistryupdate", json!({"update_hex": hex::encode(u.to_bytes())}));
         mine(&v3.node, "someone-else");
-        assert_eq!(v3.node_rpc("getregistry", json!({}))["pending"][0]["action"], "set_treasury");
+        assert_eq!(v3.node_rpc("getregistry", json!({}))["pending"][0]["action"], "rotate_keys");
     }
     // Answered by the note version 3 node.
     let on_v3 = ["getburns", "getregistrybucket", "resolveaddress", "getregistry"];
@@ -1274,6 +1329,8 @@ struct SuiteNode {
     suites: Arc<Mutex<Value>>,
     /// (proof_suite, proof bytes) of every submission.
     submitted: Arc<Mutex<Vec<(u64, Vec<u8>)>>>,
+    /// Called when a payment arrives here, before the node sees it.
+    on_submit: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[cfg(unix)]
@@ -1284,6 +1341,9 @@ impl NodeRpc for SuiteNode {
             "submitpayment" => {
                 let suite = params["proof_suite"].as_u64().unwrap_or(1);
                 self.submitted.lock().unwrap().push((suite, hex::decode(params["proof_hex"].as_str().unwrap()).unwrap()));
+                if let Some(f) = &self.on_submit {
+                    f();
+                }
                 let statement = hex::decode(params["statement_hex"].as_str().unwrap()).unwrap();
                 let anchor = PaymentStatement::from_bytes(&statement).unwrap().anchor;
                 let ctx = self.inner.call("getpaymentcontext", json!({"anchor": hex::encode(anchor), "reference_height": params["reference_height"]}))?;
@@ -1350,7 +1410,7 @@ fn wallet_server_withdraws_with_the_payment_air_prover() {
     let submitted = Arc::new(Mutex::new(Vec::new()));
     let factory: NodeFactory = {
         let (url, suites, submitted) = (ex.node_url.clone(), suites.clone(), submitted.clone());
-        Arc::new(move || Box::new(SuiteNode { inner: HttpNode::new(&url, NODE_TOKEN), suites: suites.clone(), submitted: submitted.clone() }) as Box<dyn NodeRpc>)
+        Arc::new(move || Box::new(SuiteNode { inner: HttpNode::new(&url, NODE_TOKEN), suites: suites.clone(), submitted: submitted.clone(), on_submit: None }) as Box<dyn NodeRpc>)
     };
 
     // Only the executable and the key directory are given: the rest is the node's.
@@ -1419,4 +1479,329 @@ fn wallet_server_withdraws_with_the_payment_air_prover() {
     assert_eq!(withdraw(50_000)["status"], "submitted");
     assert_eq!(submitted.lock().unwrap().iter().map(|s| s.0).collect::<Vec<_>>(), [3, 3]);
     z0_wallet::prover::stop_pa2_server();
+}
+
+/// As [`FAKE_PA2_PROVER`], and it can be stopped in a proof: while `<exe>.hang` exists a request
+/// is not answered, the prover writes its pid to `<exe>.pid` and stays there until killed.
+/// Finished proofs are counted in `<exe>.proofs`.
+#[cfg(unix)]
+const HANGING_PA2_PROVER: &str = r#"#!/bin/sh
+INFO='"backend":"cpu","zeroize_on_free":false,"params_id":"pq128-zk"'
+if [ "$1" = info ]; then echo "{$INFO}"; exit 0; fi
+test "$1" = serve || exit 2
+echo "{\"ready\":true,$INFO}"
+while read -r cmd hex; do
+  echo '{"phase":"prove","elapsed_s":0.1}'
+  if [ -e "$0.hang" ]; then echo $$ > "$0.pid"; exec sleep 600; fi
+  echo x >> "$0.proofs"
+  echo "{\"proof\":\"$hex\"}"
+done
+"#;
+
+/// The pieces of a wallet server that proves with a stand-in `pa2-prover`: the executable, the
+/// node as the server sees it and what was submitted through it.
+#[cfg(unix)]
+struct FakeProving {
+    exe: PathBuf,
+    factory: NodeFactory,
+    submitted: Arc<Mutex<Vec<(u64, Vec<u8>)>>>,
+    on_submit: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    cfg: z0_wallet::ProverConfig,
+}
+
+#[cfg(unix)]
+impl FakeProving {
+    fn new(ex: &Exchange, script: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let keys_dir = ex.dir.join("pa2-keys");
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        std::fs::write(keys_dir.join("manifest.txt"), "shape 1x2\n").unwrap();
+        let exe = ex.dir.join("pa2-prover");
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let suites = Arc::new(Mutex::new(json!({"next_height": 1, "suites": [
+            {"suite": 1, "kind": "openvm", "active_next": false},
+            {"suite": 3, "kind": "pa2-d2-pqzk", "manifest_sha3_512": "cd".repeat(64), "params_id": "pq128-zk", "active_next": true}
+        ]})));
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let on_submit: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(Mutex::new(None));
+        let factory: NodeFactory = {
+            let (url, suites, submitted, on_submit) = (ex.node_url.clone(), suites.clone(), submitted.clone(), on_submit.clone());
+            Arc::new(move || Box::new(SuiteNode { inner: HttpNode::new(&url, NODE_TOKEN), suites: suites.clone(), submitted: submitted.clone(), on_submit: on_submit.lock().unwrap().clone() }) as Box<dyn NodeRpc>)
+        };
+        let pa2 = z0_wallet::Pa2Options { exe: exe.clone(), keys: keys_dir, ..z0_wallet::Pa2Options::default() }.resolve(factory().as_mut()).unwrap();
+        let cfg = z0_wallet::ProverConfig { nice: None, ..z0_wallet::ProverConfig::pa2(pa2) };
+        Self { exe, factory, submitted, on_submit, cfg }
+    }
+
+    /// A wallet server on the wallet file `path`, as `z0-wallet-rpc` starts one.
+    fn server(&self, path: &std::path::Path) -> WalletService {
+        let (prove, suite, check) = z0_wallet::wallet_rpc::prover_from_config(self.cfg.clone());
+        let (wallet, keys) = Wallet::open_with_keys(path, PASS).unwrap();
+        WalletService::new(wallet, path.to_path_buf(), Some(keys), self.factory.clone(), Some(prove)).with_suite(suite, check)
+    }
+
+    /// As [`Self::server`] with `n` provers, each its own `pa2-prover serve`.
+    fn server_with(&self, path: &std::path::Path, n: usize) -> WalletService {
+        let slot = z0_wallet::prover_slot::ProverSlot::none();
+        let (seats, suite, check) = z0_wallet::wallet_rpc::provers_from_config(self.cfg.clone(), n, &[], Duration::from_secs(60), &slot).unwrap();
+        assert_eq!(seats.len(), n);
+        let (wallet, keys) = Wallet::open_with_keys(path, PASS).unwrap();
+        WalletService::new(wallet, path.to_path_buf(), Some(keys), self.factory.clone(), None).with_provers(seats).with_suite(suite, check).with_poll(Duration::from_millis(50))
+    }
+
+    fn lines(&self, ext: &str) -> Vec<String> {
+        std::fs::read_to_string(self.side(ext)).map_or(vec![], |s| s.lines().map(str::to_string).collect())
+    }
+
+    fn side(&self, ext: &str) -> PathBuf {
+        PathBuf::from(format!("{}.{ext}", self.exe.display()))
+    }
+
+    fn proofs(&self) -> usize {
+        std::fs::read_to_string(self.side("proofs")).map_or(0, |s| s.lines().count())
+    }
+
+    /// Wait until the prover is inside a proof, then kill it.
+    fn kill_in_proof(&self) {
+        let t = Instant::now();
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(self.side("pid")).ok().filter(|p| p.ends_with('\n')) {
+                break pid.trim().to_string();
+            }
+            assert!(t.elapsed() < Duration::from_secs(60), "the prover never started the proof");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(std::process::Command::new("kill").args(["-9", &pid]).status().unwrap().success());
+        std::fs::remove_file(self.side("pid")).unwrap();
+    }
+}
+
+#[cfg(unix)]
+fn rpc_of(s: &WalletService, method: &str, params: Value) -> Value {
+    let r = s.handle(&json!({"method": method, "params": params}));
+    assert!(r.get("error").is_none(), "{method}: {r}");
+    r["result"].clone()
+}
+
+#[cfg(unix)]
+fn wait_status(s: &WalletService, job: u64, done: &[&str]) -> Value {
+    let t = Instant::now();
+    loop {
+        let v = rpc_of(s, "get_transfer_status", json!({"job": job}));
+        if done.contains(&v["status"].as_str().unwrap()) {
+            return v;
+        }
+        assert!(t.elapsed() < Duration::from_secs(120), "{v}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A pool pays a miner under a request id and the wallet server dies, once in the middle of the
+/// proof (the prover is killed) and once at the moment the payment is handed to the node. The
+/// wallet file as it is on disk at each of the two moments is started again. The restarted
+/// server knows the job, pays once in the first case and does not pay again in the second, and
+/// a repeat of the request never starts a payment.
+#[cfg(unix)]
+#[test]
+fn a_wallet_server_stopped_in_a_payment_pays_once_after_the_restart() {
+    let mut ex = Exchange::start("jobs");
+    let depth = ex.finality_depth();
+    ex.mine(70);
+    ex.hand_out_addresses(2);
+    ex.deposit(&[(1, 700_000), (2, 300_000)]);
+    ex.mine(depth);
+    let fake = FakeProving::new(&ex, HANGING_PA2_PROVER);
+    let miner = Wallet::create("z0-dev", PASS, KdfParams::insecure_for_tests()).unwrap().address();
+    let payout = json!({"address": miner, "amount": 100_000, "fee": FEE, "request_id": "payout-1"});
+    let file = |n: u32| ex.dir.join(format!("hot-jobs-{n}.json"));
+    std::fs::copy(&ex.hot_path, file(1)).unwrap();
+
+    // The first server is stopped in the proof.
+    let first = fake.server(&file(1));
+    assert!(first.resume_jobs(7200).unwrap().is_empty());
+    std::fs::write(fake.side("hang"), "").unwrap();
+    let started = rpc_of(&first, "transfer", payout.clone());
+    assert_eq!((started["job"].as_u64(), started["status"].as_str()), (Some(1), Some("preparing")));
+    wait_status(&first, 1, &["proving"]);
+    let t = Instant::now();
+    while !fake.side("pid").exists() {
+        assert!(t.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // What a killed server leaves: the file of this moment.
+    std::fs::copy(file(1), file(2)).unwrap();
+    std::fs::remove_file(fake.side("hang")).unwrap();
+    fake.kill_in_proof();
+    assert_eq!(wait_status(&first, 1, &["failed"])["status"], "failed", "the old process, for the record");
+    drop(first);
+    {
+        let on_disk = Wallet::open(&file(2), PASS).unwrap();
+        assert_eq!(on_disk.scan().jobs[&1].status, "proving");
+        assert!(on_disk.scan().pending.iter().any(|p| p.id == "job-1"), "the stopped proof holds its inputs");
+    }
+    assert_eq!((fake.proofs(), fake.submitted.lock().unwrap().len()), (0, 0));
+
+    // The restarted server: it knows job 1, takes it up, and a repeat starts nothing. It is
+    // stopped at the moment its payment reaches the node, so the hook is in place before it
+    // takes the job up.
+    let (from, to) = (file(2), file(3));
+    let snapshot: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        std::fs::copy(&from, &to).unwrap();
+    });
+    *fake.on_submit.lock().unwrap() = Some(snapshot);
+    let second = fake.server(&file(2));
+    assert_eq!(rpc_of(&second, "get_transfer_status", json!({"job": 1}))["status"], "proving", "known before it is taken up");
+    assert_eq!(second.resume_jobs(7200).unwrap(), [1]);
+    let again = rpc_of(&second, "transfer", payout.clone());
+    assert_eq!((again["job"].as_u64(), again["repeated"].as_bool()), (Some(1), Some(true)), "{again}");
+    let paid = wait_status(&second, 1, &["submitted", "failed", "unconfirmed"]);
+    assert_eq!(paid["status"], "submitted", "{paid}");
+    *fake.on_submit.lock().unwrap() = None;
+    assert_eq!((fake.proofs(), fake.submitted.lock().unwrap().len()), (1, 1));
+    let again = rpc_of(&second, "transfer", payout.clone());
+    assert_eq!((again["status"].as_str(), again["payment_id"].as_str(), again["repeated"].as_bool()), (Some("submitted"), paid["payment_id"].as_str(), Some(true)), "{again}");
+    drop(second);
+    {
+        let on_disk = Wallet::open(&file(3), PASS).unwrap();
+        let job = &on_disk.scan().jobs[&1];
+        assert_eq!(job.status, "sending");
+        assert!(on_disk.scan().pending.iter().any(|p| Some(&p.id) == job.payment_id.as_ref()), "the payment was on disk before the node saw it");
+    }
+
+    // The third server starts on that file: the payment may be out, so nothing is proven or
+    // sent again, and its inputs stay locked.
+    let third = fake.server(&file(3));
+    assert!(third.resume_jobs(7200).unwrap().is_empty());
+    let open = rpc_of(&third, "get_transfer_status", json!({"job": 1}));
+    assert_eq!(open["status"], "unconfirmed", "{open}");
+    assert!(open["payment_id"].is_string() && open["error"].as_str().unwrap().contains("stopped while it sent"), "{open}");
+    let again = rpc_of(&third, "transfer", payout.clone());
+    assert_eq!((again["job"].as_u64(), again["status"].as_str(), again["repeated"].as_bool()), (Some(1), Some("unconfirmed"), Some(true)), "{again}");
+    assert_eq!(rpc_of(&third, "get_balance", json!({}))["pending_out"].as_u64(), Some(300_000), "the note of the payment is locked");
+    // The chain decides: the payment is mined once and the job is submitted.
+    assert_eq!(mine(&ex.node, "someone-else"), 1, "one payment is mined");
+    let settled = wait_status(&third, 1, &["submitted", "failed"]);
+    assert_eq!(settled["status"], "submitted", "{settled}");
+    assert!(settled["error"].is_null());
+    ex.mine(depth);
+    let out = rpc_of(&third, "get_transfers", json!({"in": false}));
+    let sent: Vec<u64> = out["transfers"].as_array().unwrap().iter().map(|t| t["amount"].as_u64().unwrap()).collect();
+    assert_eq!(sent, [100_000], "paid once: {out}");
+    assert_eq!(rpc_of(&third, "get_balance", json!({}))["balance"].as_u64(), Some(1_000_000 - 100_000 - FEE));
+    assert_eq!((fake.proofs(), fake.submitted.lock().unwrap().len()), (1, 1), "one proof, one submission in all");
+    // A job that has waited too long is not taken up: it fails with nothing sent.
+    std::fs::copy(file(1), file(4)).unwrap();
+    {
+        let mut w = Wallet::open(&file(4), PASS).unwrap();
+        w.scan_mut().jobs.get_mut(&1).unwrap().status = "proving".into();
+        w.save(&file(4)).unwrap();
+    }
+    let fourth = fake.server(&file(4));
+    assert!(fourth.resume_jobs(0).unwrap().is_empty());
+    let late = rpc_of(&fourth, "get_transfer_status", json!({"job": 1}));
+    assert!(late["status"] == "failed" && late["error"].as_str().unwrap().contains("no payment was sent"), "{late}");
+    z0_wallet::prover::stop_pa2_server();
+}
+
+/// A stand-in `pa2-prover` that notes its process for every request and answers once
+/// `<exe>.wait` is gone.
+#[cfg(unix)]
+const WAITING_PA2_PROVER: &str = r#"#!/bin/sh
+INFO='"backend":"cpu","zeroize_on_free":false,"params_id":"pq128-zk"'
+if [ "$1" = info ]; then echo "{$INFO}"; exit 0; fi
+test "$1" = serve || exit 2
+echo "{\"ready\":true,$INFO}"
+while read -r cmd hex; do
+  echo $$ >> "$0.asked"
+  while [ -e "$0.wait" ]; do sleep 0.05; done
+  echo "{\"proof\":\"$hex\"}"
+done
+"#;
+
+/// A wallet server with three provers: three payments are in their proofs at the same time,
+/// each on a note of its own, and all three are mined. A payment that needs four notes with two
+/// inputs has its two merges proven side by side, waits for them once and pays.
+#[cfg(unix)]
+#[test]
+fn a_wallet_server_with_several_provers_proves_at_the_same_time() {
+    let mut ex = Exchange::start("provers");
+    let depth = ex.finality_depth();
+    ex.mine(70);
+    ex.hand_out_addresses(4);
+    for customer in 1..=4 {
+        ex.deposit(&[(customer, 500_000)]);
+    }
+    ex.mine(depth);
+    let fake = FakeProving::new(&ex, WAITING_PA2_PROVER);
+    let file = ex.dir.join("hot-provers.json");
+    std::fs::copy(&ex.hot_path, &file).unwrap();
+    let server = fake.server_with(&file, 3);
+    let miner = Wallet::create("z0-dev", PASS, KdfParams::insecure_for_tests()).unwrap().address();
+    let wait_asked = |n: usize| {
+        let t = Instant::now();
+        while fake.lines("asked").len() < n {
+            assert!(t.elapsed() < Duration::from_secs(60), "{} of {n} proofs asked for", fake.lines("asked").len());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    std::fs::write(fake.side("wait"), "").unwrap();
+    let jobs: Vec<u64> = (1..=3).map(|i| rpc_of(&server, "transfer", json!({"address": miner, "amount": 100_000, "fee": FEE, "request_id": format!("payout-{i}")}))["job"].as_u64().unwrap()).collect();
+    wait_asked(3);
+    let provers: BTreeSet<String> = fake.lines("asked").into_iter().collect();
+    assert_eq!(provers.len(), 3, "three prover processes hold a proof each");
+    {
+        let on_disk = Wallet::open(&file, PASS).unwrap();
+        let locked: Vec<&String> = jobs.iter().flat_map(|j| on_disk.scan().pending.iter().find(|p| p.id == format!("job-{j}")).expect("the proof holds its inputs").inputs.iter()).collect();
+        assert_eq!((locked.len(), locked.iter().collect::<BTreeSet<_>>().len()), (3, 3), "a note each");
+    }
+    assert!(jobs.iter().all(|j| rpc_of(&server, "get_transfer_status", json!({"job": j}))["status"] == "proving"));
+    std::fs::remove_file(fake.side("wait")).unwrap();
+    for j in &jobs {
+        let paid = wait_status(&server, *j, &["submitted", "failed", "unconfirmed"]);
+        assert_eq!(paid["status"], "submitted", "{paid}");
+    }
+    assert_eq!(fake.submitted.lock().unwrap().len(), 3);
+    assert_eq!(mine(&ex.node, "someone-else"), 3, "the three payments are mined together");
+    ex.mine(depth);
+
+    // 399,000 three times and 500,000: a payment of 1,500,000 with two inputs needs all four.
+    std::fs::write(fake.side("wait"), "").unwrap();
+    let big = rpc_of(&server, "transfer", json!({"address": miner, "amount": 1_500_000, "fee": FEE, "max_inputs": 2, "request_id": "payout-4"}))["job"].as_u64().unwrap();
+    wait_asked(5);
+    assert_eq!(fake.lines("asked")[3..].iter().collect::<BTreeSet<_>>().len(), 2, "two merges in two provers");
+    let merging = rpc_of(&server, "get_transfer_status", json!({"job": big}));
+    assert_eq!(merging["status"], "consolidating", "{merging}");
+    {
+        let on_disk = Wallet::open(&file, PASS).unwrap();
+        let locked: BTreeSet<&String> = on_disk.scan().pending.iter().filter(|p| p.id.starts_with(&format!("job-{big}-merge-"))).flat_map(|p| p.inputs.iter()).collect();
+        assert_eq!(locked.len(), 4, "the merges share no note");
+    }
+    // Another payment finds no free note: it fails at once and takes nothing from the job.
+    let other = rpc_of(&server, "transfer", json!({"address": miner, "amount": 100_000, "fee": FEE}))["job"].as_u64().unwrap();
+    let refused = wait_status(&server, other, &["submitted", "failed", "unconfirmed"]);
+    assert_eq!(refused["status"], "failed", "{refused}");
+    std::fs::remove_file(fake.side("wait")).unwrap();
+    let t = Instant::now();
+    let paid = loop {
+        let v = rpc_of(&server, "get_transfer_status", json!({"job": big}));
+        if ["submitted", "failed", "unconfirmed"].contains(&v["status"].as_str().unwrap()) {
+            break v;
+        }
+        assert!(t.elapsed() < Duration::from_secs(120), "{v}");
+        ex.mine(1);
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!((paid["status"].as_str(), paid["merges"].as_u64()), (Some("submitted"), Some(2)), "{paid}");
+    assert_eq!(fake.lines("asked").len(), 6, "two merges and the payment");
+    assert_eq!(mine(&ex.node, "someone-else"), 1);
+    ex.mine(depth);
+    let left = rpc_of(&server, "get_balance", json!({}));
+    assert_eq!(left["balance"].as_u64(), Some(2_000_000 - 3 * (100_000 + FEE) - 1_500_000 - FEE), "{left}");
+    // Mined sends stay pending until a stake checkpoint makes them final; none holds a note back.
+    let on_disk = Wallet::open(&file, PASS).unwrap();
+    let scan = on_disk.scan();
+    assert!(scan.pending.iter().all(|p| p.mined_height.is_some_and(|h| h <= scan.spendable_height())), "no lock and no reservation is left");
+    server.cancel_jobs();
 }

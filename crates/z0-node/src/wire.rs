@@ -1,0 +1,406 @@
+//! Binary encoding of the peer messages (peer protocol version 2).
+//!
+//! A message is a tag byte followed by its fields. Integers are big-endian and fixed width; a
+//! variable field is a u32 length and its bytes, a list a u32 count and its elements. Decoding
+//! is strict: a length or count is checked against its maximum and against the bytes left
+//! before anything is allocated, a bool is 0 or 1, and the message must be consumed exactly.
+//! Every message therefore has one encoding.
+
+use std::fmt;
+
+use z0_ledger::stake::MAX_BLOCK_STAKE_TXS;
+use z0_ledger::MAX_BLOCK_PAYMENTS;
+use z0_relation::MAX_STATEMENT_BYTES;
+
+use crate::compact::{BlockKey, Compact, ShortId, WireTx, SHORT_ID_BYTES};
+use crate::p2p::{Msg, WireBlock, BATCH};
+
+/// Longest network name in `Hello`.
+pub const MAX_NETWORK_NAME: usize = 64;
+/// Most locator entries in `GetBlocks`.
+pub const MAX_LOCATOR: usize = 128;
+/// Longest header field (the header itself is fixed size and checked when decoded).
+pub const MAX_HEADER: usize = 1024;
+/// Most transactions of one block: positions in `GetBlockTxs`, `BlockTxs` and prefilled.
+pub const MAX_TXS: usize = MAX_BLOCK_PAYMENTS + MAX_BLOCK_STAKE_TXS;
+
+const HELLO: u8 = 1;
+const GET_BLOCKS: u8 = 2;
+const BLOCKS: u8 = 3;
+const NEW_BLOCK: u8 = 4;
+const COMPACT_BLOCK: u8 = 5;
+const GET_BLOCK_TXS: u8 = 6;
+const BLOCK_TXS: u8 = 7;
+const GET_BLOCK: u8 = 8;
+const NEW_PAYMENT: u8 = 9;
+const NEW_STEM_PAYMENT: u8 = 10;
+const NEW_STAKE: u8 = 11;
+const NEW_STEM_STAKE: u8 = 12;
+
+/// Smallest encodings, for the count check of a list.
+const BLOCK_MIN: usize = 12;
+const TX_MIN: usize = 4 + 1 + 4 + 4 + 8 + 2;
+
+/// A message that does not decode; names the part that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Malformed(pub &'static str);
+
+impl fmt::Display for Malformed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "malformed message: {}", self.0)
+    }
+}
+
+impl std::error::Error for Malformed {}
+
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_be_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_be_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_be_bytes());
+    }
+    fn raw(&mut self, v: &[u8]) {
+        self.0.extend_from_slice(v);
+    }
+    fn count(&mut self, n: usize) {
+        self.u32(u32::try_from(n).expect("count below 2^32"));
+    }
+    fn bytes(&mut self, v: &[u8]) {
+        self.count(v.len());
+        self.raw(v);
+    }
+    fn block(&mut self, b: &WireBlock) {
+        self.bytes(&b.header);
+        self.bytes(&b.seal);
+        self.bytes(&b.body);
+    }
+    fn payment(&mut self, statement: &[u8], proof: &[u8], reference_height: u64, proof_suite: u16) {
+        self.bytes(statement);
+        self.bytes(proof);
+        self.u64(reference_height);
+        self.u16(proof_suite);
+    }
+    fn tx(&mut self, t: &WireTx) {
+        self.u32(t.index);
+        self.u8(t.kind);
+        self.payment(&t.statement, &t.proof, t.reference_height, t.proof_suite);
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize, what: &'static str) -> Result<&'a [u8], Malformed> {
+        if n > self.0.len() {
+            return Err(Malformed(what));
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Ok(head)
+    }
+    fn array<const N: usize>(&mut self, what: &'static str) -> Result<[u8; N], Malformed> {
+        Ok(self.take(N, what)?.try_into().expect("length taken"))
+    }
+    fn u8(&mut self, what: &'static str) -> Result<u8, Malformed> {
+        Ok(self.array::<1>(what)?[0])
+    }
+    fn u16(&mut self, what: &'static str) -> Result<u16, Malformed> {
+        Ok(u16::from_be_bytes(self.array(what)?))
+    }
+    fn u32(&mut self, what: &'static str) -> Result<u32, Malformed> {
+        Ok(u32::from_be_bytes(self.array(what)?))
+    }
+    fn u64(&mut self, what: &'static str) -> Result<u64, Malformed> {
+        Ok(u64::from_be_bytes(self.array(what)?))
+    }
+    fn bool(&mut self, what: &'static str) -> Result<bool, Malformed> {
+        match self.u8(what)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Malformed(what)),
+        }
+    }
+    fn bytes(&mut self, max: usize, what: &'static str) -> Result<Vec<u8>, Malformed> {
+        let n = self.u32(what)? as usize;
+        if n > max {
+            return Err(Malformed(what));
+        }
+        Ok(self.take(n, what)?.to_vec())
+    }
+    /// A list of at most `max` elements of at least `min` bytes each.
+    fn list<T>(&mut self, max: usize, min: usize, what: &'static str, mut each: impl FnMut(&mut Self) -> Result<T, Malformed>) -> Result<Vec<T>, Malformed> {
+        let n = self.u32(what)? as usize;
+        if n > max || n.saturating_mul(min) > self.0.len() {
+            return Err(Malformed(what));
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(each(self)?);
+        }
+        Ok(out)
+    }
+    fn block(&mut self) -> Result<WireBlock, Malformed> {
+        Ok(WireBlock { header: self.bytes(MAX_HEADER, "header")?, seal: self.bytes(usize::MAX, "seal")?, body: self.bytes(usize::MAX, "body")? })
+    }
+    fn payment(&mut self) -> Result<(Vec<u8>, Vec<u8>, u64, u16), Malformed> {
+        Ok((self.bytes(MAX_STATEMENT_BYTES, "statement")?, self.bytes(usize::MAX, "proof")?, self.u64("reference height")?, self.u16("proof suite")?))
+    }
+    fn tx(&mut self) -> Result<WireTx, Malformed> {
+        let (index, kind) = (self.u32("transaction index")?, self.u8("transaction kind")?);
+        let (statement, proof, reference_height, proof_suite) = self.payment()?;
+        Ok(WireTx { index, kind, statement, proof, reference_height, proof_suite })
+    }
+    fn key(&mut self, what: &'static str) -> Result<BlockKey, Malformed> {
+        self.array(what)
+    }
+    fn short_id(&mut self) -> Result<ShortId, Malformed> {
+        self.array::<SHORT_ID_BYTES>("short id")
+    }
+}
+
+pub fn encode(m: &Msg) -> Vec<u8> {
+    let mut w = Writer(Vec::with_capacity(encoded_len(m)));
+    match m {
+        Msg::Hello { network, genesis, height } => {
+            w.u8(HELLO);
+            w.bytes(network.as_bytes());
+            w.raw(genesis);
+            w.u64(*height);
+        }
+        Msg::GetBlocks { locator } => {
+            w.u8(GET_BLOCKS);
+            w.count(locator.len());
+            locator.iter().for_each(|k| w.raw(k));
+        }
+        Msg::Blocks { blocks, more } => {
+            w.u8(BLOCKS);
+            w.u8(u8::from(*more));
+            w.count(blocks.len());
+            blocks.iter().for_each(|b| w.block(b));
+        }
+        Msg::NewBlock { block } => {
+            w.u8(NEW_BLOCK);
+            w.block(block);
+        }
+        Msg::CompactBlock(c) => {
+            w.u8(COMPACT_BLOCK);
+            w.bytes(&c.header);
+            w.bytes(&c.seal);
+            w.bytes(&c.rewards);
+            w.count(c.payments.len());
+            c.payments.iter().for_each(|id| w.raw(id));
+            w.count(c.stake.len());
+            c.stake.iter().for_each(|id| w.raw(id));
+            w.count(c.prefilled.len());
+            c.prefilled.iter().for_each(|t| w.tx(t));
+        }
+        Msg::GetBlockTxs { block, indexes } => {
+            w.u8(GET_BLOCK_TXS);
+            w.raw(block);
+            w.count(indexes.len());
+            indexes.iter().for_each(|i| w.u32(*i));
+        }
+        Msg::BlockTxs { block, txs } => {
+            w.u8(BLOCK_TXS);
+            w.raw(block);
+            w.count(txs.len());
+            txs.iter().for_each(|t| w.tx(t));
+        }
+        Msg::GetBlock { block } => {
+            w.u8(GET_BLOCK);
+            w.raw(block);
+        }
+        Msg::NewPayment { statement, proof, reference_height, proof_suite } | Msg::NewStemPayment { statement, proof, reference_height, proof_suite } => {
+            w.u8(if matches!(m, Msg::NewPayment { .. }) { NEW_PAYMENT } else { NEW_STEM_PAYMENT });
+            w.payment(statement, proof, *reference_height, *proof_suite);
+        }
+        Msg::NewStake { kind, statement, proof, reference_height, proof_suite } | Msg::NewStemStake { kind, statement, proof, reference_height, proof_suite } => {
+            w.u8(if matches!(m, Msg::NewStake { .. }) { NEW_STAKE } else { NEW_STEM_STAKE });
+            w.u8(*kind);
+            w.payment(statement, proof, *reference_height, *proof_suite);
+        }
+    }
+    w.0
+}
+
+/// The length of `encode(m)`, without encoding.
+pub fn encoded_len(m: &Msg) -> usize {
+    let block = |b: &WireBlock| 12 + b.header.len() + b.seal.len() + b.body.len();
+    let payment = |statement: &[u8], proof: &[u8]| 4 + statement.len() + 4 + proof.len() + 8 + 2;
+    let tx = |t: &WireTx| 5 + payment(&t.statement, &t.proof);
+    1 + match m {
+        Msg::Hello { network, .. } => 4 + network.len() + 64 + 8,
+        Msg::GetBlocks { locator } => 4 + 64 * locator.len(),
+        Msg::Blocks { blocks, .. } => 1 + 4 + blocks.iter().map(block).sum::<usize>(),
+        Msg::NewBlock { block: b } => block(b),
+        Msg::CompactBlock(c) => {
+            12 + c.header.len() + c.seal.len() + c.rewards.len() + 8 + SHORT_ID_BYTES * (c.payments.len() + c.stake.len()) + 4 + c.prefilled.iter().map(tx).sum::<usize>()
+        }
+        Msg::GetBlockTxs { indexes, .. } => 64 + 4 + 4 * indexes.len(),
+        Msg::BlockTxs { txs, .. } => 64 + 4 + txs.iter().map(tx).sum::<usize>(),
+        Msg::GetBlock { .. } => 64,
+        Msg::NewPayment { statement, proof, .. } | Msg::NewStemPayment { statement, proof, .. } => payment(statement, proof),
+        Msg::NewStake { statement, proof, .. } | Msg::NewStemStake { statement, proof, .. } => 1 + payment(statement, proof),
+    }
+}
+
+pub fn decode(bytes: &[u8]) -> Result<Msg, Malformed> {
+    let mut r = Reader(bytes);
+    let m = match r.u8("tag")? {
+        HELLO => {
+            let network = String::from_utf8(r.bytes(MAX_NETWORK_NAME, "network")?).map_err(|_| Malformed("network"))?;
+            Msg::Hello { network, genesis: r.key("genesis")?, height: r.u64("height")? }
+        }
+        GET_BLOCKS => Msg::GetBlocks { locator: r.list(MAX_LOCATOR, 64, "locator", |r| r.key("locator"))? },
+        BLOCKS => {
+            let more = r.bool("more")?;
+            Msg::Blocks { blocks: r.list(BATCH, BLOCK_MIN, "blocks", Reader::block)?, more }
+        }
+        NEW_BLOCK => Msg::NewBlock { block: r.block()? },
+        COMPACT_BLOCK => Msg::CompactBlock(Compact {
+            header: r.bytes(MAX_HEADER, "header")?,
+            seal: r.bytes(usize::MAX, "seal")?,
+            rewards: r.bytes(usize::MAX, "rewards")?,
+            payments: r.list(MAX_BLOCK_PAYMENTS, SHORT_ID_BYTES, "payment ids", Reader::short_id)?,
+            stake: r.list(MAX_BLOCK_STAKE_TXS, SHORT_ID_BYTES, "stake ids", Reader::short_id)?,
+            prefilled: r.list(MAX_TXS, TX_MIN, "prefilled", Reader::tx)?,
+        }),
+        GET_BLOCK_TXS => Msg::GetBlockTxs { block: r.key("block")?, indexes: r.list(MAX_TXS, 4, "indexes", |r| r.u32("index"))? },
+        BLOCK_TXS => Msg::BlockTxs { block: r.key("block")?, txs: r.list(MAX_TXS, TX_MIN, "transactions", Reader::tx)? },
+        GET_BLOCK => Msg::GetBlock { block: r.key("block")? },
+        tag @ (NEW_PAYMENT | NEW_STEM_PAYMENT) => {
+            let (statement, proof, reference_height, proof_suite) = r.payment()?;
+            if tag == NEW_PAYMENT {
+                Msg::NewPayment { statement, proof, reference_height, proof_suite }
+            } else {
+                Msg::NewStemPayment { statement, proof, reference_height, proof_suite }
+            }
+        }
+        tag @ (NEW_STAKE | NEW_STEM_STAKE) => {
+            let kind = r.u8("stake kind")?;
+            let (statement, proof, reference_height, proof_suite) = r.payment()?;
+            if tag == NEW_STAKE {
+                Msg::NewStake { kind, statement, proof, reference_height, proof_suite }
+            } else {
+                Msg::NewStemStake { kind, statement, proof, reference_height, proof_suite }
+            }
+        }
+        _ => return Err(Malformed("unknown tag")),
+    };
+    if !r.0.is_empty() {
+        return Err(Malformed("trailing bytes"));
+    }
+    Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tx(index: u32, kind: u8) -> WireTx {
+        WireTx { index, kind, statement: vec![index as u8; 40], proof: vec![kind; 300], reference_height: 7, proof_suite: 2 }
+    }
+
+    fn samples() -> Vec<Msg> {
+        let block = WireBlock { header: vec![1; 181], seal: vec![2; 90], body: vec![3; 500] };
+        let payment = (vec![4; 64], vec![5; 1000], 9, 1);
+        vec![
+            Msg::Hello { network: "z0-main".into(), genesis: [6; 64], height: 12 },
+            Msg::GetBlocks { locator: vec![[7; 64], [8; 64]] },
+            Msg::GetBlocks { locator: vec![] },
+            Msg::Blocks { blocks: vec![block.clone(), block.clone()], more: true },
+            Msg::Blocks { blocks: vec![], more: false },
+            Msg::NewBlock { block: block.clone() },
+            Msg::CompactBlock(Compact {
+                header: block.header.clone(),
+                seal: block.seal.clone(),
+                rewards: vec![9; 200],
+                payments: vec![[1; 8], [2; 8]],
+                stake: vec![[3; 8]],
+                prefilled: vec![tx(2, 5)],
+            }),
+            Msg::GetBlockTxs { block: [10; 64], indexes: vec![0, 3, 9] },
+            Msg::BlockTxs { block: [11; 64], txs: vec![tx(0, 0), tx(3, 3)] },
+            Msg::BlockTxs { block: [11; 64], txs: vec![] },
+            Msg::GetBlock { block: [12; 64] },
+            Msg::NewPayment { statement: payment.0.clone(), proof: payment.1.clone(), reference_height: payment.2, proof_suite: payment.3 },
+            Msg::NewStemPayment { statement: payment.0.clone(), proof: payment.1.clone(), reference_height: payment.2, proof_suite: 3 },
+            Msg::NewStake { kind: 3, statement: payment.0.clone(), proof: payment.1.clone(), reference_height: 0, proof_suite: 1 },
+            Msg::NewStemStake { kind: 5, statement: payment.0, proof: payment.1, reference_height: 4, proof_suite: 1 },
+        ]
+    }
+
+    #[test]
+    fn every_message_round_trips_at_its_computed_length() {
+        for m in samples() {
+            let bytes = encode(&m);
+            assert_eq!(bytes.len(), encoded_len(&m), "{m:?}");
+            assert_eq!(decode(&bytes).as_ref(), Ok(&m));
+        }
+    }
+
+    #[test]
+    fn a_cut_message_or_a_trailing_byte_is_refused() {
+        for m in samples() {
+            let bytes = encode(&m);
+            for n in 0..bytes.len() {
+                assert!(decode(&bytes[..n]).is_err(), "{m:?} cut at {n}");
+            }
+            let mut longer = bytes.clone();
+            longer.push(0);
+            assert_eq!(decode(&longer), Err(Malformed("trailing bytes")), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn lengths_and_counts_are_checked_before_allocation() {
+        let mut huge = vec![NEW_PAYMENT];
+        huge.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(decode(&huge), Err(Malformed("statement")));
+        let mut huge = vec![NEW_PAYMENT, 0, 0, 0, 0];
+        huge.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(decode(&huge), Err(Malformed("proof")));
+        // A statement above its maximum, with the bytes there.
+        let long = Msg::NewPayment { statement: vec![0; MAX_STATEMENT_BYTES + 1], proof: vec![], reference_height: 0, proof_suite: 1 };
+        assert_eq!(decode(&encode(&long)), Err(Malformed("statement")));
+        // A count within the maximum but above what the bytes left can hold.
+        let mut many = vec![BLOCK_TXS];
+        many.extend_from_slice(&[0; 64]);
+        many.extend_from_slice(&(MAX_TXS as u32).to_be_bytes());
+        assert_eq!(decode(&many), Err(Malformed("transactions")));
+        // Counts above the maximum, whatever follows.
+        let over = |m: Msg, what| assert_eq!(decode(&encode(&m)), Err(Malformed(what)));
+        over(Msg::GetBlocks { locator: vec![[0; 64]; MAX_LOCATOR + 1] }, "locator");
+        over(Msg::GetBlockTxs { block: [0; 64], indexes: vec![0; MAX_TXS + 1] }, "indexes");
+        over(Msg::Blocks { blocks: vec![WireBlock { header: vec![], seal: vec![], body: vec![] }; BATCH + 1], more: false }, "blocks");
+        let compact = |payments: usize, stake: usize| {
+            Msg::CompactBlock(Compact { header: vec![], seal: vec![], rewards: vec![], payments: vec![[0; 8]; payments], stake: vec![[0; 8]; stake], prefilled: vec![] })
+        };
+        assert!(decode(&encode(&compact(MAX_BLOCK_PAYMENTS, MAX_BLOCK_STAKE_TXS))).is_ok());
+        over(compact(MAX_BLOCK_PAYMENTS + 1, 0), "payment ids");
+        over(compact(0, MAX_BLOCK_STAKE_TXS + 1), "stake ids");
+        over(Msg::NewBlock { block: WireBlock { header: vec![0; MAX_HEADER + 1], seal: vec![], body: vec![] } }, "header");
+    }
+
+    #[test]
+    fn unknown_tags_bad_bools_and_bad_text_are_refused() {
+        assert_eq!(decode(&[]), Err(Malformed("tag")));
+        assert_eq!(decode(&[0]), Err(Malformed("unknown tag")));
+        assert_eq!(decode(&[13]), Err(Malformed("unknown tag")));
+        assert_eq!(decode(b"{\"Hello\":{}}"), Err(Malformed("unknown tag")));
+        assert_eq!(decode(&[BLOCKS, 2, 0, 0, 0, 0]), Err(Malformed("more")));
+        let mut hello = encode(&Msg::Hello { network: "ab".into(), genesis: [0; 64], height: 0 });
+        hello[5] = 0xFF;
+        assert_eq!(decode(&hello), Err(Malformed("network")));
+        assert_eq!(decode(&encode(&Msg::Hello { network: "n".repeat(MAX_NETWORK_NAME + 1), genesis: [0; 64], height: 0 })), Err(Malformed("network")));
+    }
+}

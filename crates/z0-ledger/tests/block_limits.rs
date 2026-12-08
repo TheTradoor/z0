@@ -1,4 +1,4 @@
-//! Consensus size limits (mainnet-plan phase 5, item (c)): the block byte limit and the proof
+//! Consensus size limits: the block byte limit and the proof
 //! byte limit per suite, each at the limit (accepted) and one byte over (refused).
 
 #[path = "suite_fixture/mod.rs"]

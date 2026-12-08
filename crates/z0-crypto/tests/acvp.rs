@@ -15,7 +15,7 @@ use ml_kem::{
 };
 use serde_json::Value;
 
-const SELECTED: &str = include_str!("../../../testdata/crypto/vectors/selected.json");
+const SELECTED: &str = include_str!("../../../research/crypto/vectors/selected.json");
 const UPSTREAM_COMMIT: &str = "975de31eb83d87039ec88934fdc47d8c312b892d";
 
 fn case(identifier: &str) -> &'static Value {

@@ -1,26 +1,28 @@
-//! Owner-approved staking parameters (decisions D3-D7 of `docs/staking-proposal.md`).
+//! Staking parameters of the relation (`docs/staking-proposal.md`). The epoch length and the
+//! maturity of a network come from its chain parameters: these constants are the dev defaults.
 
 use z0_core::{Amount, ATOMIC_DECIMALS};
 use z0_relation::{RECIPIENT_NOTE_VERSION, TAGGED_NOTE_VERSION};
 
 use crate::hash_fields;
 
-/// D3: one epoch is 1440 blocks (24 h at 60 s). Epoch `e` covers heights `[e*L, (e+1)*L)`.
+/// Dev default: one epoch is 1440 blocks. Epoch `e` covers heights `[e*L, (e+1)*L)`.
 pub const EPOCH_BLOCKS: u64 = 1440;
-/// D5: a bond created in epoch `c` is first eligible to attest epoch `c + 2`.
+/// A bond created in epoch `c` is first eligible to attest epoch `c + 2` on the dev and on main
+/// ([`StakeParams::activation_delay_epochs`]; one epoch on a chain whose maturity is one epoch).
 pub const ACTIVATION_DELAY_EPOCHS: u64 = 2;
-/// D5: evidence window. A bond can exit only at an epoch `>= unlock_epoch + 7`, so every
-/// attestation (all at epochs `< unlock_epoch`) stays slashable for at least 7 epochs
-/// (10080 blocks, equal to the claim maturity).
+/// Evidence window on the dev and on main. A bond can exit only at an epoch `>= unlock_epoch +
+/// 7`, so every attestation (all at epochs `< unlock_epoch`) stays slashable for at least 7
+/// epochs, the claim maturity in epochs ([`StakeParams::unlock_lag_epochs`]).
 pub const UNLOCK_LAG_EPOCHS: u64 = 7;
-/// D4: fixed terms. The bond attests epochs `[activation, activation + term)`. Stake statement
+/// Fixed terms. The bond attests epochs `[activation, activation + term)`. Stake statement
 /// v2 only (chains with note version 2): stake statement v3 has open-ended bonds
 /// ([`OPEN_TERM_EPOCHS`]).
 pub const TERM_MENU_EPOCHS: [u64; 4] = [30, 90, 180, 360];
-/// D6: fixed denominations in whole coins (1k / 10k / 100k), stake statement v2.
+/// Fixed denominations in whole coins (1k / 10k / 100k), stake statement v2.
 pub const DENOMINATION_COINS: [u64; 3] = [1_000, 10_000, 100_000];
 const ATOMIC_UNITS_PER_COIN: u64 = 10u64.pow(ATOMIC_DECIMALS);
-/// D6: the same denominations in atomic units.
+/// The same denominations in atomic units.
 pub const DENOMINATIONS: [Amount; 3] = [
     Amount::from_atomic(DENOMINATION_COINS[0] * ATOMIC_UNITS_PER_COIN),
     Amount::from_atomic(DENOMINATION_COINS[1] * ATOMIC_UNITS_PER_COIN),
@@ -58,7 +60,7 @@ pub fn denominations_for(open: bool) -> &'static [Amount] {
 
 const DUTY_DOMAIN: &[u8] = b"z0.stake.duty-id.v1";
 
-/// D1: the per-epoch checkpoint attestation duty. Other duties (governance, fast locks)
+/// The per-epoch checkpoint attestation duty. Other duties (governance, fast locks)
 /// will use other labels and therefore never share vote nullifiers or tags with it.
 pub fn checkpoint_duty_id() -> [u8; 32] {
     crate::short_tag(&hash_fields(DUTY_DOMAIN, &[b"checkpoint"]))
@@ -78,8 +80,10 @@ pub const fn epoch_of_height(height: u64) -> u64 {
 
 /// The two height constants the stake relations read, fixed per network profile and per proof
 /// key set: the staking epoch length (bond creation and exit take their epoch from the
-/// consuming height) and the reward-origin maturity (bond creation inputs). Everything else is
-/// in epochs (activation delay, terms, unlock lag) and does not change with the profile.
+/// consuming height) and the reward-origin maturity (bond creation inputs). The activation
+/// delay and the unlock lag follow from them: the lag is the maturity in whole epochs, at most
+/// [`UNLOCK_LAG_EPOCHS`], and the delay at most [`ACTIVATION_DELAY_EPOCHS`] and the lag (2 / 7
+/// on the dev and on main, 1 / 1 on test).
 ///
 /// [`StakeParams::DEV`] is the dev network's (1440 / 10,080, the values the relations always
 /// had): every transport, output and key is unchanged. Mainnet emission v2 uses 2880 /
@@ -109,13 +113,36 @@ impl StakeParams {
         Self { note_version, ..self }
     }
 
-    /// Nonzero epoch; the maturity covers the unlock lag (the D5 evidence window equals the
-    /// claim maturity on the dev: `UNLOCK_LAG_EPOCHS * epoch_blocks <= reward_maturity_blocks`);
-    /// note version 2 or 3.
+    /// Nonzero epoch; a maturity of at least one epoch; note version 2 or 3.
     pub const fn is_valid(&self) -> bool {
         self.epoch_blocks > 0
-            && UNLOCK_LAG_EPOCHS * self.epoch_blocks <= self.reward_maturity_blocks
+            && self.reward_maturity_blocks >= self.epoch_blocks
             && (self.note_version == RECIPIENT_NOTE_VERSION || self.note_version == TAGGED_NOTE_VERSION)
+    }
+
+    /// The evidence window in epochs: a bond exits no earlier than this many epochs after its
+    /// unlock epoch. The maturity in whole epochs, at most [`UNLOCK_LAG_EPOCHS`].
+    pub const fn unlock_lag_epochs(&self) -> u64 {
+        let lag = match self.reward_maturity_blocks.checked_div(self.epoch_blocks) {
+            Some(n) => n,
+            None => UNLOCK_LAG_EPOCHS,
+        };
+        if lag < UNLOCK_LAG_EPOCHS {
+            lag
+        } else {
+            UNLOCK_LAG_EPOCHS
+        }
+    }
+
+    /// Epochs from a bond's creation to its activation: [`ACTIVATION_DELAY_EPOCHS`], or the
+    /// unlock lag when that is shorter.
+    pub const fn activation_delay_epochs(&self) -> u64 {
+        let lag = self.unlock_lag_epochs();
+        if lag < ACTIVATION_DELAY_EPOCHS {
+            lag
+        } else {
+            ACTIVATION_DELAY_EPOCHS
+        }
     }
 
     /// The staking epoch of a height.
@@ -148,4 +175,39 @@ pub(crate) fn is_denomination_for(open: bool, amount: Amount) -> bool {
 
 pub(crate) fn is_menu_term(term: u64) -> bool {
     TERM_MENU_EPOCHS.contains(&term)
+}
+
+// The relation's delays are the profiles' (z0-core `EmissionParams`).
+const _: () = {
+    let profiles = [z0_core::EmissionParams::dev(), z0_core::EmissionParams::main(), z0_core::EmissionParams::test()];
+    let mut i = 0;
+    while i < profiles.len() {
+        let e = profiles[i];
+        let p = StakeParams::from_emission(e);
+        assert!(p.is_valid());
+        assert!(p.activation_delay_epochs() == e.staking_activation_epochs);
+        assert!(p.unlock_lag_epochs() == e.staking_unlock_lag_epochs);
+        i += 1;
+    }
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use z0_core::EmissionParams;
+
+    #[test]
+    fn delays_follow_the_maturity() {
+        let main = StakeParams::from_emission(EmissionParams::main());
+        let test = StakeParams::from_emission(EmissionParams::test());
+        let (week, delays) = if z0_core::ONE_DAY { (2880, (1, 1)) } else { (20_160, (2, 7)) };
+        assert_eq!((main.epoch_blocks, main.reward_maturity_blocks), (2880, week));
+        assert_eq!((test.epoch_blocks, test.reward_maturity_blocks), (2880, 2880));
+        assert_eq!((main.activation_delay_epochs(), main.unlock_lag_epochs()), delays);
+        assert_eq!((test.activation_delay_epochs(), test.unlock_lag_epochs()), (1, 1));
+        assert_eq!((StakeParams::DEV.activation_delay_epochs(), StakeParams::DEV.unlock_lag_epochs()), (2, 7));
+        let short = StakeParams { epoch_blocks: 2880, reward_maturity_blocks: 2 * 2880 + 5, note_version: TAGGED_NOTE_VERSION };
+        assert_eq!((short.activation_delay_epochs(), short.unlock_lag_epochs()), (2, 2));
+        assert!(!StakeParams { reward_maturity_blocks: 2879, ..test }.is_valid());
+    }
 }

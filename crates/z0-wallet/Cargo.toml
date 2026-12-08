@@ -14,6 +14,9 @@ z0-crypto = { path = "../z0-crypto" }
 # prover-input: the private prover-input encoder (send builds the prover input locally).
 z0-relation = { path = "../z0-relation", features = ["prover-input"] }
 z0-ledger = { path = "../z0-ledger" }
+# Light mode: the header rules the node applies, and the network file they come from.
+z0-mining = { path = "../z0-mining" }
+z0-node = { path = "../z0-node" }
 # prover-input: the private dev stake transports (bond creation, exit, attestation) that
 # the dev-native stake verifier checks. NOT private (docs/wallet.md, "Staking").
 z0-stake = { path = "../z0-stake", features = ["prover-input"] }
@@ -43,7 +46,6 @@ tiny_http = "=0.12.0"
 # Test-only hooks (fixture chains, template rewards) and dev-native stake verification for
 # tests/stake_timing.rs; dev-dependency features never reach a z0d build (resolver 2).
 z0-node = { path = "../z0-node", features = ["test-hooks", "dev-stake-native"] }
-z0-mining = { path = "../z0-mining" }
 z0-qpow = { path = "../z0-qpow" }
 
 [[bin]]
@@ -55,6 +57,8 @@ name = "z0-wallet-rpc"
 path = "src/bin/z0-wallet-rpc.rs"
 
 [features]
+# Main with the one-day timing (z0-core `one-day`).
+one-day = ["z0-ledger/one-day"]
 # Explicit opt-in for local bridge tests with revealed stake witnesses.
 # This does not enable any daemon or change normal wallet dependency features.
 test-stake-native = ["z0-ledger/dev-stake-native", "z0-stake/prover-input"]

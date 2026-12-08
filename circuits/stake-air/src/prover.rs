@@ -20,9 +20,7 @@
 use std::{path::PathBuf, time::Instant};
 
 use openvm_stark_backend::{
-    codec::{Decode, Encode},
     keygen::types::MultiStarkProvingKey,
-    proof::Proof,
     prover::{AirProvingContext, DeviceDataTransporter, DeviceMultiStarkProvingKey, ProvingContext},
     AirRef, StarkEngine,
 };
@@ -170,13 +168,18 @@ impl StakeProver {
         let proof = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.prove(&d_pk, ctx)))
             .map_err(|_| "prover panicked (inconsistent witness)".to_string())?
             .map_err(|e| format!("prover: {e:?}"))?;
-        let bytes = proof.encode_to_vec().map_err(|e| e.to_string())?;
         progress(Progress { phase: "verify", elapsed_s: started.elapsed().as_secs_f64() });
-        // the pk's verifying key matched the manifest line: verify exactly as the node will
+        // the pk's verifying key matched the manifest line: encode and verify exactly as the node will
         let mut v = StakeVerifier::with_params(params);
         v.key_mode = mode;
         add_verifier(&mut v, program, pk.get_vk(), self.log_stacked_height)?;
-        Proof::<SC>::decode_from_bytes(&bytes).map_err(|e| e.to_string())?;
+        let shape = match program {
+            StakeProgram::Attest => v.attestation.as_ref().map(|x| &x.inner),
+            StakeProgram::Exit => v.exit.as_ref().map(|x| &x.inner),
+            StakeProgram::Unbond => v.unbond.as_ref().map(|x| &x.inner),
+            StakeProgram::Create(n) => v.create.iter().find(|x| x.ids.n_in == n).map(|x| &x.inner),
+        };
+        let bytes = shape.ok_or("no verifier for the program")?.encode(&proof).map_err(|e| format!("self-check: {e}"))?;
         let r = match &check {
             Check::Attest(st, ctx, duty) => v.verify_attestation_for_duty(st, &bytes, ctx, duty),
             Check::Exit(st, ctx) => v.verify_bond_exit(st, &bytes, ctx),

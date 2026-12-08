@@ -165,7 +165,7 @@ fn conditional_sub_p(limbs: [u64; 4]) -> [u64; 4] {
 
 /// Reduce lo + 2^256 * hi, using 2^256 = 38 and 2^255 = 19 (mod p).
 fn reduce512(wide: &[u64; 8]) -> Fe {
-    // Step 1: lo + 38 * hi < 2^256 + 38 * 2^256, held in four limbs plus a small top.
+    // lo + 38 * hi < 2^256 + 38 * 2^256, held in four limbs plus a small top.
     let mut limbs = [0u64; 4];
     let mut carry = 0u128;
     for i in 0..4 {
@@ -174,7 +174,7 @@ fn reduce512(wide: &[u64; 8]) -> Fe {
         carry = value >> 64;
     }
     let mut top = carry as u64; // < 39
-    // Step 2: fold everything at and above bit 255 back with factor 19, twice.
+    // Fold everything at and above bit 255 back with factor 19, twice.
     for _ in 0..2 {
         let high = (top << 1) | (limbs[3] >> 63);
         limbs[3] &= LOW_255;

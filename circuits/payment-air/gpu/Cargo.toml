@@ -3,7 +3,7 @@ name = "z0-gpu-bench"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "payment-air on the stark-backend v2.1.0 CUDA backend: GPU bench and prover"
+description = "CUDA bench of the payment-air programs and the Keccak-f AIR on stark-backend v2.1.0"
 
 [dependencies]
 openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0" }

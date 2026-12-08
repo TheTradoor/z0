@@ -153,6 +153,67 @@ fn suites_are_routed_and_windowed() {
     assert_eq!(reason(l.accept_block(b4, body(5, vec![p]))), PaymentReject::UnknownProofSuite, "after sunset");
 }
 
+const SUITE3_TAG: &[u8] = b"z0.ledger.test-proof.suite-3";
+
+/// A version 3 note to a capability with a suite-proven owner binding (the d2 binding on main),
+/// its capability bytes, commitment and nullifier.
+fn v3_note(keys: &z0_relation::WalletKeys) -> (Vec<u8>, [u8; 64], [u8; 64]) {
+    use z0_relation::{NoteOpening, NoteParameters, NotePolicy, NATIVE_ASSET_ID};
+    let cap = keys.recipient_capability_v3(CHAIN, Some([0x5a; 64])).unwrap();
+    let params = NoteParameters { chain_id: CHAIN, creation_version: 1, asset_id: NATIVE_ASSET_ID, amount: z0_core::Amount::from_atomic(500), serial: [8; 32], policy: NotePolicy::Payment };
+    let note = NoteOpening::new_recipient(params, &cap, [3; 32]).unwrap();
+    (cap.to_bytes(), note.commitment(), note.nullifier(keys.nullifier_secret()).unwrap())
+}
+
+/// A proof-system switch: suite 3 activates at height 3 while suite 2 runs until its sunset at 6.
+/// A note made before the switch spends under the new suite, and under the old one until the
+/// sunset; its address and commitment do not change.
+#[test]
+fn old_note_spends_under_a_new_suite() {
+    let keys = z0_relation::WalletKeys::generate().unwrap();
+    let (cap, commitment, nullifier) = v3_note(&keys);
+    let setup = || {
+        let mut l = ledger();
+        let suite = |suite, activation_height, sunset_height, tag| PaymentSuite { suite, protocol_version: PROTOCOL, activation_height, sunset_height, verifier: Box::new(BoundVerifier(tag)) };
+        l.set_payment_suites(vec![suite(1, 0, None, SUITE1_TAG), suite(2, 0, Some(6), SUITE2_TAG), suite(3, 3, None, SUITE3_TAG)]).unwrap();
+        let g = l.genesis_id();
+        l.accept_block(g, BlockBody { header_commitment: header(1), reward_outputs: vec![commitment, [2; 64]], payments: vec![], reward_openings: vec![] }).unwrap();
+        l.finalize(1).unwrap();
+        let a = l.note_root_at(1).unwrap();
+        let b1 = l.tip_id();
+        (l, a, b1)
+    };
+    let spend = |l: &Ledger, a: [u8; 64], out: u8, tag: &[u8], suite: u16| {
+        let st = statement(a, &[nullifier], &[[out; 64]], 3);
+        PaymentTx { proof: bound_proof(tag, &st, &l.expected_context(a)), statement: st, reference_height: l.tip_height(), proof_suite: suite }
+    };
+    let setup2 = || {
+        let (mut l, a, b1) = setup();
+        let (b2, _) = l.accept_block(b1, body(2, vec![])).unwrap();
+        (l, a, b2)
+    };
+
+    // Before activation suite 3 is refused; at height 3 both suites take the old note.
+    let (mut l, a, b1) = setup();
+    assert_eq!(reason(l.accept_block(b1, body(2, vec![spend(&l, a, 10, SUITE3_TAG, 3)]))), PaymentReject::UnknownProofSuite, "suite 3 before activation");
+    let (mut l, a, b2) = setup2();
+    l.accept_block(b2, body(3, vec![spend(&l, a, 11, SUITE2_TAG, 2)])).unwrap();
+    let (mut l, a, b2) = setup2();
+    let (b3, _) = l.accept_block(b2, body(3, vec![spend(&l, a, 12, SUITE3_TAG, 3)])).unwrap();
+    assert!(l.accept_block(b3, body(4, vec![spend(&l, a, 13, SUITE2_TAG, 2)])).is_err(), "spent once");
+
+    // After the sunset only suite 3, for a note still unspent at the switch.
+    let (mut l, a, mut tip) = setup2();
+    for h in 3..6 {
+        tip = l.accept_block(tip, body(h, vec![])).unwrap().0;
+    }
+    assert_eq!(reason(l.accept_block(tip, body(6, vec![spend(&l, a, 14, SUITE2_TAG, 2)]))), PaymentReject::UnknownProofSuite, "suite 2 after its sunset");
+    l.accept_block(tip, body(6, vec![spend(&l, a, 15, SUITE3_TAG, 3)])).unwrap();
+
+    let (cap2, commitment2, nullifier2) = v3_note(&keys);
+    assert_eq!((cap2, commitment2, nullifier2), (cap, commitment, nullifier), "address, commitment and nullifier do not depend on the suite");
+}
+
 #[test]
 fn proof_fact_is_per_suite() {
     // the same (statement, proof, context) accepted under suite 1 is not reused for suite 2,

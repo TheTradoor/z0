@@ -107,6 +107,7 @@ fn three_families_share_one_chain_at_180s_each() {
         block_spacing: z0_mining::work::SPACING,
         half_life: z0_mining::work::HALF_LIFE,
         future_limit: z0_mining::work::FUTURE_LIMIT,
+        family_min_spacing: 0,
         treasury: TreasuryParams::dev(),
     };
     assert_eq!(work.family_spacing(), 180);
@@ -115,14 +116,16 @@ fn three_families_share_one_chain_at_180s_each() {
     assert_eq!(fast.family_spacing(), 90);
     for n in [1u64, 2, 50] {
         // All three families mined n blocks each, every one 90 s apart (three active).
-        let st = vec![FamilyState { blocks: n, last_height: 3 * n, last_time: 0, anchor_time: fast.genesis_time, scheduled: 90 * n }; 3];
-        assert_eq!(z0_mining::family_spacing_at(&fast, &st, 3 * n, 2), 90);
+        let on_time = fast.genesis_time + 90 * n;
+        let st = vec![FamilyState { blocks: n, time: on_time, mark: on_time, lag: 0, anchor: 0, offset: 0 }; 3];
+        assert_eq!(z0_mining::family_spacing_at(&fast, &st, on_time, 2), 90);
         assert_eq!(z0_mining::expected_target(&fast, 2, &st, fast.genesis_time + 90 * n), fast.families[2].initial_target);
         assert!(z0_mining::expected_target(&fast, 2, &st, fast.genesis_time + 180 * n) > fast.families[2].initial_target, "slow blocks ease the target");
     }
     assert!(WorkParams { block_spacing: 0, ..work.clone() }.validate().is_err());
-    assert!(WorkParams { half_life: 600, ..work.clone() }.validate().is_err());
-    assert!(WorkParams { half_life: z0_mining::work::MAINNET_HALF_LIFE, ..work.clone() }.validate().is_ok());
+    assert!(WorkParams { half_life: 299, ..work.clone() }.validate().is_err());
+    assert!(WorkParams { half_life: 600, future_limit: 900, ..work.clone() }.validate().is_err());
+    assert!(WorkParams { half_life: z0_mining::work::MAINNET_HALF_LIFE, future_limit: z0_mining::work::MAINNET_FUTURE_LIMIT, ..work.clone() }.validate().is_ok());
     assert!(WorkParams { future_limit: 30, ..work.clone() }.validate().is_err());
     assert!(WorkParams { future_limit: 7_201, ..work.clone() }.validate().is_err());
     assert!(WorkParams { future_limit: z0_mining::work::MAINNET_FUTURE_LIMIT, ..work.clone() }.validate().is_ok());

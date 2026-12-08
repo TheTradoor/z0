@@ -65,6 +65,8 @@ impl From<RewardRole> for NoteRole {
             RewardRole::Staking => Self::Staking,
             RewardRole::Founder => Self::Founder,
             RewardRole::LaunchReserve => Self::LaunchReserve,
+            // A claimed reward account: an ordinary note, like a payment to us.
+            RewardRole::Claim => Self::Payment,
         }
     }
 }
@@ -136,6 +138,14 @@ pub struct PendingSpend {
     /// Best-chain height that mined it, once seen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mined_height: Option<u64>,
+    /// The payment registers this wallet's address for its short form (absent in older
+    /// files: false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub registration: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +161,10 @@ pub struct ScanState {
     /// Contiguous best-chain blocks last scanned, oldest first (at most `RETAINED_BLOCK_IDS`).
     pub recent: Vec<BlockRef>,
     pub notes: Vec<Note>,
+    /// Payment notes a rewind took off the scanned chain. Their openings are kept: when the
+    /// output shows up again in a scanned block the note is back without the keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewound: Vec<Note>,
     /// Heights of scanned blocks with payments whose outputs were not trial-decrypted yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub undecrypted: Vec<u64>,
@@ -160,11 +174,15 @@ pub struct ScanState {
     /// Submitted payments not final yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<PendingSpend>,
-    /// The node's finalized height at the last sync (payment notes are spendable once final).
+    /// The node's finalized height at the last sync: the latest final stake checkpoint.
     #[serde(default)]
     pub finalized: u64,
+    /// The node's anchor height at the last sync: a payment note at or below it can be spent
+    /// (the chain takes its note root as an anchor). Deep enough, not final.
+    #[serde(default)]
+    pub anchor: u64,
     /// The chain's reward maturity in blocks, learned at sync (0: the dev schedule's
-    /// [`crate::REWARD_MATURITY`]; main and test: 20,160).
+    /// [`crate::REWARD_MATURITY`]; main 20,160, test 2,880).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reward_maturity: u64,
     /// First height to scan (a restore's `--birthday`; 0 scans from genesis).
@@ -186,6 +204,109 @@ pub struct ScanState {
     /// Kept across rescans.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expected_outputs: BTreeMap<String, ExpectedOutput>,
+    /// The commitment sets asked of public nodes for spend witnesses, by input set
+    /// ([`crate::light::WitnessSets`]). Kept across rescans.
+    #[serde(default, skip_serializing_if = "crate::light::WitnessSets::is_empty")]
+    pub witness_sets: crate::light::WitnessSets,
+    /// Light mode: the header states this wallet checked itself, oldest first
+    /// ([`crate::headers::HeaderChain`]); the last one is the scanned tip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<String>,
+    /// Transfers the wallet server started under a caller's request id, by that id
+    /// ([`crate::wallet_rpc`]). Kept across rescans.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub transfer_requests: BTreeMap<String, TransferRequest>,
+    /// Background jobs of the wallet server by job number ([`crate::wallet_rpc`]), so that a
+    /// restarted server answers for them and takes up the unfinished ones. Kept across rescans.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub jobs: BTreeMap<u64, JobRecord>,
+}
+
+/// One background job of the wallet server: what was asked and how far it got.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRecord {
+    /// `transfer`, `register`, `register-others`, `consolidate` or `auto-consolidate`.
+    pub kind: String,
+    /// `preparing`, `consolidating`, `proving`, `sending`, `submitted`, `unconfirmed` or
+    /// `failed`. `sending`: the payment is recorded as pending under `payment_id` and is being
+    /// handed to the node.
+    pub status: String,
+    pub created_unix: u64,
+    /// Unix seconds of the last change of this record.
+    #[serde(default)]
+    pub updated_unix: u64,
+    /// The caller's request id of a `transfer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// A transfer's recipient capability and subaddress tag (hex).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub recipient: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tag: String,
+    #[serde(default)]
+    pub amount: u64,
+    #[serde(default)]
+    pub fee: u64,
+    #[serde(default)]
+    pub max_inputs: u32,
+    /// Merge notes first when the payment needs more than `max_inputs`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_merge: bool,
+    /// A consolidation's threshold, notes per merge and most merges.
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub many: u32,
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub merge_inputs: u32,
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub max_merges: u32,
+    /// Merges submitted so far.
+    #[serde(default)]
+    pub merges: u64,
+    /// Payment ids of the merges of the current round, until they are final or expired.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merge_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// How often a restarted server took the job up again.
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub resumed: u32,
+    /// Other capabilities (hex) a `register-others` job registers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registrations: Vec<String>,
+}
+
+impl JobRecord {
+    /// No longer worked on: `submitted`, `unconfirmed` or `failed`.
+    pub fn is_done(&self) -> bool {
+        matches!(self.status.as_str(), "submitted" | "unconfirmed" | "failed")
+    }
+}
+
+fn is_zero32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// One `transfer` of the wallet server made under a request id: a repeat of the call gets
+/// this instead of a second payment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferRequest {
+    /// SHA3-256 (hex) over the request's address, amount and fee: a repeat must match.
+    pub digest: String,
+    /// The job the first call started.
+    pub job: u64,
+    pub created_unix: u64,
+    /// The last saved state of the job: `started`, `submitted`, `unconfirmed` or `failed`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// One payment this wallet built and submitted: the recipient output's opening lets the sender
@@ -353,6 +474,20 @@ impl ScanState {
         self.apply_stake(b, &block_id, chain_id, protocol_version, &mut out);
         for raw in &b.payment_statements {
             let Ok(s) = PaymentStatement::from_bytes(raw) else { continue };
+            for (j, o) in s.outputs.iter().enumerate() {
+                let c = hex::encode(o.commitment);
+                if let Some(i) = self.rewound.iter().position(|n| n.commitment == c) {
+                    let mut n = self.rewound.remove(i);
+                    if !self.notes.iter().any(|m| m.commitment == c) {
+                        n.height = b.height;
+                        n.block_id = block_id.clone();
+                        n.index = j as u32;
+                        n.spent_height = None;
+                        self.notes.push(n);
+                        out.new_notes += 1;
+                    }
+                }
+            }
             for nf in s.input_nullifiers.iter().map(hex::encode) {
                 for p in self.pending.iter_mut().filter(|p| p.nullifiers.contains(&nf)) {
                     p.mined_height.get_or_insert(b.height);
@@ -367,6 +502,11 @@ impl ScanState {
         }
         if !b.payment_statements.is_empty() {
             self.undecrypted.push(b.height);
+        }
+        if !self.rewound.is_empty() {
+            // Found again another way (a bond exit, trial decryption).
+            let notes = &self.notes;
+            self.rewound.retain(|r| !notes.iter().any(|n| n.commitment == r.commitment));
         }
         self.recent.push(BlockRef { height: b.height, id: block_id });
         if self.recent.len() > RETAINED_BLOCK_IDS {
@@ -464,7 +604,7 @@ impl ScanState {
             Some(first) if height >= first => {
                 let keep = usize::try_from(height - first + 1).unwrap_or(usize::MAX);
                 self.recent.truncate(keep);
-                self.notes.retain(|n| n.height <= height);
+                self.set_aside(|n| n.height > height);
                 for n in &mut self.notes {
                     if n.spent_height.is_some_and(|h| h > height) {
                         n.spent_height = None;
@@ -486,11 +626,27 @@ impl ScanState {
     /// learned nullifiers are kept; pending sends are no longer considered mined.
     pub fn reset(&mut self) {
         self.recent.clear();
-        self.notes.clear();
+        self.set_aside(|_| true);
         self.undecrypted.clear();
         for p in &mut self.pending {
             p.mined_height = None;
         }
+    }
+
+    /// Drop the notes `off` selects; payment notes with an opening go to `rewound`.
+    fn set_aside(&mut self, off: impl Fn(&Note) -> bool) {
+        let (gone, keep): (Vec<Note>, Vec<Note>) = std::mem::take(&mut self.notes).into_iter().partition(|n| off(n));
+        self.notes = keep;
+        for n in gone {
+            if n.role == NoteRole::Payment && n.key.is_none() && n.opening.is_some() && !self.rewound.iter().any(|m| m.commitment == n.commitment) {
+                self.rewound.push(n);
+            }
+        }
+    }
+
+    /// Whether a registration of this wallet's address waits to be mined.
+    pub fn registration_pending(&self) -> bool {
+        self.pending.iter().any(|p| p.registration && p.mined_height.is_none())
     }
 
     /// Whether a not-yet-mined pending send spends this note.
@@ -507,14 +663,20 @@ impl ScanState {
         }
     }
 
-    /// Whether `n` can be spent now: unspent, not locked by a pending send, final (its block at
-    /// or below the node's finalized height, so a final anchor contains it) and, for rewards,
-    /// mature at the scanned tip.
+    /// The highest block whose payment notes can be spent: the anchor height, or the finalized
+    /// height if that is higher.
+    pub fn spendable_height(&self) -> u64 {
+        self.anchor.max(self.finalized)
+    }
+
+    /// Whether `n` can be spent now: unspent, not locked by a pending send, its block at or
+    /// below the anchor height (so an eligible anchor contains it) and, for rewards, mature at
+    /// the scanned tip.
     pub fn is_spendable(&self, n: &Note) -> bool {
         let tip = self.cursor().map_or(0, |c| c.height);
         n.spent_height.is_none()
             && !self.is_pending(n)
-            && n.height <= self.finalized
+            && n.height <= self.spendable_height()
             && (!n.is_reward() || is_mature_after(n.height, tip, self.maturity()))
     }
 
@@ -524,6 +686,9 @@ impl ScanState {
     pub fn settle_pending(&mut self, tip: u64) -> (usize, usize) {
         let before = self.pending.len();
         let finalized = self.finalized;
+        // A note spent at or below the finalized height is never asked for again.
+        let notes = &self.notes;
+        self.witness_sets.forget_spent(|c| notes.iter().any(|n| n.commitment == c && n.spent_height.is_some_and(|h| h <= finalized)));
         let mut expired = 0;
         self.pending.retain(|p| match p.mined_height {
             None if tip >= p.valid_until_height => {
@@ -542,7 +707,7 @@ impl ScanState {
         let mut b = Balance { tip, ..Balance::default() };
         for n in self.notes.iter().filter(|n| n.spent_height.is_none()) {
             b.total = b.total.saturating_add(n.amount);
-            let mature = if n.is_reward() { is_mature_after(n.height, tip, self.maturity()) } else { n.height <= self.finalized };
+            let mature = if n.is_reward() { is_mature_after(n.height, tip, self.maturity()) } else { n.height <= self.spendable_height() };
             if mature {
                 b.mature = b.mature.saturating_add(n.amount);
             } else {
@@ -577,6 +742,77 @@ mod tests {
     use super::*;
     use z0_ledger::issuance::SplitIssuance;
     use z0_relation::WalletKeys;
+
+    #[test]
+    fn witness_sets_are_stored_and_dropped_with_their_spent_input() {
+        use crate::light::{spend_witness_kept, RealInput};
+        struct Public(u32);
+        impl crate::NodeRpc for Public {
+            fn call(&mut self, method: &str, p: serde_json::Value) -> Result<serde_json::Value, crate::WalletError> {
+                match method {
+                    "getanchors" => Ok(serde_json::json!({"anchors": [{"height": 50}]})),
+                    "getblocks" => {
+                        let (from, count) = (p["from"].as_u64().unwrap(), p["count"].as_u64().unwrap());
+                        let blocks: Vec<serde_json::Value> = (from..from + count)
+                            .map(|h| {
+                                self.0 += 1;
+                                serde_json::json!({"height": h, "id": hex::encode([1u8; 64]), "parent": hex::encode([0u8; 64]),
+                                    "reward_outputs": [hex::encode([(self.0 % 251) as u8 + 1; 64])], "reward_openings": []})
+                            })
+                            .collect();
+                        Ok(serde_json::json!({"tip_height": 60, "blocks": blocks}))
+                    }
+                    _ => Err(crate::WalletError::Node("busy".into())),
+                }
+            }
+            fn third_party(&self) -> bool {
+                true
+            }
+        }
+        // A file written before the field existed loads with no sets.
+        let mut s: ScanState = serde_json::from_str(r#"{"recent":[],"notes":[]}"#).unwrap();
+        assert!(s.witness_sets.is_empty() && !serde_json::to_string(&s).unwrap().contains("witness_sets"));
+        let c = hex::encode([0xEEu8; 64]);
+        s.notes.push(Note { height: 5, block_id: String::new(), index: 0, role: NoteRole::Miner, amount: 1, commitment: c.clone(), serial: String::new(), blinding: String::new(), opening: None, spent_height: None, key: None });
+        // A failed witness request leaves its set in the state, and so in the wallet file.
+        assert!(spend_witness_kept(&mut Public(0), &[RealInput { commitment: [0xEE; 64], height: 5, reward: true }], &s.witness_sets).is_err());
+        let set = s.witness_sets.get(&[c.clone()]).unwrap();
+        assert!(set.contains(&c) && set.len() > 1);
+        let back: ScanState = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.witness_sets.get(&[c.clone()]), Some(set.clone()));
+        assert_eq!(back, s);
+        // Kept over a rescan and while the spend is not final; dropped once it is.
+        s.reset();
+        assert_eq!(s.witness_sets.len(), 1);
+        s.notes.push(Note { height: 5, block_id: String::new(), index: 0, role: NoteRole::Miner, amount: 1, commitment: c.clone(), serial: String::new(), blinding: String::new(), opening: None, spent_height: Some(20), key: None });
+        s.finalized = 19;
+        s.settle_pending(25);
+        assert_eq!(s.witness_sets.len(), 1);
+        s.finalized = 20;
+        s.settle_pending(26);
+        assert!(s.witness_sets.is_empty());
+    }
+
+    #[test]
+    fn pending_sends_of_older_files_load_and_registrations_are_marked() {
+        // A pending send as written before the registration flag existed.
+        let old = r#"{"id":"aa","inputs":["c1"],"nullifiers":["n1"],"outputs":["o1","o2"],"amount":0,"fee":1000000,"change":5,
+            "to":"self","reference_height":7,"valid_until_height":70,"created_unix":1}"#;
+        let p: PendingSpend = serde_json::from_str(old).unwrap();
+        assert!(!p.registration && p.mined_height.is_none());
+        // Written back without the flag, so an older wallet reads the same bytes.
+        assert!(!serde_json::to_string(&p).unwrap().contains("registration"));
+        let mut s = ScanState::default();
+        s.pending.push(p.clone());
+        // A zero amount alone is not a registration (a merge or an exact change note can pay 0).
+        assert!(!s.registration_pending());
+        s.pending.push(PendingSpend { id: "bb".into(), registration: true, ..p });
+        assert!(s.registration_pending());
+        let back: ScanState = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        s.pending[1].mined_height = Some(9);
+        assert!(!s.registration_pending());
+    }
 
     const CHAIN: [u8; 32] = *b"z0-dev\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 
@@ -639,6 +875,53 @@ mod tests {
         }
         assert_eq!(d.balance().development, 2 * dev_amt);
         assert_eq!(d.notes[0].index, 1);
+    }
+
+    /// A pool block pays 256 miners; each wallet finds its own note and nothing else. Prints
+    /// the time of one scan of the block (`--nocapture`).
+    #[test]
+    fn one_note_among_the_miner_notes_of_a_pool_block() {
+        use z0_ledger::issuance::{EmissionIssuance, MAX_MINER_OUTPUTS};
+        use z0_ledger::z0_core::{Amount, EmissionParams, SupplyState};
+        let caps: Vec<Vec<u8>> = (0..MAX_MINER_OUTPUTS + 3).map(|_| cap()).collect();
+        let (miners, fixed) = caps.split_at(MAX_MINER_OUTPUTS);
+        let rule = EmissionIssuance {
+            split: SplitIssuance { chain_id: CHAIN, protocol_version: 1, development_capability: fixed[0].clone() },
+            emission: EmissionParams::main(),
+            founders: [fixed[1].clone(), fixed[2].clone()],
+            launch_reserve: fixed[0].clone(),
+        };
+        let budget = SupplyState::new(Amount::ZERO, Amount::ZERO).unwrap().block_budget_for(rule.emission, 1);
+        let payouts: Vec<(Vec<u8>, u64)> = miners[1..].iter().enumerate().map(|(i, c)| (c.clone(), 2_000_000 + i as u64)).collect();
+        let (outs, opens) = rule.rewards_for_budget_with_payouts(1, &budget, 0, &miners[0], &payouts, &id(1, 1)).unwrap();
+        let b = ScanBlock { height: 1, id: id(1, 1), parent: id(1, 0), reward_outputs: outs, reward_openings: opens, payment_statements: vec![], stake_statements: vec![] };
+        let rest = budget.miner().atomic() - payouts.iter().map(|p| p.1).sum::<u64>();
+        for (who, amount) in [(40usize, 2_000_039u64), (0, rest)] {
+            let mut s = ScanState::default();
+            chain(&mut s, 1, 0, 0, 0, &miners[who], &fixed[0]);
+            let start = std::time::Instant::now();
+            assert!(matches!(s.apply(&b, &miners[who], CHAIN, 1), Apply::Applied(_)));
+            eprintln!("scan of a block with {} reward notes: {:.2} ms", b.reward_outputs.len(), start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(s.notes.len(), 1);
+            assert_eq!((s.notes[0].amount, s.notes[0].index, s.notes[0].role), (amount, who as u32, NoteRole::Miner));
+        }
+    }
+
+    /// A claimed reward account arrives as an ordinary note: no reward maturity.
+    #[test]
+    fn claim_note_is_an_ordinary_note() {
+        let (mine, dev) = (cap(), cap());
+        let mut s = ScanState::default();
+        chain(&mut s, 1, 0, 0, 0, &mine, &dev);
+        let mut b = block(1, 1, 1, &mine, &dev);
+        let claim = RewardOpening { role: RewardRole::Claim, capability: mine.clone(), amount: 777, serial: [5; 32], blinding: [6; 32] };
+        b.reward_outputs.push(claim.commitment(CHAIN, 1).unwrap());
+        b.reward_openings.push(claim.to_bytes());
+        assert!(matches!(s.apply(&b, &mine, CHAIN, 1), Apply::Applied(_)));
+        let note = s.notes.iter().find(|n| n.amount == 777).unwrap();
+        assert_eq!(note.role, NoteRole::Payment);
+        assert!(!note.is_reward());
+        assert!(s.notes.iter().any(|n| n.is_reward()));
     }
 
     #[test]

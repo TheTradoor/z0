@@ -1,7 +1,7 @@
 //! Version 3 capabilities and notes (the 4-byte subaddress tag).
 //!
 //! The expected version 3 bytes are built here from the independent version 2 vectors
-//! (`testdata/relations/recipient_vectors.csv`, made by a separate Python implementation) by
+//! (`research/relations/recipient_vectors.csv`, made by a separate Python implementation) by
 //! the rule the format states: the same fields, the `v3` domains, version 3, and one more
 //! framed field. Hashes are recomputed with SHA-3 directly, not through the crate.
 
@@ -18,7 +18,7 @@ use z0_relation::{
     TAGGED_ORDINARY_OPENING_BYTES,
 };
 
-const VECTORS: &str = include_str!("../../../testdata/relations/recipient_vectors.csv");
+const VECTORS: &str = include_str!("../../../research/relations/recipient_vectors.csv");
 
 fn bytes(name: &str) -> Vec<u8> {
     let text = VECTORS.lines().skip(1).find_map(|l| l.split_once(',').filter(|(k, _)| *k == name)).unwrap().1;

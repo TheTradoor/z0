@@ -7,9 +7,9 @@ use z0_core::{
     ISSUANCE_CAP_ATOMIC, STAKING_CLAIM_WINDOW_EPOCHS,
 };
 
-const V2: &str = include_str!("../../../testdata/emission/golden_vectors_v2.csv");
-const DEV_GOLDEN: &str = include_str!("../../../testdata/emission/golden_vectors.csv");
-const DEV_SCHEDULE: &str = include_str!("../../../testdata/emission/schedule.csv");
+const V2: &str = include_str!("../../../research/emission/golden_vectors_v2.csv");
+const DEV_GOLDEN: &str = include_str!("../../../research/emission/golden_vectors.csv");
+const DEV_SCHEDULE: &str = include_str!("../../../research/emission/schedule.csv");
 
 const END: u64 = 76_238_800;
 
@@ -278,7 +278,8 @@ fn v2_profile_intervals() {
     assert_eq!(main.pow_families, 3);
     assert_eq!(main.family_block_target_seconds(), 90);
     assert_eq!(main.staking_epoch_blocks, main.blocks_per_day());
-    assert_eq!(main.reward_maturity_blocks, 7 * main.blocks_per_day());
+    let days = if z0_core::ONE_DAY { 1 } else { 7 };
+    assert_eq!(main.reward_maturity_blocks, days * main.blocks_per_day());
     assert_eq!(main.founder_reward_blocks, 3 * 365 * main.blocks_per_day());
     // The claim window must stay within the maturity (bond still locked, evidence can land).
     assert!(STAKING_CLAIM_WINDOW_EPOCHS * main.staking_epoch_blocks <= main.reward_maturity_blocks);
@@ -288,8 +289,12 @@ fn v2_profile_intervals() {
         (a.miner(), a.staking_budget(), a.development_maintenance()),
         (atoms(802_602_997), atoms(401_301_498), atoms(133_767_166))
     );
-    // test() is main() with test placeholders.
+    // test() is main() with test placeholders, a one-day reward maturity and one-epoch staking
+    // delays.
     let test = EmissionParams::test();
+    assert_eq!((test.reward_maturity_blocks, test.staking_activation_epochs, test.staking_unlock_lag_epochs), (2_880, 1, 1));
+    let main_timing = if z0_core::ONE_DAY { (2_880, 1, 1) } else { (20_160, 2, 7) };
+    assert_eq!((main.reward_maturity_blocks, main.staking_activation_epochs, main.staking_unlock_lag_epochs), main_timing);
     assert_ne!(test.launch_reserve, main.launch_reserve);
     assert!(matches!(test.launch_reserve, RecipientSlot::Placeholder(_)));
     assert_eq!(
@@ -297,6 +302,9 @@ fn v2_profile_intervals() {
             name: main.name,
             launch_reserve: main.launch_reserve,
             founders: main.founders,
+            reward_maturity_blocks: main.reward_maturity_blocks,
+            staking_activation_epochs: main.staking_activation_epochs,
+            staking_unlock_lag_epochs: main.staking_unlock_lag_epochs,
             ..*test
         },
         *main
@@ -312,7 +320,7 @@ fn v2_profile_intervals() {
 #[test]
 fn only_main_and_test_are_emission_v2() {
     let main = EmissionParams::main();
-    assert_eq!((main.staking_epoch_blocks, main.reward_maturity_blocks), (2880, 20_160));
+    assert_eq!((main.staking_epoch_blocks, main.reward_maturity_blocks), (2880, if z0_core::ONE_DAY { 2880 } else { 20_160 }));
     assert_eq!(main.family_block_target_seconds(), 90);
     assert!(STAKING_CLAIM_WINDOW_EPOCHS * main.staking_epoch_blocks <= main.reward_maturity_blocks);
     assert!(!EmissionParams::dev().is_v2());

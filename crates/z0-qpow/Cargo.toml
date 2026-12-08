@@ -15,5 +15,3 @@ primitive-types = { version = "0.13.1", default-features = false }
 
 [dev-dependencies]
 hex = "0.4"
-# Upstream cross-check only: clone Quantus-Network/chain @ 75fe2ccc8a77f93a016259b9e8772cb386cb23ee into ~/z0/vendor/quantus-chain.
-qpow-math = { path = "../../vendor/qpow-math" }

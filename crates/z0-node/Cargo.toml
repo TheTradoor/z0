@@ -29,20 +29,25 @@ serde_json = "1"
 tiny_http = "0.12"
 hex = "0.4"
 # payment-air suite verifier (feature `payment-air`, off by default): relation v2 AIRs on
-# openvm-stark-backend v2.1.0, CPU verification only (no GPU stack).
+# openvm-stark-backend v2.1.0, CPU verification only (no GPU stack). Sibling layout
+# <root>/{project,payment-air}; it uses this workspace z0-relation by the same path.
 payment-air = { path = "../../circuits/payment-air", optional = true }
 # stake-air suite verifier (feature `stake-air`, off by default): stake suite SA2-V1, dedicated
-# stake AIRs on the same backend as payment-air, CPU verification only.
+# stake AIRs on the same backend as payment-air, CPU verification only. Sibling layout
+# <root>/{project,payment-air,stake-air,openvm}; it uses this workspace's z0-stake,
+# z0-relation, z0-crypto and z0-core by the same paths.
 stake-air = { path = "../../circuits/stake-air", optional = true }
 # Zero-knowledge suite verifiers (feature `pqzk`): payment-air and stake-air built against the
-# stark-backend fork (zk + shared-preprocessed + compact-proof), as separate packages so they
-# link next to the upstream builds above.
+# z0 fork (sibling ../zk-backend-m5; zk + shared-preprocessed + compact-proof), as separate
+# packages so they link next to the upstream builds above (coordinator decision (b)).
 payment-air-zk = { path = "../../circuits/payment-air/zk", optional = true }
 stake-air-zk = { path = "../../circuits/stake-air/zk", optional = true }
 # Stake relation context types (stake suite verifiers).
 z0-stake = { path = "../z0-stake" }
 
 [features]
+# Main with the one-day timing (z0-core `one-day`).
+one-day = ["z0-ledger/one-day"]
 default = []
 # Verify payment suites of kind pa2-d2 / pa2-v1 (network.json `payment_suites`) with pinned
 # payment-air keys. Without it, z0d refuses to start if such a suite is configured.
@@ -62,9 +67,13 @@ test-hooks = []
 # dev_stake_native on a dev network. Never enable it for a real network.
 dev-stake-native = ["z0-ledger/dev-stake-native"]
 
+# z0d sets the glibc mmap threshold (src/bin/z0d.rs).
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 z0-core = { path = "../z0-core" }
-# Wallet send flow tests (tests/wallet_send.rs). A dev-only cycle with
+# Wallet send flow tests (tests/wallet_send.rs, tests/wallet_send_pa2.rs). A dev-only cycle with
 # z0-wallet, which uses z0-node in its own tests.
 z0-wallet = { path = "../z0-wallet" }
 # Staking tests (tests/staking.rs) build real P1 transports and run z0d with the dev-native
@@ -82,6 +91,10 @@ required-features = ["stake-air", "test-hooks"]
 
 [[test]]
 name = "main_suites"
+required-features = ["pqzk"]
+
+[[test]]
+name = "mainnet_keys_e2e"
 required-features = ["pqzk"]
 
 # The same end-to-end files with the zero-knowledge suites (kinds from Z0_SA2_KIND / Z0_PA2_KIND).

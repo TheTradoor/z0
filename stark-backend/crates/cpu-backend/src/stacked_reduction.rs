@@ -160,7 +160,7 @@ where
     fn new(
         device: &CpuDevice<SC>,
         stacked_per_commit: Vec<&'a CpuStackedPcsData<SC::F, SC::Digest>>,
-        need_rot_per_commit: Vec<Vec<bool>>,
+        need_rot_per_commit: Vec<Vec<Vec<bool>>>,
         r: &[SC::EF],
         lambda: SC::EF,
     ) -> Self {
@@ -172,10 +172,10 @@ where
         for (com_idx, d) in stacked_per_commit.iter().enumerate() {
             let need_rot_for_commit = &need_rot_per_commit[com_idx];
             debug_assert_eq!(need_rot_for_commit.len(), d.layout.mat_starts.len());
-            for &(mat_idx, _col_idx, slice) in &d.layout.sorted_cols {
+            for &(mat_idx, col_idx, slice) in &d.layout.sorted_cols {
                 let lambda_eq_idx = lambda_idx;
                 lambda_idx += 1;
-                let lambda_rot_idx = if need_rot_for_commit[mat_idx] {
+                let lambda_rot_idx = if need_rot_for_commit[mat_idx][col_idx] {
                     Some(lambda_idx)
                 } else {
                     None

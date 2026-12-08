@@ -1,0 +1,7 @@
+# The toolchain every build, test and release uses. Change it together with RUST_TOOLCHAIN in
+# release-tools/release.conf and the workflow files.
+[toolchain]
+channel = "1.96.0"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-pc-windows-gnu"]
+profile = "minimal"

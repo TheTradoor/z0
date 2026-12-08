@@ -16,8 +16,11 @@
 //!     as z0's own slot, and the two slots differ.
 //! R5: the anchor's coinbase pays the entry's treasury script its share of max(coinbase total,
 //!     subsidy at anchor + 1), and its BIP34 height is anchor + 1.
-//! At least one anchor must pass R3-R5. From `required_from`, a seal without a passing anchor is
-//! invalid (QPoW is exempt under `dev_qpow_unanchored`).
+//! Every declared anchor must pass R3-R5, and no chain may be declared twice. An AuxPoW seal
+//! (SHA256d or Scrypt) that declares anchors must declare exactly one `Parent`: the parent
+//! coinbase always pays its own chain's treasury, and a co-child only adds its own coinbase to
+//! that. From `required_from`, a seal without anchors is invalid (QPoW is exempt under
+//! `dev_qpow_unanchored`).
 //!
 //! Shares stay valid: nothing here asks the seal's hash to meet the anchor chain's target, and
 //! no z0 reward depends on a parent block being found, published or confirmed.
@@ -226,8 +229,12 @@ pub enum AnchorError {
     NotEnabled,
     Relay(RelayError),
     TooManyAnchors,
-    /// From `required_from`: no anchor passed (or none declared).
+    /// From `required_from`: no anchor declared.
     Missing,
+    /// An AuxPoW seal declares anchors but none in the parent position, or more than one.
+    NoParent,
+    /// The same chain declared twice.
+    Duplicate(u8),
     UnknownChain(u8),
     Inactive(u8),
     FamilyNotAnchored(u8),
@@ -281,10 +288,20 @@ pub fn check_anchors(ctx: &AnchorCtx<'_>, seal: &Seal, anchors: &[AnchorProof]) 
     }
     let family = seal.family();
     let height = ctx.header.height;
+    if anchors.is_empty() {
+        let exempt = family == ProofFamily::QuantusQpow && ctx.params.dev_qpow_unanchored;
+        if height >= ctx.params.required_from && !exempt {
+            return Err(AnchorError::Missing);
+        }
+        return Ok(false);
+    }
     // R1, strict for every declared anchor.
     let mut entries = Vec::with_capacity(anchors.len());
-    for a in anchors {
+    for (i, a) in anchors.iter().enumerate() {
         let id = a.chain();
+        if anchors[..i].iter().any(|b| b.chain() == id) {
+            return Err(AnchorError::Duplicate(id));
+        }
         let index = ctx.params.index(id).ok_or(AnchorError::UnknownChain(id))?;
         let chain = &ctx.params.chains[index];
         if !chain.active_at(height) {
@@ -308,35 +325,20 @@ pub fn check_anchors(ctx: &AnchorCtx<'_>, seal: &Seal, anchors: &[AnchorProof]) 
         }
         entries.push((index, chain));
     }
-    // R3-R5: at least one must pass.
-    let mut first_err = None;
-    let (mut passed, mut parent_passed) = (false, false);
+    let parents = anchors.iter().filter(|a| matches!(a, AnchorProof::Parent { .. })).count();
+    if family != ProofFamily::QuantusQpow && parents != 1 {
+        return Err(AnchorError::NoParent);
+    }
+    // R3-R5: every declared anchor must pass.
     for (a, (index, chain)) in anchors.iter().zip(entries) {
-        let r = match a {
-            AnchorProof::Parent { .. } => check_parent(ctx, index, chain, seal),
+        match a {
+            AnchorProof::Parent { .. } => check_parent(ctx, index, chain, seal)?,
             AnchorProof::CoChild { child_header, chain_index, chain_branch, child_coinbase, coinbase_branch, .. } => {
-                check_cochild(ctx, index, chain, seal, child_header, *chain_index, chain_branch, child_coinbase, coinbase_branch)
-            }
-        };
-        match r {
-            Ok(()) => {
-                passed = true;
-                parent_passed |= matches!(a, AnchorProof::Parent { .. });
-            }
-            Err(e) => {
-                first_err.get_or_insert(e);
+                check_cochild(ctx, index, chain, seal, child_header, *chain_index, chain_branch, child_coinbase, coinbase_branch)?
             }
         }
     }
-    if passed {
-        return Ok(parent_passed);
-    }
-    let exempt = family == ProofFamily::QuantusQpow && ctx.params.dev_qpow_unanchored;
-    match first_err {
-        Some(e) => Err(e),
-        None if height >= ctx.params.required_from && !exempt => Err(AnchorError::Missing),
-        None => Ok(false),
-    }
+    Ok(parents > 0)
 }
 
 /// R3: the anchor's relay node, if fresh and healthy.

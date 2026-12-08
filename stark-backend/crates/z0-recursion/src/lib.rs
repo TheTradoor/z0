@@ -1,4 +1,4 @@
-//! z0 fork, M5: the recursion / aggregation root circuit (plan `docs/zk-engine-plan.md` 13.14).
+//! z0 fork, M5: the recursion / aggregation root circuit.
 //!
 //! The root proves "these app proofs verify under the pinned app verifying keys" by running the
 //! SWIRL verifier for BabyBear^10 / Poseidon2-24 inside AIRs. One node circuit serves both uses:

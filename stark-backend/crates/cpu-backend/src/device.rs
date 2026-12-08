@@ -79,7 +79,8 @@ where
 
         let params = self.params();
         let (q_trace, layout) = stacked_matrix(params.l_skip, params.n_stack, &col_major_refs)?;
-        let tree = rs_encode_and_merkle_cpu(
+        drop(col_major_traces);
+        let tree = crate::merkle::rs_commit_lean(
             self.config().hasher(),
             params.l_skip,
             params.log_blowup,
@@ -190,12 +191,6 @@ where
     ) -> Result<(StackingProof<SC>, WhirProof<SC>), CpuProverError> {
         let params = self.params();
 
-        let need_rot_per_trace = ctx
-            .per_trace
-            .iter()
-            .map(|(air_idx, _)| mpk.per_air[*air_idx].vk.params.need_rot)
-            .collect_vec();
-
         #[cfg(not(feature = "shared-preprocessed"))]
         let pre_cached_pcs_data_per_commit: Vec<_> = ctx
             .per_trace
@@ -239,29 +234,8 @@ where
         for data in &pre_cached_pcs_data_per_commit {
             stacked_per_commit.push(data);
         }
-        let mut need_rot_per_commit = vec![need_rot_per_trace];
-        #[cfg(feature = "shared-preprocessed")]
-        {
-            let prep_rot: Vec<bool> = ctx
-                .per_trace
-                .iter()
-                .filter(|(air_idx, _)| mpk.per_air[*air_idx].preprocessed_data.is_some())
-                .map(|(air_idx, _)| mpk.per_air[*air_idx].vk.params.need_rot)
-                .collect();
-            if !prep_rot.is_empty() {
-                need_rot_per_commit.push(prep_rot);
-            }
-        }
-        for (air_idx, trace_ctx) in &ctx.per_trace {
-            let need_rot = mpk.per_air[*air_idx].vk.params.need_rot;
-            #[cfg(not(feature = "shared-preprocessed"))]
-            if mpk.per_air[*air_idx].preprocessed_data.is_some() {
-                need_rot_per_commit.push(vec![need_rot]);
-            }
-            for _ in &trace_ctx.cached_mains {
-                need_rot_per_commit.push(vec![need_rot]);
-            }
-        }
+        let present = ctx.per_trace.iter().map(|(air_idx, _)| &mpk.per_air[*air_idx].vk).collect_vec();
+        let need_rot_per_commit = openvm_stark_backend::keygen::types::rot_columns_per_commit(&present);
         let (stacking_proof, u_prisma) =
             prove_stacked_opening_reduction_with::<SC, _, _, _, StackedReductionCpuNew<SC>>(
                 self,
@@ -330,7 +304,8 @@ where
             zk.layout().reserve_rows,
             || zk.reserved_cell(),
         )?;
-        let tree = rs_encode_and_merkle_cpu(
+        drop(col_major_traces);
+        let tree = crate::merkle::rs_commit_lean(
             self.config().hasher(),
             params.l_skip,
             params.log_blowup,

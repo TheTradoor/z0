@@ -4,14 +4,16 @@
 # env/<network>.env to /etc/z0/<network>.env, then
 #   systemctl daemon-reload && systemctl enable --now z0d@main
 #
-# Data: /var/lib/z0d/<network> (blocks.z0, ledger journal, rpc-token, p2p-identity, network.json).
+# Data: /var/lib/z0d/<network> (blocks.z0, ledger journal, rpc-token, p2p-identity). Main and test
+# need genesis.json there (with payment-suites/ and stake-suites/); a dev network uses network.json.
+# An optional z0d.json holds peers, pins, proxy and Dandelion settings.
 # ExecStart runs `z0d --network <name> <data_dir> <rpc_addr> <p2p_addr> [peer ...]`, with the
 # network flag and any extra flags taken from Z0D_ARGS in the env file.
 # The binary path assumes the tarball install (/usr/local/bin); the .deb uses /usr/bin.
 
 [Unit]
 Description=z0 node (%i)
-Documentation=https://github.com/z0-Network/z0
+Documentation=https://github.com/z0-Network/z0/blob/main/docs/deployment.md
 Wants=network-online.target
 After=network-online.target
 
@@ -23,7 +25,7 @@ EnvironmentFile=/etc/z0/%i.env
 ExecStart=/usr/local/bin/z0d $Z0D_ARGS /var/lib/z0d/%i ${Z0D_RPC} ${Z0D_P2P} $Z0D_PEERS
 Restart=on-failure
 RestartSec=10
-# z0d replays and re-verifies the whole chain on start (plan 3.2 / phase 2 removes that).
+# z0d replays the stored chain through validation on start, so the first start can take long.
 TimeoutStartSec=infinity
 TimeoutStopSec=120
 KillSignal=SIGTERM

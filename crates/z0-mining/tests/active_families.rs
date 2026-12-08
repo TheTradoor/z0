@@ -1,7 +1,7 @@
 //! 30 s overall block time with 1, 2 or 3 active proof families.
 //!
 //! Each family's ASERT spaces its blocks `block_spacing x active families` apart, where a family
-//! is active when it produced a block among the last `ACTIVE_WINDOW` blocks. The simulation below
+//! is active until `WorkParams::active_window` seconds pass without one of its blocks. The simulation below
 //! is a deterministic fluid model of mining: family f accumulates `hashrate / work(target)` blocks
 //! per second against its current target, and the first family to reach one whole block mines
 //! the next block. Targets come only from the consensus functions (`expected_target`,
@@ -9,7 +9,8 @@
 
 use z0_mining::parents::ProofFamily;
 use z0_mining::treasury::TreasuryParams;
-use z0_mining::{active_families, expected_target, family_spacing_at, FamilyParams, FamilyState, WorkParams, ACTIVE_WINDOW, U320};
+use z0_mining::work::{is_active, states_after_block};
+use z0_mining::{active_families, asert, expected_target, family_spacing_at, FamilyParams, FamilyState, WorkParams, U320};
 
 const GENESIS: u64 = 1_800_000_000;
 
@@ -22,6 +23,7 @@ fn params() -> WorkParams {
         block_spacing: 30,
         half_life: z0_mining::work::HALF_LIFE,
         future_limit: z0_mining::work::FUTURE_LIMIT,
+        family_min_spacing: 0,
         treasury: TreasuryParams::dev(),
     }
 }
@@ -51,7 +53,7 @@ impl Sim {
     fn new() -> Self {
         let p = params();
         let n = p.families.len();
-        Sim { p, height: 0, time: GENESIS as f64, states: vec![FamilyState::default(); n], progress: vec![0.0; n], blocks: vec![] }
+        Sim { p, height: 0, time: GENESIS as f64, states: vec![FamilyState::genesis(GENESIS); n], progress: vec![0.0; n], blocks: vec![] }
     }
 
     fn target(&self, fam: usize) -> U320 {
@@ -72,9 +74,9 @@ impl Sim {
                 self.progress[i] += speed[i] * dt;
             }
             self.progress[fam] = 0.0;
-            let spacing = family_spacing_at(&self.p, &self.states, self.height, fam);
-            self.states[fam] = self.states[fam].after_block(self.height, self.time as u64, spacing);
+            let parent = self.time as u64;
             self.time += dt;
+            self.states = states_after_block(&self.p, &self.states, parent, fam, self.time as u64);
             self.height += 1;
             self.blocks.push((self.height, self.time, fam));
         }
@@ -87,7 +89,7 @@ impl Sim {
     }
 
     fn active(&self) -> u64 {
-        self.states.iter().filter(|s| s.blocks > 0 && self.height - s.last_height < ACTIVE_WINDOW).count() as u64
+        self.states.iter().filter(|s| is_active(&self.p, s, self.time as u64)).count() as u64
     }
 }
 
@@ -98,34 +100,66 @@ fn near(avg: f64, want: f64, tol: f64) -> bool {
 #[test]
 fn active_family_window_and_spacing() {
     let p = params();
+    let window = p.active_window();
+    assert_eq!(window, 600);
     let st = |last: &[Option<u64>]| -> Vec<FamilyState> {
-        last.iter().map(|l| l.map_or(FamilyState::default(), |h| FamilyState { blocks: 1, last_height: h, last_time: 0, anchor_time: GENESIS, scheduled: 30 })).collect()
+        last.iter().map(|l| l.map_or(FamilyState::genesis(GENESIS), |t| FamilyState { blocks: 1, time: t, mark: t, lag: 0, anchor: 0, offset: 0 })).collect()
     };
-    // Nobody has mined: the mining family alone, 30 s.
-    assert_eq!(active_families(&st(&[None, None, None]), 0, 1), 1);
-    assert_eq!(family_spacing_at(&p, &st(&[None, None, None]), 0, 1), 30);
-    // The window holds heights parent-2879 ..= parent.
-    let parent = 10_000;
-    let edge = parent - (ACTIVE_WINDOW - 1);
-    assert_eq!(active_families(&st(&[Some(parent), Some(edge), None]), parent, 0), 2);
-    assert_eq!(active_families(&st(&[Some(parent), Some(edge - 1), None]), parent, 0), 1);
+    // Nobody has mined: every family counts until the window has passed since the genesis.
+    assert_eq!(family_spacing_at(&p, &st(&[None, None, None]), GENESIS, 1), 90);
+    assert_eq!(family_spacing_at(&p, &st(&[None, None, None]), GENESIS + window - 1, 1), 90);
+    assert_eq!(family_spacing_at(&p, &st(&[None, None, None]), GENESIS + window, 1), 30);
+    // The window holds header times parent - 599 ..= parent.
+    let parent = GENESIS + 10 * window;
+    let edge = parent - (window - 1);
+    assert_eq!(active_families(&p, &st(&[Some(parent), Some(edge), None]), parent, 0), 2);
+    assert_eq!(active_families(&p, &st(&[Some(parent), Some(edge - 1), None]), parent, 0), 1);
     // The mining family counts itself even when silent; 1, 2 and 3 active.
     assert_eq!(family_spacing_at(&p, &st(&[Some(parent), Some(edge - 1), None]), parent, 2), 60);
-    assert_eq!(family_spacing_at(&p, &st(&[Some(parent), Some(parent - 1), None]), parent, 2), 90);
-    assert_eq!(family_spacing_at(&p, &st(&[Some(parent), Some(parent - 1), Some(parent - 2)]), parent, 0), 90);
+    assert_eq!(family_spacing_at(&p, &st(&[Some(parent), Some(parent - 30), None]), parent, 2), 90);
+    assert_eq!(family_spacing_at(&p, &st(&[Some(parent), Some(parent - 30), Some(parent - 60)]), parent, 0), 90);
 }
 
 #[test]
-fn schedule_anchors_at_the_family_first_block() {
+fn a_silent_family_eases_fast_beyond_the_knee_and_keeps_two_half_lives_of_lag() {
     let p = params();
-    // Family 1 starts at chain time genesis + 30 days with the initial target, not the easiest
-    // (no catch-up burst for a family that joins late).
-    let late = GENESIS + 30 * 86_400;
-    let s = FamilyState::default().after_block(86_400, late, 60);
-    assert_eq!(s, FamilyState { blocks: 1, last_height: 86_401, last_time: late, anchor_time: late, scheduled: 60 });
-    let mut states = vec![FamilyState::default(); 3];
-    states[1] = s;
-    assert_eq!(expected_target(&p, 1, &states, late + 60), p.families[1].initial_target);
+    let (initial, easiest, h, keep) = (p.families[1].initial_target, p.families[1].easiest_target, p.half_life, p.kept_silence());
+    assert_eq!((keep, p.knee(), p.anchor_time()), (2 * h, h, 6 * h));
+    let states = vec![FamilyState::genesis(GENESIS); 3];
+    assert_eq!(expected_target(&p, 1, &states, GENESIS), initial);
+    // Within the knee the target eases at the half-life, beyond it ten times as fast.
+    assert_eq!(expected_target(&p, 1, &states, GENESIS + h / 8), asert(initial, (h / 8) as i128, 0, 0, h, easiest));
+    assert_eq!(expected_target(&p, 1, &states, GENESIS + h), initial.checked_shl(1).unwrap());
+    assert_eq!(expected_target(&p, 1, &states, GENESIS + h + h / 10), initial.checked_shl(2).unwrap());
+    // The first block after a long absence is judged with all of it. Its schedule keeps two
+    // half-lives of lag, and the anchor moves there with the easing the lag had.
+    let late = GENESIS + 6 * h;
+    let after = states[1].after_block(&p, late, late + 5, 60);
+    let lag = keep as i64 - 60;
+    let offset = p.stretched(lag as i128) as i64 - lag;
+    assert_eq!(after, FamilyState { blocks: 1, time: late + 5, mark: late, lag, anchor: lag, offset });
+    let mut next = states.clone();
+    next[1] = after;
+    assert_eq!(expected_target(&p, 1, &next, late), asert(initial, p.stretched(lag as i128), 0, 0, h, easiest));
+    // From there it moves at the half-life again.
+    assert_eq!(expected_target(&p, 1, &next, late + h / 2), asert(initial, p.stretched(lag as i128) + (h / 2) as i128, 0, 0, h, easiest));
+}
+
+#[test]
+fn a_stall_is_kept_whole_by_every_family() {
+    let p = params();
+    let states = vec![FamilyState::genesis(GENESIS); 3];
+    let parent = GENESIS + 60;
+    let time = parent + p.stall_grace() + 5_000;
+    let at = z0_mining::reference_time(&p, parent, time);
+    assert_eq!(at, parent + 5_000);
+    let next = states_after_block(&p, &states, parent, 0, time);
+    for f in 1..3 {
+        assert_eq!((next[f].mark, next[f].lag), (GENESIS + 5_000, 5_000));
+        assert_eq!(expected_target(&p, f, &next, at), expected_target(&p, f, &states, at));
+    }
+    let spacing = family_spacing_at(&p, &states, parent, 0) as i64;
+    assert_eq!(next[0].lag, 60 + 5_000 - spacing);
 }
 
 /// Mine with the given rates (seconds per block at the initial target, 0 = off) until settled,
@@ -167,19 +201,19 @@ fn a_family_leaving_and_returning_keeps_thirty_seconds() {
     // Three families on schedule.
     let all = [90.0, 90.0, 90.0];
     assert!(near(settle(&mut sim, &all, 20_000), 30.0, 0.03));
-    // QPoW stops: until its last block leaves the window the other two still space for three
-    // (45 s), then for two (30 s again).
+    // QPoW stops: for one window (10 minutes, about 13 blocks at 45 s) the other two still
+    // space for three, then for two (30 s again).
     let two = [90.0, 0.0, 90.0];
-    sim.run(ACTIVE_WINDOW as usize - 100, &two.map(rate_or_zero));
+    sim.run(10, &two.map(rate_or_zero));
     assert_eq!(sim.active(), 3);
-    assert!(near(sim.avg(2000), 45.0, 0.05), "{:.2}", sim.avg(2000));
+    assert!(near(sim.avg(10), 45.0, 0.05), "{:.2}", sim.avg(10));
     let before: Vec<U320> = (0..3).map(|f| sim.target(f)).collect();
     sim.run(200, &two.map(rate_or_zero));
     assert_eq!(sim.active(), 2);
-    // The spacing change moves the targets gradually: within 1% over these 200 blocks.
+    // The spacing change moves the targets gradually: within 2% over these 200 blocks.
     for f in [0, 2] {
         let (a, b) = (tf(before[f]), tf(sim.target(f)));
-        assert!((b / a - 1.0).abs() < 0.01, "family {f}: {a} -> {b}");
+        assert!((b / a - 1.0).abs() < 0.02, "family {f}: {a} -> {b}");
     }
     assert!(near(settle(&mut sim, &two, 40_000), 30.0, 0.03));
     // QPoW returns with its old hashrate: three active at once, 30 s once settled.

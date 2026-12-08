@@ -18,7 +18,7 @@ use z0_relation::{
 use z0_stake::{
     checkpoint_duty_id, encode_private_transport_attestation, encode_private_transport_bond_create, encode_private_transport_bond_exit,
     encode_private_transport_unbond, unbond_leave_epoch, AttestationStatement, AttestationWitness, BondCreateStatement,
-    BondCreateWitness, BondExitStatement, BondExitWitness, BondNote, BondParameters, ClaimOpening, EndedSet, ExitOutputWitness,
+    BondCreateWitness, BondExitStatement, BondExitWitness, BondNote, BondParameters, ClaimOpening, EndedSet, EndedWitness, ExitOutputWitness, pinned_ended_root, pinned_ended_witness,
     TransportAttestationContext, TransportBondCreateContext, TransportBondExitContext, TransportStakeOriginWitness,
     TransportUnbondContext, StakeSecret, UnbondStatement, UnbondWitness, OPEN_UNLOCK_EPOCH,
 };
@@ -48,6 +48,17 @@ pub fn stake_secret(seed: u8) -> StakeSecret {
 
 thread_local! {
     static NOTE_VERSION_3: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EPOCH_BLOCKS: std::cell::Cell<u64> = const { std::cell::Cell::new(z0_stake::EPOCH_BLOCKS) };
+}
+
+/// Build exits and unbond requests for a chain whose staking epoch is `blocks` on this thread
+/// (main: 2880). The default is the dev epoch.
+pub fn use_epoch_blocks(blocks: u64) {
+    EPOCH_BLOCKS.with(|v| v.set(blocks));
+}
+
+pub fn epoch_blocks() -> u64 {
+    EPOCH_BLOCKS.with(|v| v.get())
 }
 
 /// Build the fixtures of a chain with note version 3 on this thread (every capability is a
@@ -261,7 +272,7 @@ pub fn bond_exit(net: &Net, bond: &Bond, leaf_index: u64, siblings: Vec<Digest64
     let commitment = output_note.commitment();
     let enc = output_encryption_context(net.chain, net.protocol, net.tag, 0, &commitment).unwrap();
     let (envelope, encryption) = seal_for_relation(&recipient.public_key(), &enc, &output_note.private_opening_bytes()).unwrap();
-    let exit_epoch = (context.parent_height + 1) / z0_stake::EPOCH_BLOCKS;
+    let exit_epoch = (context.parent_height + 1) / epoch_blocks();
     let statement = BondExitStatement {
         chain_id: net.chain,
         protocol_version: net.protocol,
@@ -336,12 +347,54 @@ pub fn attest_duty_ended(
     duty: [u8; 32],
     ended: Option<&[Digest64]>,
 ) -> (StakeTx, AttestationStatement) {
-    let note = bond.note(net);
     let ended_set = ended.map(|tags| EndedSet::from_tags(tags.iter()));
+    let root = ended_set.as_ref().map(|s| s.root(&net.chain));
+    let witness = ended_set.as_ref().map(|s| s.witness(&net.chain, &bond.exit_tag(net)).expect("the bond has not ended"));
+    attest_raw(net, bond, leaf_index, siblings, context, fresh, duty, root, witness)
+}
+
+/// A registration that names its bond (finality `bond_forfeit`): checkpoint id = the bond's exit
+/// tag, ended root pinned to that tag.
+pub fn register_bond(net: &Net, bond: &Bond, leaf_index: u64, siblings: Vec<Digest64>, context: &TransportAttestationContext, fresh: u8, period: u64) -> (StakeTx, AttestationStatement) {
+    register_bond_as(net, bond, leaf_index, siblings, context, fresh, period, bond.exit_tag(net))
+}
+
+/// [`register_bond`] naming `tag` (a lie unless it is the bond's own).
+#[allow(clippy::too_many_arguments)]
+pub fn register_bond_as(
+    net: &Net,
+    bond: &Bond,
+    leaf_index: u64,
+    siblings: Vec<Digest64>,
+    context: &TransportAttestationContext,
+    fresh: u8,
+    period: u64,
+    tag: Digest64,
+) -> (StakeTx, AttestationStatement) {
+    let mut ctx = context.clone();
+    ctx.checkpoint_id = tag;
+    let root = pinned_ended_root(&net.chain, &tag);
+    let witness = pinned_ended_witness(&net.chain, &bond.exit_tag(net));
+    attest_raw(net, bond, leaf_index, siblings, &ctx, fresh, z0_stake::session_key_duty_id(period), root, witness)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attest_raw(
+    net: &Net,
+    bond: &Bond,
+    leaf_index: u64,
+    siblings: Vec<Digest64>,
+    context: &TransportAttestationContext,
+    fresh: u8,
+    duty: [u8; 32],
+    ended_root: Option<Digest64>,
+    ended: Option<EndedWitness>,
+) -> (StakeTx, AttestationStatement) {
+    let note = bond.note(net);
     let secret = bond.secret();
     let claim = z0_stake::claim_amount(note.denomination(), context.reward_budget, context.eligible_weight).unwrap();
     let statement = AttestationStatement {
-        ended_root: ended_set.as_ref().map(|s| s.root(&net.chain)),
+        ended_root,
         chain_id: net.chain,
         protocol_version: net.protocol,
         validation_tag: net.tag,
@@ -365,7 +418,7 @@ pub fn attest_duty_ended(
     let ctx = statement.authorization_context().unwrap();
     let msg = statement.authorization_message().unwrap();
     let witness = AttestationWitness {
-        ended: ended_set.as_ref().map(|s| s.witness(&net.chain, &bond.exit_tag(net)).expect("the bond has not ended")),
+        ended,
         bond: note,
         stake_secret: secret,
         membership: MerklePath::new(leaf_index, siblings).unwrap(),
@@ -378,10 +431,10 @@ pub fn attest_duty_ended(
 }
 
 /// An unbond request of an open-ended `bond` proven against `context` (stake statement v3), for
-/// the epoch of height `context.parent_height + 1` (dev epoch length).
+/// the epoch of height `context.parent_height + 1` ([`use_epoch_blocks`]).
 pub fn unbond(net: &Net, bond: &Bond, leaf_index: u64, siblings: Vec<Digest64>, context: &TransportUnbondContext) -> StakeTx {
     let note = bond.note(net);
-    let request_epoch = (context.parent_height + 1) / z0_stake::EPOCH_BLOCKS;
+    let request_epoch = (context.parent_height + 1) / epoch_blocks();
     let statement = UnbondStatement {
         chain_id: net.chain,
         protocol_version: net.protocol,

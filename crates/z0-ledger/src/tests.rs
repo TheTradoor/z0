@@ -545,7 +545,7 @@ mod cap {
     }
 
     fn amounts(l: &Ledger, id: BlockId) -> Vec<(RewardRole, u64)> {
-        l.blocks[&id].body.reward_openings.iter().map(|o| RewardOpening::from_bytes(o).unwrap()).map(|o| (o.role, o.amount)).collect()
+        l.blocks[&id].body().reward_openings.iter().map(|o| RewardOpening::from_bytes(o).unwrap()).map(|o| (o.role, o.amount)).collect()
     }
 
     /// Epoch model (staking P3/P4): the staking share of every block is reserved in B_e until its
@@ -1308,3 +1308,222 @@ fn unlisted_proof_suites_are_bounded_by_the_block_limit() {
     assert_eq!(limits.payment_proof_limit(9), 1 << 20);
     assert_eq!(limits.stake_proof_limit(9), 1 << 20);
 }
+
+/// Dropping reorg data bounds memory and finalizes nothing: a fork above the base still
+/// wins, a fork below it is out of reach of this node only.
+#[test]
+fn pruned_reorg_data_is_not_finality() {
+    assert!(!LedgerError::BelowReorgHorizon.is_block_fault());
+    let mut l = ledger_with_depth(Some(0));
+    let g = l.genesis_id();
+    let mut ids = vec![g];
+    for h in 1..=5u8 {
+        let (id, _) = l.accept_block(*ids.last().unwrap(), block(h as u64, &[commit(h)], vec![])).unwrap();
+        ids.push(id);
+    }
+    let (low, _) = l.accept_block(ids[1], block(21, &[commit(21)], vec![])).unwrap();
+    let (high, _) = l.accept_block(ids[3], block(22, &[commit(22)], vec![])).unwrap();
+    l.prune_reorg_data(3);
+    assert_eq!((l.finalized_height(), l.reorg_base()), (0, 3));
+    assert!(l.has_block(&low), "side bodies are kept until prune_side_blocks");
+    assert_eq!(l.reorganize_to(low), Err(LedgerError::BelowReorgHorizon));
+    assert!(l.invalid_blocks().is_empty());
+    assert_eq!(l.tip_id(), ids[5]);
+    l.reorganize_to(high).unwrap();
+    assert_eq!((l.tip_id(), l.tip_height()), (high, 4));
+    assert_eq!(l.disconnect_tip().map(|_| l.tip_height()), Ok(3));
+    assert_eq!(l.disconnect_tip().err(), Some(LedgerError::BelowReorgHorizon));
+
+    // Side bodies go by height; the active chain keeps all of its own.
+    l.prune_side_blocks(2);
+    assert!(!l.has_block(&low) && l.has_block(&ids[2]) && l.has_block(&high));
+    // The base never moves back and never passes the tip.
+    l.prune_reorg_data(1);
+    l.prune_reorg_data(99);
+    assert_eq!((l.finalized_height(), l.reorg_base(), l.tip_height()), (0, 3, 3));
+    // A final checkpoint above the base takes over.
+    let (t4, _) = l.accept_block(l.tip_id(), block(31, &[commit(31)], vec![])).unwrap();
+    l.finalize(4).unwrap();
+    assert_eq!((l.finalized_height(), l.reorg_base(), l.tip_id()), (4, 4, t4));
+}
+
+/// Blocks that leave the active chain in a reorganization are side blocks from then on, even
+/// below a height that was pruned while they were active.
+#[test]
+fn disconnected_blocks_are_pruned_as_side_blocks() {
+    let mut l = ledger_with_depth(Some(0));
+    let mut ids = vec![l.genesis_id()];
+    for h in 1..=5u8 {
+        let (id, _) = l.accept_block(*ids.last().unwrap(), block(h as u64, &[commit(h)], vec![])).unwrap();
+        ids.push(id);
+    }
+    l.prune_side_blocks(4);
+    assert!(ids.iter().all(|id| l.has_block(id)));
+    let mut fork = vec![ids[2]];
+    for h in 3..=6u8 {
+        let (id, _) = l.accept_block(*fork.last().unwrap(), block(h as u64, &[commit(40 + h)], vec![])).unwrap();
+        fork.push(id);
+    }
+    l.reorganize_to(fork[4]).unwrap();
+    assert_eq!((l.tip_id(), l.tip_height()), (fork[4], 6));
+    l.prune_side_blocks(4);
+    assert!(!l.has_block(&ids[3]) && !l.has_block(&ids[4]) && l.has_block(&ids[5]));
+    assert!(fork.iter().all(|id| l.has_block(id)));
+    l.prune_side_blocks(5);
+    assert!(!l.has_block(&ids[5]) && ids[..=2].iter().all(|id| l.has_block(id)));
+    assert!(fork.iter().all(|id| l.has_block(id)));
+}
+
+/// Every accepted body by id, as a block store would hold them; `.1` fails every read.
+#[derive(Clone, Default)]
+struct Shelf(std::sync::Arc<std::sync::Mutex<(HashMap<BlockId, BlockBody>, bool)>>);
+
+impl BodySource for Shelf {
+    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>)> {
+        let s = self.0.lock().unwrap();
+        if s.1 {
+            return None;
+        }
+        s.0.get(id).cloned().map(|b| (b, vec![]))
+    }
+}
+
+/// Two ledgers fed the same blocks: one holds every body, the other only the tip's.
+struct Pair {
+    full: Ledger,
+    lean: Ledger,
+    shelf: Shelf,
+}
+
+impl Pair {
+    fn new() -> Self {
+        let shelf = Shelf::default();
+        let mut lean = ledger();
+        lean.set_body_source(Box::new(shelf.clone()), 1);
+        Self { full: ledger(), lean, shelf }
+    }
+
+    fn accept(&mut self, parent: BlockId, body: BlockBody) -> BlockId {
+        let (id, how) = self.full.accept_block(parent, body.clone()).unwrap();
+        assert_eq!(self.lean.accept_block(parent, body.clone()).unwrap(), (id, how));
+        self.shelf.0.lock().unwrap().0.insert(id, body);
+        id
+    }
+
+    fn reorganize_to(&mut self, id: BlockId) {
+        self.full.reorganize_to(id).unwrap();
+        self.lean.reorganize_to(id).unwrap();
+        assert_eq!(self.lean.state_digest(), self.full.state_digest());
+        assert_eq!(self.lean.tip_id(), id);
+    }
+}
+
+#[test]
+fn bodies_dropped_from_memory_are_read_back_for_reorganizations() {
+    let mut p = Pair::new();
+    let g = p.full.genesis_id();
+    let base = p.accept(g, block(1, &[commit(1), commit(2), commit(3), commit(4)], vec![]));
+    let anchor = p.full.note_root_at(1).unwrap();
+    let mut a = base;
+    for h in 2..=7u8 {
+        let tx = pay(&p.full, anchor, &[nul(h)], &[commit(10 + h)]);
+        a = p.accept(a, block(h.into(), &[commit(30 + h)], vec![tx]));
+    }
+    let a_digest = p.full.state_digest();
+    assert_eq!(p.lean.state_digest(), a_digest);
+    let m = p.lean.memory();
+    assert_eq!((m.blocks, m.bodies_held), (8, 2), "genesis and the tip");
+    assert_eq!(p.full.memory().bodies_held, 8);
+    // A longer branch from block 1: the dropped bodies of the old branch are read back.
+    let mut b = base;
+    for h in 2..=9u8 {
+        b = p.accept(b, block(100 + u64::from(h), &[commit(60 + h)], vec![]));
+    }
+    p.reorganize_to(b);
+    assert!(!p.lean.is_spent(&nul(3)));
+    p.reorganize_to(a);
+    assert_eq!(p.lean.state_digest(), a_digest);
+    assert!(p.lean.memory().bodies_held < p.full.memory().bodies_held);
+    // Once the chain is past it, the branch left behind holds no bodies either.
+    for h in 8..=10u8 {
+        a = p.accept(a, block(h.into(), &[commit(30 + h)], vec![]));
+    }
+    assert_eq!(p.lean.memory().bodies_held, 2);
+    p.reorganize_to(base);
+    p.reorganize_to(b);
+}
+
+#[test]
+fn a_body_that_cannot_be_read_back_refuses_the_reorganization_and_marks_nothing() {
+    let mut p = Pair::new();
+    let g = p.full.genesis_id();
+    let base = p.accept(g, block(1, &[commit(1)], vec![]));
+    let mut a = base;
+    for h in 2..=5u8 {
+        a = p.accept(a, block(h.into(), &[commit(10 + h)], vec![]));
+    }
+    let (mut b, digest) = (base, p.lean.state_digest());
+    for h in 2..=6u8 {
+        b = p.accept(b, block(100 + u64::from(h), &[commit(40 + h)], vec![]));
+    }
+    p.shelf.0.lock().unwrap().1 = true;
+    assert_eq!(p.lean.reorganize_to(b), Err(LedgerError::Internal("block body not available")));
+    assert_eq!((p.lean.tip_id(), p.lean.state_digest()), (a, digest));
+    assert!(p.lean.invalid_blocks().is_empty());
+    // A body that does not hash to its id is refused the same way.
+    p.shelf.0.lock().unwrap().1 = false;
+    let third = p.lean.block_at(3).unwrap();
+    p.shelf.0.lock().unwrap().0.insert(third, block(99, &[commit(99)], vec![]));
+    assert_eq!(p.lean.reorganize_to(b), Err(LedgerError::Internal("block body read back does not match its id")));
+    assert_eq!((p.lean.tip_id(), p.lean.state_digest()), (a, digest));
+    assert!(p.lean.invalid_blocks().is_empty());
+    p.shelf.0.lock().unwrap().0.insert(third, block(3, &[commit(13)], vec![]));
+    p.reorganize_to(b);
+    p.reorganize_to(a);
+    assert_eq!(p.lean.state_digest(), digest);
+}
+
+#[test]
+fn deep_reorganizations_rebuild_the_tree_frontiers_from_compact_undo() {
+    let leaf = |h: u64, i: u8| {
+        let mut d = [0x5A; 64];
+        d[..8].copy_from_slice(&h.to_be_bytes());
+        d[8] = i;
+        d
+    };
+    let body = |h: u64| block(h, &[leaf(h, 1), leaf(h, 2), leaf(h, 3)], vec![]);
+    let (mut l, mut fresh) = (ledger(), ledger());
+    let mut ids = vec![l.genesis_id()];
+    for h in 1..=100u64 {
+        ids.push(l.accept_block(*ids.last().unwrap(), body(h)).unwrap().0);
+        if h <= 38 {
+            fresh.accept_block(fresh.tip_id(), body(h)).unwrap();
+        }
+    }
+    let at_100 = l.state_digest();
+    l.prune_reorg_data(37);
+    assert!(l.memory().undo < 63 * 4096, "{} bytes of undo for 63 blocks", l.memory().undo);
+    let mut b = ids[40];
+    for h in 41..=101u64 {
+        b = l.accept_block(b, body(1000 + h)).unwrap().0;
+    }
+    l.reorganize_to(b).unwrap();
+    l.reorganize_to(ids[100]).unwrap();
+    assert_eq!(l.state_digest(), at_100);
+    l.reorganize_to(ids[38]).unwrap();
+    assert_eq!(l.state_digest(), fresh.state_digest());
+    assert_eq!(l.reorganize_to(ids[36]), Err(LedgerError::BelowReorgHorizon));
+    // The rebuilt frontiers take new leaves exactly as frontiers that were never rewound.
+    for h in 2000..2045u64 {
+        l.accept_block(l.tip_id(), body(h)).unwrap();
+        fresh.accept_block(fresh.tip_id(), body(h)).unwrap();
+        assert_eq!(l.state_digest(), fresh.state_digest());
+    }
+    assert_eq!(l.note_root_at(l.tip_height()), fresh.note_root_at(fresh.tip_height()));
+}
+
+mod fee_floor;
+mod miner_registration;
+mod reward_accounts;
+mod split_coinbase;
+mod archive_tests;

@@ -5,7 +5,7 @@
 //! GKR-layer and stacked-reduction shapes of SWIRL). Variable `j` is bit `j` of the row index
 //! (least significant first), as in the backend's `fold_mle_evals` / `eval_mle_evals_at_point`.
 //!
-//! Protocol (Chiesa-Forbes-Spooner / Libra masking, see docs/zk-engine-plan.md section 13):
+//! Protocol (Chiesa-Forbes-Spooner / Libra masking):
 //!
 //! 1. The prover samples `g(Y) = a_0 + sum_j g_j(Y_j)` with `deg g_j = d` and uniform coefficients,
 //!    commits to the coefficient vector through a [`MaskOracle`] (absorbed into the transcript) and

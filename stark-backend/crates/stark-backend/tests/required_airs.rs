@@ -1,4 +1,4 @@
-//! z0 fork: `StarkEngine::keygen` makes every AIR required, so a proof that
+//! z0 fork (CRYPTO-AUDIT C-1): `StarkEngine::keygen` makes every AIR required, so a proof that
 //! leaves one out is refused.
 //!
 //! Run: `cargo test --release -p openvm-stark-backend --features zk,openvm-stark-sdk/zk --test required_airs`

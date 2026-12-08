@@ -84,7 +84,7 @@ fn create(node: &Mutex<Node>, bond: &Bond, coin: &Coin) -> StakeTx {
     let c = net_of(&n);
     let l = n.chain().ledger();
     let r = n.height();
-    let a = l.finalized_height().min(r);
+    let a = l.branch_final_height(r).min(r);
     let commitment = coin.commitment(c.chain, c.protocol);
     let p = n.leaves().unwrap().note_path(l, &commitment, a).unwrap();
     let o = n.leaves().unwrap().origin_path(l, &commitment, r).unwrap();
@@ -190,16 +190,16 @@ fn stake_transactions_relay_by_stem_and_fluff_with_admission_at_every_hop() {
     let garbage = StakeTx { kind: StakeKind::BondCreate, statement: vec![1, 2, 3], proof: vec![4], reference_height: 10_080, proof_suite: z0_ledger::DEFAULT_STAKE_PROOF_SUITE };
     let mut raw = PeerConn::dial(addr_b, &Identity::generate().unwrap(), None).unwrap();
     for tx in [&conflicting, &garbage] {
-        raw.send(&Msg::NewStemStake { kind: tx.kind as u8, statement: hex::encode(&tx.statement), proof: hex::encode(&tx.proof), reference_height: tx.reference_height, proof_suite: tx.proof_suite }).unwrap();
+        raw.send(&Msg::NewStemStake { kind: tx.kind as u8, statement: tx.statement.clone(), proof: tx.proof.clone(), reference_height: tx.reference_height, proof_suite: tx.proof_suite }).unwrap();
     }
     // A third, valid one from the raw peer proves the connection stayed up and is relayed to A.
     let t2 = create(&b, &Bond { seed: 0x70, denomination: D1000, creation_epoch: 7, term: 30 }, &coins[2]);
-    raw.send(&Msg::NewStake { kind: t2.kind as u8, statement: hex::encode(&t2.statement), proof: hex::encode(&t2.proof), reference_height: t2.reference_height, proof_suite: t2.proof_suite }).unwrap();
+    raw.send(&Msg::NewStake { kind: t2.kind as u8, statement: t2.statement.clone(), proof: t2.proof.clone(), reference_height: t2.reference_height, proof_suite: t2.proof_suite }).unwrap();
     wait_for("the valid fluffed transaction to reach A through B", || pooled(&a, &t2));
     assert!(!pooled(&b, &conflicting) && !pooled(&a, &conflicting));
     assert_eq!(b.lock().unwrap().stake_pool().len(), 3);
     // A malformed stake message (unknown kind) does disconnect.
-    raw.send(&Msg::NewStake { kind: 99, statement: "00".into(), proof: "00".into(), reference_height: 0, proof_suite: 1 }).unwrap();
+    raw.send(&Msg::NewStake { kind: 99, statement: vec![0], proof: vec![0], reference_height: 0, proof_suite: 1 }).unwrap();
     raw.stream().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut closed = false;
     for _ in 0..20 {
@@ -210,9 +210,13 @@ fn stake_transactions_relay_by_stem_and_fluff_with_admission_at_every_hop() {
     }
     assert!(closed, "malformed stake message closes the connection");
 
-    // 4. Mined on A: both pools are pruned once B gets the block.
+    // 4. Mined on A with a fourth transaction only A holds, so B verifies that proof when the
+    //    block arrives (outside its node lock); both pools are pruned once B has the block.
+    let t3 = create(&a, &Bond { seed: 0x80, denomination: D1000, creation_epoch: 7, term: 30 }, &coins[3]);
+    z0_node::node::submit_stake(&a, t3.clone()).unwrap();
+    assert!(!pooled(&b, &t3));
     let n = mine_arc(&a);
-    assert_eq!(n.stake.len(), 3);
+    assert_eq!(n.stake.len(), 4);
     let block = {
         let n = a.lock().unwrap();
         let h = n.height();
@@ -220,6 +224,7 @@ fn stake_transactions_relay_by_stem_and_fluff_with_admission_at_every_hop() {
     };
     net_a.relay(&block, None);
     wait_for("B to prune the mined transactions", || b.lock().unwrap().stake_pool().is_empty());
+    wait_for("B to connect the block", || b.lock().unwrap().chain().ledger().tip_id() == a.lock().unwrap().chain().ledger().tip_id());
     drop((net_a, net_b));
     let _ = std::fs::remove_dir_all(&da);
     let _ = std::fs::remove_dir_all(&db);

@@ -1,4 +1,17 @@
-//! ML-DSA-87 authorization keys and ML-KEM-1024 payload encryption (FIPS 203/204).
+//! Post-quantum primitives for z0 wallets and relations.
+//!
+//! * Authorization: ML-DSA-87 (FIPS 204) keys derived from a 32-byte seed ([`AuthorizationKey`]).
+//!   Signatures use the fixed context `z0 authorization v2`; [`verify_authorization`] checks one.
+//! * Note delivery: ML-KEM-1024 (FIPS 203) recipient keys derived from a 64-byte seed
+//!   ([`RecipientKey`]). [`seal`] encapsulates to a recipient key and encrypts a bounded payload
+//!   with AES-256-GCM under a key derived with SHA3-512 from the KEM secret, a framed domain and
+//!   the envelope [`Context`] (chain id, protocol version, output tag), returning a [`SealedNote`].
+//! * Backups: the seeds and the nullifier secret encrypted under a separately held recovery
+//!   secret.
+//!
+//! Every key, ciphertext and signature has a fixed length that is checked before use. Secrets are
+//! zeroized on drop. The crate forbids unsafe code and implements no primitive itself: ML-DSA,
+//! ML-KEM, AES-GCM and SHA3 come from the RustCrypto crates pinned in `Cargo.lock`.
 
 #![forbid(unsafe_code)]
 

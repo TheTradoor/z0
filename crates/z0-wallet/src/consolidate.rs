@@ -25,8 +25,8 @@ use z0_relation as relation;
 
 use crate::node::{sync, NodeRpc};
 use crate::prover_slot::ProverSlot;
-use crate::scan::{Note, ScanState};
-use crate::send::{prepare_send_notes, record_pending, select_inputs, submit_suite, PreparedSend, SendRequest, INPUT_SHAPES, MAX_MULTI_INPUTS};
+use crate::scan::{Note, PendingSpend, ScanState};
+use crate::send::{prepare_send_notes, select_inputs, submit_and_record, PreparedSend, SendRequest, INPUT_SHAPES, MAX_MULTI_INPUTS};
 use crate::{format_amount, Wallet, WalletError};
 
 /// The `to` label of a merge in `pending` (how the wallet tells its merges in flight).
@@ -83,16 +83,62 @@ pub fn plan_for_payment(scan: &ScanState, need: u64, max_inputs: usize, merge_in
     let m = shape_at_most(merge_inputs.min(MAX_MULTI_INPUTS)).ok_or_else(|| WalletError::Format("a merge needs at least 2 inputs".into()))?;
     let mut groups: Vec<Vec<Note>> = Vec::new();
     let mut used = 0;
+    let mut merged = 0u64;
     while let Some(take) = shape_at_most((notes.len() - used).min(m)) {
         groups.push(notes[used..used + take].to_vec());
+        merged = notes[used..used + take].iter().fold(merged, |s, n| s.saturating_add(n.amount));
         used += take;
         let mut amounts: Vec<u64> = groups.iter().map(|g| g.iter().map(|n| n.amount).sum()).chain(notes[used..].iter().map(|n| n.amount)).collect();
         amounts.sort_unstable_by(|a, b| b.cmp(a));
         if fits(&amounts, need, max_inputs) {
             return Ok(MergePlan { groups, enough: true });
         }
+        // The merged notes alone cover the payment: the next round merges those, and the
+        // other notes are left as they are.
+        if merged >= need {
+            break;
+        }
     }
     Ok(MergePlan { groups, enough: false })
+}
+
+/// The most one payment of at most `max_inputs` notes can spend now: the largest spendable
+/// notes at the largest pinned input count.
+pub fn payable_now(scan: &ScanState, max_inputs: usize) -> u64 {
+    let notes = spendable_desc(scan);
+    let k = INPUT_SHAPES.iter().rev().copied().find(|&s| s <= max_inputs.max(1) && s <= notes.len()).unwrap_or(0);
+    notes[..k].iter().fold(0u64, |s, n| s.saturating_add(n.amount))
+}
+
+/// Atoms in this wallet's merges that are not final yet.
+pub fn merging(scan: &ScanState) -> u64 {
+    scan.pending.iter().filter(|p| p.to == MERGE_LABEL && unsettled(scan, p)).fold(0u64, |s, p| s.saturating_add(p.amount))
+}
+
+/// Whether pending send `p` still holds a payment back: not mined yet, or its block is above
+/// the height whose notes can be spent. A mined send stays pending until it is final, which
+/// can take days (before the first stake checkpoint) or never come (a network without them).
+pub(crate) fn unsettled(scan: &ScanState, p: &PendingSpend) -> bool {
+    p.mined_height.is_none_or(|h| h > scan.spendable_height())
+}
+
+/// Why a payment of `need` atoms cannot be made at this moment although the wallet holds
+/// enough, with what one payment can spend now. `None` when it fits or the wallet is short.
+pub fn not_payable_yet(scan: &ScanState, need: u64, max_inputs: usize) -> Option<WalletError> {
+    if select_inputs(scan, need, max_inputs).is_ok() {
+        return None;
+    }
+    let spendable = spendable_desc(scan).iter().fold(0u64, |s, n| s.saturating_add(n.amount));
+    let merging = merging(scan);
+    if spendable.saturating_add(merging) < need {
+        return None;
+    }
+    let payable = format_amount(payable_now(scan, max_inputs));
+    let need = format_amount(need);
+    Some(WalletError::Format(match merging {
+        0 => format!("payable now: {payable} in one payment of up to {max_inputs} notes, {need} needed; merge notes first (consolidate)"),
+        m => format!("payable now: {payable} in one payment of up to {max_inputs} notes, {need} needed; {} is in merges that are not final yet", format_amount(m)),
+    }))
 }
 
 /// Merges of the smallest spendable notes when the wallet holds more than `many` of them: up to
@@ -113,10 +159,15 @@ pub fn plan_tidy(scan: &ScanState, many: usize, merge_inputs: usize, max_groups:
     groups
 }
 
-/// The payment of a merge: the group's total minus `fee`, to this wallet's own address.
-pub fn merge_request(wallet: &Wallet, group: &[Note], fee: u64) -> Result<SendRequest, WalletError> {
+/// The payment of a merge: the group's total minus `fee` and the chain's fee `floor` for the
+/// merge's shape ([`crate::send::fee_floor`]), to this wallet's own address.
+pub fn merge_request(wallet: &Wallet, group: &[Note], fee: u64, floor: u64) -> Result<SendRequest, WalletError> {
     let total = group.iter().try_fold(0u64, |s, n| s.checked_add(n.amount)).ok_or_else(|| WalletError::Format("merge total overflows".into()))?;
-    let amount = total.checked_sub(fee).filter(|a| *a > 0).ok_or_else(|| WalletError::Format("the merge fee is not below the notes' total".into()))?;
+    let amount = fee
+        .checked_add(floor)
+        .and_then(|f| total.checked_sub(f))
+        .filter(|a| *a > 0)
+        .ok_or_else(|| WalletError::Format("the merge fee is not below the notes' total".into()))?;
     Ok(SendRequest { recipient: wallet.capability().to_vec(), label: MERGE_LABEL.into(), amount, fee })
 }
 
@@ -139,7 +190,8 @@ pub fn run_merges(
 ) -> Result<Vec<String>, WalletError> {
     let mut ids = Vec::new();
     for (i, g) in groups.iter().enumerate() {
-        let req = merge_request(wallet, g, fee)?;
+        let floor = crate::send::fee_floor(wallet, &crate::node::node_info(rpc)?, g.len())?;
+        let req = merge_request(wallet, g, fee, floor)?;
         notice(&format!("merge {}/{}: {} notes -> one note of {}", i + 1, groups.len(), g.len(), format_amount(req.amount)));
         let mut attempt = 0;
         let (prepared, proof, suite) = loop {
@@ -157,8 +209,8 @@ pub fn run_merges(
                 Err(why) => return Err(WalletError::Node(format!("merge proof is stale: {why}"))),
             }
         };
-        let s = submit_suite(rpc, &prepared, &proof, suite)?;
-        record_pending(wallet, &prepared, &s, crate::wallet_rpc::now_unix());
+        // A merge whose answer was lost is waited for like the others, until mined or expired.
+        let s = submit_and_record(wallet, rpc, &prepared, &proof, suite, crate::wallet_rpc::now_unix())?.into_submitted();
         ids.push(s.id);
     }
     Ok(ids)
@@ -166,7 +218,7 @@ pub fn run_merges(
 
 /// Whether merges of this wallet are still in flight (submitted, not final or expired).
 pub fn merges_in_flight(scan: &ScanState) -> bool {
-    scan.pending.iter().any(|p| p.to == MERGE_LABEL)
+    scan.pending.iter().any(|p| p.to == MERGE_LABEL && unsettled(scan, p))
 }
 
 /// Run rounds of merges until a payment of `need` atoms fits in `max_inputs` inputs: each round
@@ -292,7 +344,159 @@ mod tests {
         let s = scan(&[10; 120]);
         let p = plan_for_payment(&s, 1000, 4, 4).unwrap();
         assert!(!p.enough);
-        assert_eq!(p.groups.len(), 30, "every note is merged in this round");
+        assert_eq!(p.groups.len(), 25, "merges of 40 until they hold the 1000; the other notes stay");
+        // More than the merges of a round can hold together: every note is merged.
+        assert_eq!(plan_for_payment(&s, 1200, 4, 4).unwrap().groups.len(), 30);
+    }
+
+    const COIN: u64 = crate::ATOMS_PER_COIN;
+
+    fn total(s: &ScanState) -> u64 {
+        s.notes.iter().filter(|n| n.spent_height.is_none()).map(|n| n.amount).sum()
+    }
+
+    /// What the chain does with a merge once it is final: the inputs are spent and one note of
+    /// their total less the fee exists.
+    fn settle(s: &mut ScanState, group: &[Note], fee: u64, serial: &mut usize) {
+        let mut sum = 0u64;
+        for g in group {
+            let n = s.notes.iter_mut().find(|n| n.commitment == g.commitment && n.spent_height.is_none()).expect("an unspent note of this wallet");
+            n.spent_height = Some(50);
+            sum = sum.checked_add(n.amount).unwrap();
+        }
+        *serial += 1;
+        s.notes.push(note(*serial, sum.checked_sub(fee).unwrap()));
+    }
+
+    fn pending_merge(group: &[Note], fee: u64) -> crate::scan::PendingSpend {
+        crate::scan::PendingSpend {
+            id: format!("merge-{}", group[0].commitment),
+            inputs: group.iter().map(|n| n.commitment.clone()).collect(),
+            nullifiers: vec![],
+            outputs: vec![],
+            amount: group.iter().map(|n| n.amount).sum::<u64>() - fee,
+            fee,
+            change: 0,
+            to: MERGE_LABEL.into(),
+            reference_height: 100,
+            valid_until_height: 200,
+            created_unix: 0,
+            mined_height: None,
+            registration: false,
+        }
+    }
+
+    /// A pool wallet of 300 reward notes of 8 Z0 pays 1,397 Z0: two rounds of 8 -> 1 merges,
+    /// then one payment of 8 notes. No atom is made or lost on the way.
+    #[test]
+    fn three_hundred_reward_notes_pay_1397() {
+        for fee in [0u64, 1_000] {
+            let mut s = scan(&[8 * COIN; 300]);
+            let start = total(&s);
+            let need = 1397 * COIN + fee;
+            assert_eq!(payable_now(&s, 8), 64 * COIN);
+            assert!(select_inputs(&s, need, 8).is_err());
+            let (mut serial, mut merges, mut rounds, mut fees) = (1000, 0, 0, 0u64);
+            loop {
+                let plan = plan_for_payment(&s, need, 8, 8).unwrap();
+                if plan.groups.is_empty() {
+                    break;
+                }
+                rounds += 1;
+                assert!(rounds <= MAX_ROUNDS);
+                let mut seen = std::collections::BTreeSet::new();
+                for g in &plan.groups {
+                    assert!(INPUT_SHAPES.contains(&g.len()) && g.len() > 1);
+                    assert!(g.iter().all(|n| s.is_spendable(n) && seen.insert(n.commitment.clone())), "a note is merged once");
+                }
+                for g in &plan.groups {
+                    let before = total(&s);
+                    settle(&mut s, g, fee, &mut serial);
+                    assert_eq!(before, total(&s) + fee, "inputs = output + fee");
+                    fees += fee;
+                    merges += 1;
+                }
+            }
+            assert_eq!((rounds, merges), (2, 24), "22 merges of 64 Z0, then 2 merges of 512 Z0");
+            let inputs = select_inputs(&s, need, 8).unwrap();
+            assert_eq!(inputs.len(), 8);
+            let spent: u64 = inputs.iter().map(|n| n.amount).sum();
+            let change = spent - need;
+            assert_eq!(spent, 1397 * COIN + fee + change, "inputs = amount + fee + change");
+            assert_eq!(start, total(&s) + fees, "only the merge fees left the wallet");
+            assert!(not_payable_yet(&s, need, 8).is_none());
+        }
+    }
+
+    /// Notes of a merge in flight are locked: no other merge, tidy pass or payment takes them,
+    /// and a payment that has to wait is told what can be paid now.
+    #[test]
+    fn notes_in_a_running_merge_are_not_planned_or_paid_again() {
+        let mut s = scan(&[8 * COIN; 300]);
+        let need = 1397 * COIN;
+        let first = plan_for_payment(&s, need, 8, 8).unwrap();
+        assert_eq!((first.groups.len(), first.enough), (22, false));
+        let locked: std::collections::BTreeSet<String> = first.groups.iter().flatten().map(|n| n.commitment.clone()).collect();
+        assert_eq!(locked.len(), 176);
+        for g in &first.groups {
+            s.pending.push(pending_merge(g, 0));
+        }
+        assert!(merges_in_flight(&s));
+        assert_eq!(merging(&s), 1408 * COIN);
+        let free = |notes: &[Note]| notes.iter().all(|n| !locked.contains(&n.commitment));
+        assert!(plan_for_payment(&s, 600 * COIN, 8, 8).unwrap().groups.iter().all(|g| free(g)));
+        assert!(plan_tidy(&s, 32, 8, 100).iter().all(|g| free(g)));
+        assert!(free(&select_inputs(&s, 64 * COIN, 8).unwrap()));
+        assert_eq!(payable_now(&s, 8), 64 * COIN);
+        // 124 notes of 8 Z0 are free: the payment waits for the merges and says so.
+        let e = not_payable_yet(&s, need, 8).unwrap().to_string();
+        assert!(e.contains("payable now: 64.00000000 Z0") && e.contains("1408.00000000 Z0 is in merges"), "{e}");
+        assert!(not_payable_yet(&s, 64 * COIN, 8).is_none());
+        assert!(not_payable_yet(&s, 2401 * COIN, 8).is_none(), "more than the wallet holds: not a matter of waiting");
+        // No merge in flight and too many notes needed: merge first.
+        let e = not_payable_yet(&scan(&[8 * COIN; 300]), need, 8).unwrap().to_string();
+        assert!(e.contains("payable now: 64.00000000 Z0") && e.contains("merge notes first"), "{e}");
+        // One input per payment: the largest note.
+        assert_eq!(payable_now(&s, 1), 8 * COIN);
+        assert_eq!(payable_now(&scan(&[]), 8), 0);
+    }
+
+    /// A machine whose prover memory fits only the 2 -> 2 shape pays with 2 -> 1 merges to
+    /// itself, round after round, then a payment of at most two notes.
+    #[test]
+    fn small_prover_memory_pays_in_steps_of_two_inputs() {
+        let mut cfg = crate::ProverConfig::pa2(crate::Pa2Config {
+            exe: "pa2-prover".into(),
+            suite: 2,
+            kind: "pa2-d2-pqzk".into(),
+            keys: "keys".into(),
+            manifest_sha3_512: "ab".repeat(64),
+            cache: "cache".into(),
+        });
+        cfg.memory_limit = Some(crate::prover::PA2_PEAK_BYTES[2].1 - 1);
+        let cap = cfg.max_inputs();
+        assert_eq!(cap, 2);
+        let mut s = scan(&[8 * COIN; 12]);
+        let need = 80 * COIN;
+        let start = total(&s);
+        let (mut serial, mut rounds) = (1000, 0);
+        loop {
+            let plan = plan_for_payment(&s, need, cap, cap).unwrap();
+            if plan.groups.is_empty() {
+                break;
+            }
+            rounds += 1;
+            assert!(rounds <= MAX_ROUNDS);
+            assert!(plan.groups.iter().all(|g| g.len() == 2), "merges are 2 -> 1 payments to self");
+            for g in &plan.groups {
+                settle(&mut s, g, 0, &mut serial);
+            }
+        }
+        assert_eq!(rounds, 3);
+        let inputs = select_inputs(&s, need, cap).unwrap();
+        assert!(inputs.len() <= 2);
+        assert!(inputs.iter().map(|n| n.amount).sum::<u64>() >= need);
+        assert_eq!(total(&s), start, "merges without fees move no value out");
     }
 
     #[test]

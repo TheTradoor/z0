@@ -1,0 +1,11 @@
+blocks.txt: real mainnet blocks, fetched 2026-12-05 over HTTPS.
+
+Dogecoin   api.blockchair.com/dogecoin/raw/block/<hash> (raw_block); header fields of the
+           info lines from api.blockchair.com/dogecoin/blocks
+Litecoin   api.blockchair.com/litecoin/raw/block/<hash> (raw_block, with the MWEB block)
+DigiByte   digiexplorer.info/api/block/<hash>/raw (Esplora)
+
+Values are unchanged. Blocks 6473909 and 6485095 are stored as the bytes up to the transaction
+count plus the first transaction; the other blocks are whole. Block data is public chain data.
+tests/parent_blocks.rs checks every stored header against its hash, every whole block against
+its merkle root and the work of every header against its own bits.

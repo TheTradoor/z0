@@ -40,10 +40,21 @@ const OPENING_VERSION: u8 = 1;
 /// Compact forms, accepted only on a chain with note version 3 (`CompactRewardOpening`).
 const IMPLIED_OPENING_VERSION: u8 = 2;
 const HANDLE_OPENING_VERSION: u8 = 3;
+const CREDIT_OPENING_VERSION: u8 = 5;
+const CLAIM_OPENING_VERSION: u8 = 6;
 /// version | role | slot | amount | serial | blinding
 pub const IMPLIED_REWARD_OPENING_BYTES: usize = 3 + 72;
 /// version | role | handle | amount | serial | blinding
 pub const HANDLE_REWARD_OPENING_BYTES: usize = 2 + 32 + 72;
+/// version | handle | amount
+pub const CREDIT_OPENING_BYTES: usize = 1 + 32 + 8;
+/// version | handle | amount | serial | blinding
+pub const CLAIM_OPENING_BYTES: usize = 1 + 32 + 72;
+/// Most miner notes in one block under [`EmissionIssuance`]: 256 paid miners and the
+/// producer's own note.
+pub const MAX_MINER_OUTPUTS: usize = 257;
+/// Smallest miner note of a block that pays more than one (atoms, 0.01 Z0).
+pub const MIN_MINER_OUTPUT_ATOMS: u64 = z0_core::ATOMIC_UNITS_PER_Z0 / 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RewardRole {
@@ -55,6 +66,10 @@ pub enum RewardRole {
     Founder = 3,
     /// Emission v2 genesis premine to the launch reserve (genesis only). Refused by the dev rule.
     LaunchReserve = 4,
+    /// The note of a reward account claim, as `Ledger::expand_reward_openings` reports it. An
+    /// ordinary note, not under the reward maturity. No block carries an opening with this
+    /// role: every reward rule refuses it.
+    Claim = 5,
 }
 
 impl RewardRole {
@@ -65,6 +80,7 @@ impl RewardRole {
             2 => Some(Self::Staking),
             3 => Some(Self::Founder),
             4 => Some(Self::LaunchReserve),
+            5 => Some(Self::Claim),
             _ => None,
         }
     }
@@ -151,11 +167,20 @@ impl RewardOpening {
 ///   block, because every node already has it from the network parameters.
 /// * `ByHandle`: `3 | 0 | handle | amount | serial | blinding` (106 bytes). The miner's
 ///   capability is the one registered under `handle` (short-addresses.md) before this block.
+/// * `Credit`: `5 | handle | amount` (41 bytes). Part of the miner amount paid to the reward
+///   account of `handle` instead of a note: no serial, no blinding, no reward output.
+/// * `Claim`: `6 | handle | amount | serial | blinding` (105 bytes). The mature credits of
+///   `handle` leave its account as one note of `amount` to the registered capability. It
+///   issues nothing.
+///
+/// `Credit` and `Claim` are taken only on a chain with reward accounts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompactRewardOpening {
     Full(RewardOpening),
     Implied { role: RewardRole, slot: u8, amount: u64, serial: [u8; 32], blinding: [u8; 32] },
     ByHandle { handle: [u8; 32], amount: u64, serial: [u8; 32], blinding: [u8; 32] },
+    Credit { handle: [u8; 32], amount: u64 },
+    Claim { handle: [u8; 32], amount: u64, serial: [u8; 32], blinding: [u8; 32] },
 }
 
 impl CompactRewardOpening {
@@ -182,6 +207,19 @@ impl CompactRewardOpening {
                 let (amount, serial, blinding) = tail(&b[34..]);
                 Ok(Self::ByHandle { handle: b[2..34].try_into().unwrap(), amount, serial, blinding })
             }
+            Some(&CREDIT_OPENING_VERSION) => {
+                if b.len() != CREDIT_OPENING_BYTES {
+                    return Err("reward credit: length".into());
+                }
+                Ok(Self::Credit { handle: b[1..33].try_into().unwrap(), amount: u64::from_be_bytes(b[33..41].try_into().unwrap()) })
+            }
+            Some(&CLAIM_OPENING_VERSION) => {
+                if b.len() != CLAIM_OPENING_BYTES {
+                    return Err("reward claim: length".into());
+                }
+                let (amount, serial, blinding) = tail(&b[33..]);
+                Ok(Self::Claim { handle: b[1..33].try_into().unwrap(), amount, serial, blinding })
+            }
             _ => RewardOpening::from_bytes(b).map(Self::Full),
         }
     }
@@ -201,6 +239,18 @@ impl CompactRewardOpening {
             }
             Self::ByHandle { handle, amount, serial, blinding } => {
                 let mut out = vec![HANDLE_OPENING_VERSION, RewardRole::Miner as u8];
+                out.extend_from_slice(handle);
+                tail(&mut out, amount, serial, blinding);
+                out
+            }
+            Self::Credit { handle, amount } => {
+                let mut out = vec![CREDIT_OPENING_VERSION];
+                out.extend_from_slice(handle);
+                out.extend_from_slice(&amount.to_be_bytes());
+                out
+            }
+            Self::Claim { handle, amount, serial, blinding } => {
+                let mut out = vec![CLAIM_OPENING_VERSION];
                 out.extend_from_slice(handle);
                 tail(&mut out, amount, serial, blinding);
                 out
@@ -320,11 +370,11 @@ impl RewardPolicy for SplitIssuance {
         for raw in openings {
             let o = RewardOpening::from_bytes(raw)?;
             if o.role == RewardRole::Miner {
-                paid = o.amount;
+                paid = paid.checked_add(o.amount).ok_or("miner reward overflow")?;
             }
         }
         if paid != expected {
-            return Err(format!("miner reward must be the share plus the block's fees: {expected} atoms, got {paid}"));
+            return Err(format!("miner notes must add up to the share plus the block's fees: {expected} atoms, got {paid}"));
         }
         Ok(())
     }
@@ -379,6 +429,7 @@ impl SplitIssuance {
                 RewardRole::Founder | RewardRole::LaunchReserve => {
                     return Err("founders' reward and premine exist only under emission v2".into())
                 }
+                RewardRole::Claim => return Err("a claim is not a reward note".into()),
             }
         }
         if miners > 1 || (miner > 0 && miners != 1) || devs != usize::from(dev > 0) {
@@ -395,10 +446,15 @@ impl SplitIssuance {
 ///
 /// * Genesis (height 0, `Ledger::set_genesis_emission`): exactly one `LaunchReserve` note for
 ///   the premine to `launch_reserve`.
-/// * Every later block, in this order, one note per nonzero share: `Miner` (share + fees, any
-///   capability on this chain), `Development` (to the development capability), `Founder` for
-///   founder 1, `Founder` for founder 2 (each to its capability, exactly the founder's reward
-///   of that height). No `Staking` and no `LaunchReserve` note.
+/// * Every later block, in this order: the `Miner` notes, then one note per nonzero share for
+///   `Development` (to the development capability), `Founder` for founder 1, `Founder` for
+///   founder 2 (each to its capability, exactly the founder's reward of that height). No
+///   `Staking` and no `LaunchReserve` note.
+/// * The miner notes: 1 to [`MAX_MINER_OUTPUTS`], to any capabilities on this chain, adding up
+///   to exactly the miner share plus the block's fees. A block with several pays each at least
+///   [`MIN_MINER_OUTPUT_ATOMS`], to distinct recipients, each named by its registered handle
+///   (the ledger checks the form, `Ledger::expand_reward_openings`). The block producer chooses
+///   the split, so a pool pays its miners in the block it finds.
 ///
 /// Every amount comes from the ledger's epoch-model budget under the profile
 /// (`EpochSupplyState::block_budget`), so premine, founders and base are clipped to the cap in
@@ -431,31 +487,88 @@ impl EmissionIssuance {
         miner_capability: &[u8],
         seed: &[u8],
     ) -> Result<(Vec<Digest64>, Vec<Vec<u8>>), String> {
+        self.rewards_for_budget_with_payouts(height, budget, fees, miner_capability, &[], seed)
+    }
+
+    /// As `rewards_for_budget_with_fees`, with the miner amount (share plus `fees`) split: each
+    /// `(capability, atoms)` of `payouts` gets a miner note of exactly that amount and
+    /// `miner_capability` gets the remainder, first in the block. The remainder may be 0 (no
+    /// note). The ledger accepts the split only on a note version 3 chain and only when every
+    /// recipient is registered (`Ledger::compact_reward_openings` names them by handle).
+    pub fn rewards_for_budget_with_payouts(
+        &self,
+        height: u64,
+        budget: &BlockBudget,
+        fees: u64,
+        miner_capability: &[u8],
+        payouts: &[(Vec<u8>, u64)],
+        seed: &[u8],
+    ) -> Result<(Vec<Digest64>, Vec<Vec<u8>>), String> {
+        self.rewards_for_budget_with_credits(height, budget, fees, miner_capability, payouts, &[], seed)
+    }
+
+    /// As `rewards_for_budget_with_payouts`, with `credits` (handle, atoms) paid to reward
+    /// accounts (`crate::accounts`) instead of notes. Their openings follow the note openings.
+    /// The ledger takes them only on a chain with reward accounts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rewards_for_budget_with_credits(
+        &self,
+        height: u64,
+        budget: &BlockBudget,
+        fees: u64,
+        miner_capability: &[u8],
+        payouts: &[(Vec<u8>, u64)],
+        credits: &[(z0_relation::RegistryHandle, u64)],
+        seed: &[u8],
+    ) -> Result<(Vec<Digest64>, Vec<Vec<u8>>), String> {
         if height == 0 {
             return self.genesis_rewards(seed);
         }
-        let miner = budget.miner().atomic().checked_add(fees).ok_or("miner reward overflow")?;
+        let total = budget.miner().atomic().checked_add(fees).ok_or("miner reward overflow")?;
+        let mut paid = 0u64;
+        for atoms in payouts.iter().map(|(_, atoms)| atoms).chain(credits.iter().map(|(_, atoms)| atoms)) {
+            paid = paid.checked_add(*atoms).ok_or("payouts overflow")?;
+        }
+        let rest = total.checked_sub(paid).ok_or_else(|| format!("payouts of {paid} atoms exceed the miner amount of {total} atoms"))?;
+        let mut list: Vec<(RewardRole, &[u8], u64)> = Vec::with_capacity(payouts.len() + 4);
+        list.push((RewardRole::Miner, miner_capability, rest));
+        list.extend(payouts.iter().map(|(cap, atoms)| (RewardRole::Miner, cap.as_slice(), *atoms)));
+        if !payouts.is_empty() || !credits.is_empty() {
+            let miners: Vec<RewardOpening> = list
+                .iter()
+                .filter(|(_, _, atoms)| *atoms > 0)
+                .map(|(role, cap, atoms)| RewardOpening { role: *role, capability: cap.to_vec(), amount: *atoms, serial: [0; 32], blinding: [0; 32] })
+                .collect();
+            if payouts.iter().any(|(_, atoms)| *atoms == 0) {
+                return Err("a payout of 0 atoms".into());
+            }
+            check_miner_outputs(&miners, credits, budget.miner().atomic(), &self.split.chain_id)?;
+        }
         let [f1, f2] = budget.founders();
-        self.notes(
-            height,
-            &[
-                (RewardRole::Miner, miner_capability, miner),
-                (RewardRole::Development, &self.split.development_capability, budget.development_maintenance().atomic()),
-                (RewardRole::Founder, &self.founders[0], f1.atomic()),
-                (RewardRole::Founder, &self.founders[1], f2.atomic()),
-            ],
-            seed,
-        )
+        list.push((RewardRole::Development, &self.split.development_capability, budget.development_maintenance().atomic()));
+        list.push((RewardRole::Founder, &self.founders[0], f1.atomic()));
+        list.push((RewardRole::Founder, &self.founders[1], f2.atomic()));
+        let (outputs, mut openings) = self.notes(height, &list, seed)?;
+        openings.extend(credits.iter().map(|(handle, amount)| CompactRewardOpening::Credit { handle: *handle, amount: *amount }.to_bytes()));
+        Ok((outputs, openings))
     }
 
     fn notes(&self, height: u64, list: &[(RewardRole, &[u8], u64)], seed: &[u8]) -> Result<(Vec<Digest64>, Vec<Vec<u8>>), String> {
         let mut outputs = Vec::new();
         let mut openings = Vec::new();
         let mut founder_slot = 0u8;
+        let mut miner_index = 0u32;
         for (role, cap, amount) in list {
             let slot = if *role == RewardRole::Founder {
                 founder_slot += 1;
                 Some(founder_slot)
+            } else {
+                None
+            };
+            // The first miner entry derives as it always did; later ones add their position.
+            let payout = if *role == RewardRole::Miner {
+                miner_index += 1;
+                (miner_index > 1).then_some(miner_index - 1)
             } else {
                 None
             };
@@ -473,6 +586,10 @@ impl EmissionIssuance {
                 if let Some(s) = slot {
                     h.update([s]);
                 }
+                if let Some(i) = payout {
+                    h.update(b"payout");
+                    h.update(i.to_be_bytes());
+                }
                 h.update(height.to_be_bytes());
                 h.update(seed);
                 h.finalize().into()
@@ -484,7 +601,14 @@ impl EmissionIssuance {
         Ok((outputs, openings))
     }
 
-    fn check_notes(&self, height: u64, budget: &BlockBudget, outputs: &[Digest64], openings: &[Vec<u8>]) -> Result<u64, String> {
+    fn check_notes(
+        &self,
+        height: u64,
+        budget: &BlockBudget,
+        outputs: &[Digest64],
+        openings: &[Vec<u8>],
+        credits: &[(z0_relation::RegistryHandle, u64)],
+    ) -> Result<u64, String> {
         if outputs.len() != openings.len() {
             return Err("every reward output needs its public opening".into());
         }
@@ -496,63 +620,146 @@ impl EmissionIssuance {
             }
             parsed.push(o);
         }
-        // (role, required capability (None: any = the miner's), exact amount (None: >= share)).
-        let mut expected: Vec<(RewardRole, Option<&[u8]>, u64)> = Vec::new();
-        if height == 0 {
-            expected.push((RewardRole::LaunchReserve, Some(&self.launch_reserve), budget.premine().atomic()));
-        } else {
-            let miner = budget.miner().atomic();
-            // A zero miner share has no note, unless the block's fees make one (checked by
-            // `check_fees`).
-            if miner > 0 || parsed.first().is_some_and(|o| o.role == RewardRole::Miner) {
-                expected.push((RewardRole::Miner, None, miner));
+        // The miner notes come first. The rest is fixed: (role, capability, exact amount).
+        let mut expected: Vec<(RewardRole, &[u8], u64)> = Vec::new();
+        let miners = if height == 0 {
+            if !credits.is_empty() {
+                return Err("the genesis block pays no credits".into());
             }
-            expected.push((RewardRole::Development, Some(&self.split.development_capability), budget.development_maintenance().atomic()));
+            expected.push((RewardRole::LaunchReserve, &self.launch_reserve, budget.premine().atomic()));
+            0
+        } else {
+            let miners = parsed.iter().take_while(|o| o.role == RewardRole::Miner).count();
+            check_miner_outputs(&parsed[..miners], credits, budget.miner().atomic(), &self.split.chain_id)?;
+            expected.push((RewardRole::Development, &self.split.development_capability, budget.development_maintenance().atomic()));
             let [f1, f2] = budget.founders();
-            expected.push((RewardRole::Founder, Some(&self.founders[0]), f1.atomic()));
-            expected.push((RewardRole::Founder, Some(&self.founders[1]), f2.atomic()));
-        }
-        expected.retain(|(role, _, amount)| *amount > 0 || *role == RewardRole::Miner);
-        if parsed.len() != expected.len() {
+            expected.push((RewardRole::Founder, &self.founders[0], f1.atomic()));
+            expected.push((RewardRole::Founder, &self.founders[1], f2.atomic()));
+            miners
+        };
+        expected.retain(|(_, _, amount)| *amount > 0);
+        let fixed = &parsed[miners..];
+        if fixed.len() != expected.len() {
             return Err(format!(
-                "a block pays exactly one note per nonzero share in the order miner, development, founder 1, founder 2 (genesis: the premine); expected {} notes, got {}",
+                "after the miner notes a block pays one note per nonzero share in the order development, founder 1, founder 2 (genesis: the premine); expected {} notes, got {}",
                 expected.len(),
-                parsed.len()
+                fixed.len()
             ));
         }
-        for (o, (role, cap, amount)) in parsed.iter().zip(&expected) {
+        for (o, (role, cap, amount)) in fixed.iter().zip(&expected) {
             if o.role != *role {
                 return Err(format!("reward note {:?} where {:?} is due", o.role, role));
             }
-            match cap {
-                None => {
-                    if o.amount < *amount || o.amount == 0 {
-                        return Err(format!("miner reward must be at least {amount} atoms (share + fees), got {}", o.amount));
-                    }
-                }
-                Some(cap) => {
-                    if o.amount != *amount {
-                        return Err(format!("{role:?} reward must be {amount} atoms, got {}", o.amount));
-                    }
-                    if o.capability != *cap {
-                        return Err(format!("{role:?} reward must go to its configured capability"));
-                    }
-                }
+            if o.amount != *amount {
+                return Err(format!("{role:?} reward must be {amount} atoms, got {}", o.amount));
+            }
+            if o.capability != *cap {
+                return Err(format!("{role:?} reward must go to its configured capability"));
             }
         }
         Ok(budget.coinbase_issued().atomic())
     }
 }
 
+/// Serial of the note a template pays to its `payout` (the first miner entry, which carries no
+/// payout index) in a block at `height` built with `seed` (the node uses the parent block id).
+/// The `payouts` entries have other serials, so this tells the pool's own note apart.
+pub fn pool_note_serial(height: u64, seed: &[u8]) -> [u8; 32] {
+    use sha3::{Digest, Sha3_256};
+    let mut h = Sha3_256::new();
+    h.update(b"z0.ledger.reward-note.v1");
+    h.update(b"serial");
+    h.update([RewardRole::Miner as u8]);
+    h.update(height.to_be_bytes());
+    h.update(seed);
+    h.finalize().into()
+}
+
+/// The miner notes of one block against the miner `share` of its budget: at most
+/// [`MAX_MINER_OUTPUTS`], none of amount 0, distinct recipients and at least
+/// [`MIN_MINER_OUTPUT_ATOMS`] each when there are several, and a sum of at least `share`.
+/// `check_fees` requires the sum to be exactly the share plus the block's fees. A share of 0
+/// needs no note; fees alone may still make one.
+#[cfg(test)]
+fn check_miner_notes(miners: &[RewardOpening], share: u64) -> Result<(), String> {
+    check_miner_outputs(miners, &[], share, &[0; 32])
+}
+
+/// As the rules above for a block that pays miner notes and `credits` (handle, atoms): the
+/// minimum holds for every note and credit when there are several in all, a credit's handle is
+/// not the handle of a note's recipient or of another credit, and notes and credits together
+/// add up to at least `share`.
+fn check_miner_outputs(miners: &[RewardOpening], credits: &[(z0_relation::RegistryHandle, u64)], share: u64, chain_id: &[u8; 32]) -> Result<(), String> {
+    if miners.len() > MAX_MINER_OUTPUTS {
+        return Err(format!("a block pays at most {MAX_MINER_OUTPUTS} miner notes, got {}", miners.len()));
+    }
+    let several = miners.len() + credits.len() > 1;
+    let mut sum = 0u64;
+    for amount in miners.iter().map(|o| o.amount).chain(credits.iter().map(|(_, atoms)| *atoms)) {
+        if amount == 0 {
+            return Err("a miner note of 0 atoms".into());
+        }
+        if several && amount < MIN_MINER_OUTPUT_ATOMS {
+            return Err(format!("each of several miner notes must be at least {MIN_MINER_OUTPUT_ATOMS} atoms, got {amount}"));
+        }
+        sum = sum.checked_add(amount).ok_or("miner reward overflow")?;
+    }
+    if sum < share {
+        return Err(format!("miner notes must add up to at least {share} atoms (share + fees), got {sum}"));
+    }
+    if miners.len() > 1 {
+        let mut seen = std::collections::HashSet::with_capacity(miners.len());
+        if !miners.iter().all(|o| seen.insert(o.capability.as_slice())) {
+            return Err("two miner notes of one block pay the same recipient".into());
+        }
+    }
+    if !credits.is_empty() {
+        let mut seen: std::collections::HashSet<z0_relation::RegistryHandle> =
+            miners.iter().map(|o| z0_relation::registry_handle(chain_id, &o.capability)).collect();
+        if !credits.iter().all(|(handle, _)| seen.insert(*handle)) {
+            return Err("two miner notes of one block pay the same recipient".into());
+        }
+    }
+    Ok(())
+}
+
 impl RewardPolicy for EmissionIssuance {
     /// The per-block model under this profile (tests); the ledger calls `check_budget`.
     fn check(&self, height: u64, issued_before: u64, _: &[u8; 64], outputs: &[Digest64], openings: &[Vec<u8>]) -> Result<u64, String> {
         let supply = SupplyState::new(Amount::from_atomic(issued_before), Amount::ZERO).map_err(|e| format!("issued supply: {e:?}"))?;
-        self.check_notes(height, &supply.block_budget_for(self.emission, height), outputs, openings)
+        self.check_notes(height, &supply.block_budget_for(self.emission, height), outputs, openings, &[])
     }
 
     fn check_budget(&self, height: u64, _: u64, budget: &BlockBudget, _: &[u8; 64], outputs: &[Digest64], openings: &[Vec<u8>]) -> Result<u64, String> {
-        self.check_notes(height, budget, outputs, openings)
+        self.check_notes(height, budget, outputs, openings, &[])
+    }
+
+    fn check_budget_with_credits(
+        &self,
+        height: u64,
+        _: u64,
+        budget: &BlockBudget,
+        _: &[u8; 64],
+        outputs: &[Digest64],
+        openings: &[Vec<u8>],
+        credits: &[(z0_relation::RegistryHandle, u64)],
+    ) -> Result<u64, String> {
+        self.check_notes(height, budget, outputs, openings, credits)
+    }
+
+    fn check_fees_with_credits(&self, budget: &BlockBudget, fees: u64, openings: &[Vec<u8>], credits: u64) -> Result<(), String> {
+        let expected = budget.miner().atomic().checked_add(fees).ok_or("miner reward overflow")?;
+        let mut paid = credits;
+        for raw in openings {
+            let o = RewardOpening::from_bytes(raw)?;
+            if o.role == RewardRole::Miner {
+                paid = paid.checked_add(o.amount).ok_or("miner reward overflow")?;
+            }
+        }
+        if paid != expected {
+            return Err(format!("miner notes and credits must add up to the share plus the block's fees: {expected} atoms, got {paid}"));
+        }
+        Ok(())
     }
 
     /// Fees go to the miner, exactly as under the dev rule.
@@ -568,6 +775,10 @@ impl RewardPolicy for EmissionIssuance {
             (RewardRole::LaunchReserve, 0) => Some(self.launch_reserve.clone()),
             _ => None,
         }
+    }
+
+    fn splits_miner_reward(&self) -> bool {
+        true
     }
 }
 
@@ -696,6 +907,42 @@ mod tests {
         // Without fees, the template is the plain share (unchanged behaviour).
         let (_, plain) = r.rewards_for_budget(7, &budget, &miner, b"tip").unwrap();
         r.check_fees(&budget, 0, &plain).unwrap();
+    }
+
+    #[test]
+    fn several_miner_notes_have_a_minimum_and_one_note_has_none() {
+        let note = |n: u16, amount| RewardOpening { role: RewardRole::Miner, capability: n.to_be_bytes().repeat(4), amount, serial: [0; 32], blinding: [0; 32] };
+        // The tail of the emission: a share below the minimum is still one note.
+        check_miner_notes(&[note(1, 5)], 5).unwrap();
+        check_miner_notes(&[], 0).unwrap();
+        assert!(check_miner_notes(&[], 1).is_err());
+        assert!(check_miner_notes(&[note(1, 4)], 5).is_err());
+        assert!(check_miner_notes(&[note(1, 5), note(2, MIN_MINER_OUTPUT_ATOMS)], 5).is_err());
+        check_miner_notes(&[note(1, MIN_MINER_OUTPUT_ATOMS), note(2, MIN_MINER_OUTPUT_ATOMS)], 5).unwrap();
+        // Fees alone make a note when the share is 0.
+        check_miner_notes(&[note(1, 3)], 0).unwrap();
+        let full: Vec<_> = (0..MAX_MINER_OUTPUTS as u16).map(|n| note(n, MIN_MINER_OUTPUT_ATOMS)).collect();
+        check_miner_notes(&full, 0).unwrap();
+        let over: Vec<_> = (0..=MAX_MINER_OUTPUTS as u16).map(|n| note(n, MIN_MINER_OUTPUT_ATOMS)).collect();
+        assert!(check_miner_notes(&over, 0).is_err());
+    }
+
+    #[test]
+    fn credit_and_claim_openings_round_trip_and_are_strict() {
+        use CompactRewardOpening as C;
+        let credit = C::Credit { handle: [7; 32], amount: 12_345 };
+        let claim = C::Claim { handle: [8; 32], amount: 99, serial: [1; 32], blinding: [2; 32] };
+        for (o, len) in [(&credit, CREDIT_OPENING_BYTES), (&claim, CLAIM_OPENING_BYTES)] {
+            let b = o.to_bytes();
+            assert_eq!(b.len(), len);
+            assert_eq!(&C::from_bytes(&b).unwrap(), o);
+            assert!(C::from_bytes(&b[..len - 1]).is_err());
+            assert!(C::from_bytes(&[b.clone(), vec![0]].concat()).is_err());
+            // Not a full opening either: an old chain refuses the bytes.
+            assert!(RewardOpening::from_bytes(&b).is_err());
+        }
+        assert_eq!(credit.to_bytes()[0], 5);
+        assert_eq!(claim.to_bytes()[0], 6);
     }
 
     #[test]

@@ -18,7 +18,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -60,7 +60,10 @@ impl Sa2Config {
             return Err(WalletError::Format(format!("sa2-prover not found: {}", self.exe.display())));
         }
         if !self.keys.join("manifest.txt").is_file() {
-            return Err(WalletError::Format(format!("no manifest.txt in the stake suite key directory {}", self.keys.display())));
+            return Err(WalletError::Format(format!(
+                "the stake key package is missing: no manifest.txt in {} (extract the whole wallet archive again, or set the stake keys in Settings)",
+                self.keys.display()
+            )));
         }
         if self.suite < 2 {
             return Err(WalletError::Format(format!("bad stake suite id {}", self.suite)));
@@ -84,7 +87,7 @@ pub struct Sa2Info {
 /// Run `sa2-prover info`; only a CPU build is accepted (a GPU build would have to zero freed
 /// device memory first, as for pa2-prover).
 pub fn prover_info(c: &Sa2Config) -> Result<Sa2Info, WalletError> {
-    let out = Command::new(&c.exe)
+    let out = crate::prover::command(&c.exe)
         .arg("info")
         .stdin(Stdio::null())
         .output()
@@ -179,11 +182,11 @@ pub fn prove_sa2(
     }
     let mut cmd = match c.nice {
         Some(n) if cfg!(unix) => {
-            let mut x = Command::new("nice");
+            let mut x = crate::prover::command("nice");
             x.arg("-n").arg(n.to_string()).arg(&c.exe);
             x
         }
-        _ => Command::new(&c.exe),
+        _ => crate::prover::command(&c.exe),
     };
     cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let started = Instant::now();

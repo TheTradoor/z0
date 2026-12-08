@@ -9,5 +9,5 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", default-features = false }
-openvm-circuit-primitives-derive = { path = "../../../vendor/openvm-circuit-primitives-derive" }
+openvm-circuit-primitives-derive = { git = "https://github.com/openvm-org/openvm.git", tag = "v2.1.0" }
 derive-new = "0.6.0"

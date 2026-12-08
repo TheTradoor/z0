@@ -11,22 +11,25 @@
 //! * Slots: checkpoint `C_s` is the block at height `s*N` (`N = checkpoint_interval`). Its id is
 //!   `H("z0.ledger.checkpoint.v1", chain, s, block_id(s*N), block_id((s-1)*N))`, the epoch
 //!   checkpoint id extended from epochs to slots, so a vote names a branch and not a height.
-//!   The activation root `C_{a/N}` (`a = activation_height`, an epoch boundary) is justified.
+//!   The activation root `C_{a/N}` (`a = activation_height`, the start of a key period) is
+//!   justified.
 //! * Key period q is heights `[q*K, (q+1)*K)`, `K = key_period_blocks` (network parameter,
 //!   default 60 = one hour; K divides the epoch and is a multiple of N). Its voter set is the
 //!   session keys of the **registrations** for q accepted on this branch, indexed in block order.
 //!   A registration is an attestation with duty `session_key_duty_id(q)` instead of the
 //!   checkpoint duty: the same stake proof (bond in the epoch's snapshot, voting-key
-//!   authorization, one vote nullifier per bond and duty), no claim paid. It is accepted in the
-//!   R periods before q (`(q-R)*K <= h < q*K`, and the epoch's attestation window
-//!   `h >= E*L + 60`, with that epoch's context), from `activation_height - R*K` on. R is
-//!   `registration_lead_periods` (default one epoch of periods, at least 1 + ceil(60/K)), so a
-//!   day of registrations can be proven ahead and released later by a light voter. A session
-//!   key that repeats an earlier
+//!   authorization, one vote nullifier per bond, epoch and duty), no claim paid. It is accepted
+//!   in the R periods before q (`(q-R)*K <= h < q*K`), in blocks of one staking epoch only: the
+//!   registration epoch `E(q) = ((q-1)*K - 60) / L`, the latest epoch with at least K
+//!   attestation heights (`h >= E*L + 60`) before q starts, with that epoch's context. One
+//!   epoch per period makes the vote nullifier unique per bond in the period, so a bond has at
+//!   most one session key and one weight there. R is `registration_lead_periods` (default one
+//!   epoch of periods, at least 1 + ceil(60/K)), so the registrations of an epoch can be proven
+//!   together and released later by a light voter. A session key that repeats an earlier
 //!   one of the same period gets no index (a copied key could otherwise reuse the owner's
 //!   signatures for a second weight). A key's weight is its public denomination.
 //! * Quorum: a link is supermajority when `den * sum D(distinct counted keys) >= num * W` (default
-//!   2/3), with W the largest `W_elig(e)` of the epochs e whose blocks may register for the
+//!   2/3), with W = `W_elig(E(q))`, the eligible weight of the registration epoch of the
 //!   link's period: the full eligible weight, never the registered weight. Being offline (no
 //!   registration, no vote) is never an offence: it only leaves weight out of the numerator.
 //! * Vote message: `m = H("z0.finality.vote.v1", chain, p, s, id_s, t, id_t)`, signed with
@@ -47,14 +50,24 @@
 //!   proof = the registration's proof, which may be empty when the registration is on this
 //!   branch): two different links of one period, signed by the registration's session key, that
 //!   form a double or surround vote. Accepted from activation until `EVIDENCE_EPOCHS` epochs after
-//!   the period's epoch. Effect in S2a: the key is ejected on this branch (its later votes are ignored,
-//!   its weight stays in the denominator). The bond is not forfeited in S2a.
+//!   the period's epoch. Effect: the key is ejected on this branch (its later votes are ignored,
+//!   its weight stays in the denominator). With `bond_forfeit` (registrations name their bond,
+//!   see [`FinalityParams::bond_forfeit`]) the bond's exit tag is also slashed: it can never
+//!   request an unbond or exit, it joins the ended set from the next epoch (no more attestations
+//!   or registrations) and its weight leaves `W_elig`; every key it registered for the offence's
+//!   period or later is ejected. Nothing else is ever punished.
+//! * A surround across key periods (the outer link of a later period, `s1 < s2 < t2 < t1`) is
+//!   signed by two session keys. Evidence for it carries both registrations and is accepted only
+//!   when both name the same bond (`bond_forfeit`). Unnamed registrations cannot be tied to one
+//!   bond, so without `bond_forfeit` such a pair is not provable; the voter's journal refuses it
+//!   across its own key changes.
 //! * State is bounded: registrations and per-key links of periods that can no longer be voted
-//!   (below `(F - V)/K - 1`, F the finalized height) are pruned at `finalize`. F is local to a
-//!   node, so validity never depends on it: a block at height h looks up registrations only of
-//!   periods at or above `(h - 1 - V)/K - 1` (`retained_period`, never pruned since F <= h - 1).
-//!   Evidence against an older registration carries the registration's proof, like one from
-//!   another branch.
+//!   (below `(F - V)/K - 1`, F the finalized height) and the tallies of links that can no longer
+//!   take votes (`t*N + V <= F`) are pruned at `finalize`. F is local to a node, so validity never
+//!   depends on it: a block at height h looks up registrations only of periods at or above
+//!   `(h - 1 - V)/K - 1` (`retained_period`, never pruned since F <= h - 1), and tallies only of
+//!   links it may vote (`t*N + V >= h > F`). Evidence against an older registration carries the
+//!   registration's proof, like one from another branch.
 //! * Messages, not signature bytes, are compared everywhere: hedged ML-DSA gives two different
 //!   signatures on one message, and they count once.
 
@@ -119,13 +132,18 @@ pub const SESSION_KEY_BYTES: usize = 2592;
 /// One batch entry: `key_index u32 | signature`.
 pub const VOTE_ENTRY_BYTES: usize = 4 + VOTE_SIGNATURE_BYTES;
 /// Raw vote bytes (kind 5 statements) per block (design section 4.1).
-pub const MAX_BLOCK_VOTE_BYTES: usize = 256 * 1024;
+pub const MAX_BLOCK_VOTE_BYTES: usize = 1024 * 1024;
 /// Vote batches per block.
 pub const MAX_BLOCK_VOTE_BATCHES: usize = 64;
 /// Vote evidence transactions per block.
 pub const MAX_BLOCK_VOTE_EVIDENCE: usize = 16;
 /// Evidence is accepted for this many epochs after the epoch of the offence's period (U = 7, D5).
 pub const EVIDENCE_EPOCHS: u64 = 7;
+// A registration for period q is accepted only while the bond's tag is not in the ended set of
+// the registration epoch E <= epoch(q), so its unbond request is mined in E or later and its exit
+// opens at E + 1 + U at the earliest. Evidence stays valid through epoch(q) + EVIDENCE_EPOCHS >=
+// E + U: an offender cannot leave before its offence can no longer be proven.
+const _: () = assert!(EVIDENCE_EPOCHS >= z0_stake::UNLOCK_LAG_EPOCHS);
 /// Largest kind 5 or kind 6 statement.
 pub const MAX_VOTE_STATEMENT_BYTES: usize = MAX_BLOCK_VOTE_BYTES;
 
@@ -133,15 +151,16 @@ pub const MAX_VOTE_STATEMENT_BYTES: usize = MAX_BLOCK_VOTE_BYTES;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FinalityParams {
     pub version: u32,
-    /// First height at which the rules apply: an epoch boundary, a multiple of the interval.
+    /// First height at which the rules apply: the start of a key period (so a multiple of the
+    /// interval) in epoch 1 or later.
     pub activation_height: u64,
     /// N: a checkpoint every N blocks.
     pub checkpoint_interval: u64,
     /// K: the lifetime of one session key, in blocks (a divisor of the epoch, a multiple of N).
     pub key_period_blocks: u64,
-    /// R: a registration for period q is accepted in the R periods before q, so a wallet that is
-    /// online once a day can pre-prove a day of registrations and hand them to a voter that only
-    /// signs. `min_registration_lead() <= R <= 1440/K + min_registration_lead()`
+    /// R: a registration for period q is accepted in the R periods before q (in blocks of its
+    /// registration epoch), so a wallet can pre-prove an epoch of registrations and hand them
+    /// to a voter that only signs. `min_registration_lead() <= R <= 1440/K + min_registration_lead()`
     /// (`default_registration_lead(K)` = max(1440/K, the minimum): 24 for K = 60).
     pub registration_lead_periods: u64,
     /// d: votes for `C_t` are valid from height `t*N + d` (d >= 1).
@@ -153,6 +172,19 @@ pub struct FinalityParams {
     pub quorum_denominator: u64,
     /// First height at which votes and evidence are refused again (rollback, design section 5.7).
     pub deactivation_height: Option<u64>,
+    /// Stake floor `num/den`: the links of a key period justify only while `W_elig` of its
+    /// registration epoch is at least this share of everything issued by the start of that
+    /// epoch. Numerator 0: no floor.
+    pub stake_floor_numerator: u64,
+    pub stake_floor_denominator: u64,
+    /// The floor also needs this many eligible bonds in the registration epoch. 0: no count.
+    pub stake_floor_bonds: u64,
+    /// Registrations name their bond (open-ended bonds only): the registration's checkpoint id
+    /// is the bond's exit tag and its ended root is [`z0_stake::pinned_ended_root`] of that tag,
+    /// so the stake proof shows which bond the session key speaks for. A proven double or
+    /// surround vote then forfeits that bond. The cost: the registrations of one bond carry the
+    /// same tag and are linkable to each other and to its unbond request and exit.
+    pub bond_forfeit: bool,
 }
 
 impl FinalityParams {
@@ -170,6 +202,10 @@ impl FinalityParams {
             quorum_numerator: 2,
             quorum_denominator: 3,
             deactivation_height: None,
+            stake_floor_numerator: 0,
+            stake_floor_denominator: 1,
+            stake_floor_bonds: 0,
+            bond_forfeit: false,
         }
     }
 
@@ -196,8 +232,8 @@ impl FinalityParams {
         if self.registration_lead_periods < min || self.registration_lead_periods > l / k + min {
             return Err(format!("finality.registration_lead_periods must be {min}..={}", l / k + min));
         }
-        if self.activation_height == 0 || self.activation_height % l != 0 || self.activation_height % n != 0 {
-            return Err(format!("finality.activation_height must be a positive epoch boundary (a multiple of {l}) and of checkpoint_interval"));
+        if self.activation_height < l || self.activation_height % k != 0 {
+            return Err(format!("finality.activation_height must be the start of a key period (a multiple of {k}) at or above {l}"));
         }
         if self.vote_delay == 0 || self.vote_delay > self.vote_window || self.vote_window > l {
             return Err(format!("finality: need 1 <= vote_delay <= vote_window <= {l}"));
@@ -208,6 +244,9 @@ impl FinalityParams {
         }
         if self.deactivation_height.is_some_and(|d| d <= self.activation_height) {
             return Err("finality.deactivation_height must be above activation_height".into());
+        }
+        if self.stake_floor_denominator == 0 || self.stake_floor_numerator > self.stake_floor_denominator {
+            return Err("finality.min_stake_share must be a fraction of at most 1".into());
         }
         Ok(())
     }
@@ -235,10 +274,13 @@ impl FinalityParams {
         self.registration_lead_periods
     }
 
-    /// The key period a registration in a block at `height` with duty `duty` is for, if any.
-    pub fn registration_period(&self, duty: &[u8; 32], height: u64) -> Option<u64> {
+    /// The key period a registration in a block at `height` with duty `duty` is for, if any, on
+    /// a chain whose staking epoch is `epoch_blocks`.
+    pub fn registration_period(&self, duty: &[u8; 32], height: u64, epoch_blocks: u64) -> Option<u64> {
+        let epoch = height.checked_div(epoch_blocks)?;
         let first = self.period_of(height) + 1;
-        (first..first + self.registration_lead()).find(|q| self.period_votes(*q) && z0_stake::session_key_duty_id(*q) == *duty)
+        (first..first + self.registration_lead())
+            .find(|q| self.period_votes(*q) && self.registration_epoch_for(*q, epoch_blocks) == Some(epoch) && z0_stake::session_key_duty_id(*q) == *duty)
     }
 
     /// Whether period q can carry votes (it ends after activation and starts before deactivation):
@@ -248,18 +290,29 @@ impl FinalityParams {
         q.saturating_add(1).saturating_mul(k) > self.activation_height && self.deactivation_height.is_none_or(|d| q.saturating_mul(k) < d)
     }
 
-    /// Epochs whose blocks may register for period q (dev epoch; see
-    /// [`Self::registration_epochs_for`]).
-    pub fn registration_epochs(&self, q: u64) -> std::ops::RangeInclusive<u64> {
-        self.registration_epochs_for(q, EPOCH_BLOCKS)
+    /// The registration epoch of period q (dev epoch; see [`Self::registration_epoch_for`]).
+    pub fn registration_epoch(&self, q: u64) -> Option<u64> {
+        self.registration_epoch_for(q, EPOCH_BLOCKS)
     }
 
-    /// Epochs (of `epoch_blocks` blocks) whose blocks may register for period q.
-    pub fn registration_epochs_for(&self, q: u64, epoch_blocks: u64) -> std::ops::RangeInclusive<u64> {
+    /// The one staking epoch (of `epoch_blocks` blocks) whose blocks register for period q: the
+    /// latest epoch with at least K attestation heights before q starts. A vote nullifier is
+    /// per bond, epoch and duty, so with one epoch per period it is one per bond in the period.
+    /// `None` for the periods of epoch 0, which has no attestations.
+    pub fn registration_epoch_for(&self, q: u64, epoch_blocks: u64) -> Option<u64> {
+        let previous = q.checked_sub(1)?.checked_mul(self.key_period_blocks)?;
+        let epoch = previous.checked_sub(ATTESTATION_START_OFFSET)?.checked_div(epoch_blocks)?;
+        (epoch > 0).then_some(epoch)
+    }
+
+    /// First and last height of the blocks that may register for period q, if any.
+    pub fn registration_heights_for(&self, q: u64, epoch_blocks: u64) -> Option<(u64, u64)> {
+        let epoch = self.registration_epoch_for(q, epoch_blocks)?;
         let k = self.key_period_blocks;
-        let lo = q.saturating_sub(self.registration_lead()).saturating_mul(k);
-        let hi = q.saturating_mul(k).saturating_sub(1);
-        (lo / epoch_blocks).max(1)..=(hi / epoch_blocks)
+        let start = epoch.checked_mul(epoch_blocks)?;
+        let first = q.saturating_sub(self.registration_lead()).checked_mul(k)?.max(start.checked_add(ATTESTATION_START_OFFSET)?);
+        let end = q.checked_mul(k)?.min(start.checked_add(epoch_blocks)?);
+        (self.period_votes(q) && first < end).then(|| (first, end - 1))
     }
 
     /// Whether blocks at `height` may carry votes and evidence.
@@ -288,6 +341,18 @@ impl FinalityParams {
             out.extend_from_slice(&v.to_be_bytes());
         }
         out.extend_from_slice(&self.deactivation_height.unwrap_or(u64::MAX).to_be_bytes());
+        // Appended only when set: parameters without a floor encode as before.
+        if self.stake_floor_numerator != 0 {
+            out.extend_from_slice(&self.stake_floor_numerator.to_be_bytes());
+            out.extend_from_slice(&self.stake_floor_denominator.to_be_bytes());
+        }
+        if self.bond_forfeit {
+            out.extend_from_slice(b"bond-forfeit");
+        }
+        if self.stake_floor_bonds != 0 {
+            out.extend_from_slice(b"floor-bonds");
+            out.extend_from_slice(&self.stake_floor_bonds.to_be_bytes());
+        }
         out
     }
 }
@@ -469,16 +534,22 @@ impl VoteBatch {
     }
 }
 
-/// A kind 6 statement: two links signed by one session key, and that key's registration.
+/// A kind 6 statement: two links signed by one session key, and that key's registration; or a
+/// surround across key periods, signed by two session keys of one bond, with both registrations.
 ///
 /// Encoding: `header_1 | signature_1 | header_2 | signature_2 | registration length u32 BE |
-/// registration (canonical AttestationStatement)`. The transaction's proof is the
-/// registration's stake proof, or empty when the registration is on the including branch.
+/// registration (canonical AttestationStatement)`, then for the second key only
+/// `registration length u32 BE | registration`. With one registration the transaction's proof
+/// is its stake proof, or empty when it is on the including branch. With two it is empty (both
+/// on the branch) or `length u32 BE | proof_1 | proof_2`, an empty part for one on the branch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoteEvidence {
     pub first: (VoteLink, Vec<u8>),
     pub second: (VoteLink, Vec<u8>),
     pub registration: Vec<u8>,
+    /// The registration of the key that signed `second`, when it is another key of the same
+    /// bond (another key period). Only registrations that name their bond can be paired.
+    pub second_registration: Option<Vec<u8>>,
 }
 
 impl VoteEvidence {
@@ -488,8 +559,10 @@ impl VoteEvidence {
             out.extend_from_slice(&link.to_bytes());
             out.extend_from_slice(sig);
         }
-        out.extend_from_slice(&(self.registration.len() as u32).to_be_bytes());
-        out.extend_from_slice(&self.registration);
+        for r in std::iter::once(&self.registration).chain(&self.second_registration) {
+            out.extend_from_slice(&(r.len() as u32).to_be_bytes());
+            out.extend_from_slice(r);
+        }
         out
     }
 
@@ -502,16 +575,45 @@ impl VoteEvidence {
             Some((VoteLink::from_bytes(&b[at..at + VOTE_HEADER_BYTES])?, b[at + VOTE_HEADER_BYTES..at + one].to_vec()))
         };
         let (first, second) = (part(0)?, part(one)?);
-        let n = u32::from_be_bytes(b[2 * one..2 * one + 4].try_into().ok()?) as usize;
-        if b.len() != 2 * one + 4 + n {
+        let mut rest = &b[2 * one..];
+        let mut regs = vec![];
+        while !rest.is_empty() && regs.len() < 2 {
+            let n = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+            regs.push(rest.get(4..4 + n)?.to_vec());
+            rest = &rest[4 + n..];
+        }
+        if !rest.is_empty() {
             return None;
         }
-        Some(Self { first, second, registration: b[2 * one + 4..].to_vec() })
+        let mut regs = regs.into_iter();
+        Some(Self { first, second, registration: regs.next()?, second_registration: regs.next() })
     }
 
     pub fn to_tx(&self, registration_proof: Vec<u8>) -> StakeTx {
         StakeTx::new(StakeKind::VoteEvidence, self.to_bytes(), registration_proof, 0)
     }
+
+    /// The proof field for evidence with two registrations.
+    pub fn pair_proof(first: &[u8], second: &[u8]) -> Vec<u8> {
+        if first.is_empty() && second.is_empty() {
+            return vec![];
+        }
+        [&(first.len() as u32).to_be_bytes()[..], first, second].concat()
+    }
+}
+
+fn split_pair_proof(p: &[u8]) -> Option<(&[u8], &[u8])> {
+    if p.is_empty() {
+        return Some((&[], &[]));
+    }
+    let n = u32::from_be_bytes(p.get(..4)?.try_into().ok()?) as usize;
+    Some((p.get(4..4 + n)?, &p[4 + n..]))
+}
+
+/// Whether two links signed by two keys of one bond in different key periods form a surround.
+/// A double vote needs one target slot, hence one period and one key.
+pub fn cross_period_surround(a: &VoteLink, b: &VoteLink) -> bool {
+    a.period != b.period && (a.surrounds(b) || b.surrounds(a))
 }
 
 /// Identity of a session public key.
@@ -567,8 +669,11 @@ pub struct Registration {
     pub height: u64,
     /// The staking epoch the registration proved eligibility for.
     pub epoch: u64,
-    /// The registration's vote nullifier (one per bond, epoch and key period).
+    /// The registration's vote nullifier (one per bond, epoch and key period; a period has one
+    /// registration epoch, so one per bond among the period's registrations).
     pub vote_nullifier: Digest64,
+    /// The bond's exit tag, when registrations name their bond (`bond_forfeit`).
+    pub bond: Option<Digest64>,
 }
 
 /// Votes counted for one link on the active branch.
@@ -714,10 +819,11 @@ impl FinalityState {
     }
 
     /// Drop registrations and per-key links of periods below `period` (they can no longer be
-    /// voted). Neither is in the digest, which covers only the periods around the tip.
-    pub(crate) fn prune_below(&mut self, period: u64) {
+    /// voted), and the tallies of links whose target slot is below `slot`.
+    pub(crate) fn prune_below(&mut self, period: u64, slot: u64) {
         self.registrations = self.registrations.split_off(&period);
         self.links.retain(|(p, _), _| *p >= period);
+        self.tallies.retain(|(_, t), _| *t >= slot);
     }
 
     /// Digest of the finality state (state digest v5).
@@ -775,6 +881,23 @@ impl crate::Ledger {
         self.finality_params.as_ref()
     }
 
+    /// Eject the session keys the bond of `secret` registered for the key period of `height`
+    /// or a later one: a bond removed from staking stops voting at once.
+    pub(crate) fn stage_eject_bond_keys(&self, height: u64, secret: &z0_stake::StakeSecret, stage: &mut StakeStage) {
+        let Some(p) = self.finality_params() else { return };
+        let chain = self.params.chain_id;
+        let current = p.period_of(height);
+        let ours = |q: u64, r: &Registration| secret.vote_nullifier(&chain, r.epoch, &session_key_duty_id(q)) == r.vote_nullifier;
+        let mut ids: Vec<Digest64> =
+            self.fin.registrations.range(current..).flat_map(|(q, list)| list.iter().filter(move |r| ours(*q, r)).map(|r| r.key_id)).collect();
+        ids.extend(stage.finality.registrations.iter().filter(|(q, r)| *q >= current && ours(*q, r)).map(|(_, r)| r.key_id));
+        for id in ids {
+            if !self.fin.ejected.contains_key(&id) && !stage.finality.ejected.contains(&id) {
+                stage.finality.ejected.push(id);
+            }
+        }
+    }
+
     /// Whether the finality rules apply to the tip (the state digest is then v5).
     pub fn finality_active(&self) -> bool {
         self.finality_params.as_ref().is_some_and(|p| self.tip_height() >= p.activation_height)
@@ -811,6 +934,11 @@ impl crate::Ledger {
         self.fin.justified.iter().map(|(s, h)| (*s, *h)).collect()
     }
 
+    /// As [`Self::justified_slots`], only the slots above `slot`.
+    pub fn justified_slots_above(&self, slot: u64) -> Vec<(u64, u64)> {
+        self.fin.justified.range(slot.saturating_add(1)..).map(|(s, h)| (*s, *h)).collect()
+    }
+
     /// The latest final checkpoint slot on the active branch.
     pub fn final_slot(&self) -> Option<u64> {
         self.fin.final_slot
@@ -839,27 +967,49 @@ impl crate::Ledger {
             .collect()
     }
 
-    /// Quorum denominator of key period `period`: the largest `W_elig(e)` of the (one or two)
-    /// epochs whose blocks may register for it. Never the registered weight.
+    /// Quorum denominator of key period `period`: `W_elig` of its registration epoch, whose
+    /// snapshot holds every voter of the period. Never the registered weight.
     pub fn vote_denominator(&self, period: u64) -> u64 {
         let Some(p) = self.finality_params.as_ref() else { return 0 };
-        p.registration_epochs_for(period, self.stake_epoch_blocks()).map(|e| self.eligible_weight(e)).max().unwrap_or(0)
+        p.registration_epoch_for(period, self.stake_epoch_blocks()).map_or(0, |e| self.eligible_weight(e))
+    }
+
+    /// Whether the stake behind key period `period` reaches the stake floor: `den * W_elig >=
+    /// num * issued`, issued through the first block of the period's registration epoch on
+    /// this branch, and at least `stake_floor_bonds` eligible bonds there. Below it votes still
+    /// count but justify nothing: a quorum of a stake that is small against the supply says
+    /// little. This is what starts checkpoints on main, not a height.
+    pub fn stake_floor_met(&self, period: u64) -> bool {
+        let Some(p) = self.finality_params.as_ref() else { return false };
+        if p.stake_floor_numerator == 0 && p.stake_floor_bonds == 0 {
+            return true;
+        }
+        let blocks = self.stake_epoch_blocks();
+        let Some(epoch) = p.registration_epoch_for(period, blocks) else { return false };
+        if self.eligible_bonds(epoch) < p.stake_floor_bonds {
+            return false;
+        }
+        if p.stake_floor_numerator == 0 {
+            return true;
+        }
+        let Some(issued) = epoch.checked_mul(blocks).and_then(|h| self.issued_at(h)) else { return false };
+        u128::from(p.stake_floor_denominator) * u128::from(self.eligible_weight(epoch)) >= u128::from(p.stake_floor_numerator) * u128::from(issued)
     }
 
     /// The key period of a registration with duty `duty` in a block at `height` (parent = tip).
     pub(crate) fn session_registration_period(&self, duty: &[u8; 32], height: u64) -> Option<u64> {
-        self.finality_params.as_ref()?.registration_period(duty, height)
+        self.finality_params.as_ref()?.registration_period(duty, height, self.stake_epoch_blocks())
     }
 
     /// The key period of a carried registration (evidence, maybe of another branch): one its
-    /// epoch's blocks could register for.
+    /// epoch registers for.
     pub(crate) fn carried_registration_period(&self, s: &AttestationStatement) -> Option<u64> {
         let p = self.finality_params.as_ref()?;
         let k = p.key_period_blocks;
         let l = self.stake_epoch_blocks();
         let first = s.epoch.checked_mul(l)? / k + 1;
         let last = (s.epoch + 1).checked_mul(l)?.checked_sub(1)? / k + p.registration_lead();
-        (first..=last).find(|q| z0_stake::session_key_duty_id(*q) == s.duty_id)
+        (first..=last).find(|q| p.registration_epoch_for(*q, l) == Some(s.epoch) && z0_stake::session_key_duty_id(*q) == s.duty_id)
     }
 
     pub(crate) fn session_nullifier_used(&self, period: u64, n: &Digest64) -> bool {
@@ -896,11 +1046,15 @@ impl crate::Ledger {
         }
     }
 
-    /// Bound the finality state after `finalize(height)`.
+    /// Bound the finality state after `finalize(height)`. A tally of `s -> t` takes votes only in
+    /// blocks up to `t*N + V`, and every block this node can still connect is above `height`,
+    /// so tallies with `t*N + V <= height` are never read or reverted again. The justified and
+    /// final slots, the link count and the ejected keys stay.
     pub(crate) fn prune_finality(&mut self, height: u64) {
-        if self.finality_params.is_some() {
+        if let Some(p) = self.finality_params {
             let below = self.prune_period(height);
-            self.fin.prune_below(below);
+            let slot = (height.saturating_sub(p.vote_window) / p.checkpoint_interval).saturating_add(1);
+            self.fin.prune_below(below, slot);
         }
     }
 
@@ -971,10 +1125,10 @@ impl crate::Ledger {
         let mut cursor = *id;
         loop {
             let Some(b) = self.blocks.get(&cursor) else { return false };
-            if self.chain.get(b.height as usize).map(|e| e.id) == Some(cursor) {
+            if self.block_at(b.height) == Some(cursor) {
                 return false;
             }
-            if b.stake.iter().any(|t| t.kind == StakeKind::VoteBatch) {
+            if b.votes {
                 return true;
             }
             cursor = b.parent;
@@ -1096,7 +1250,7 @@ impl crate::Ledger {
             entry.weight += added.weight;
             entry.count += added.count;
             fs.links.extend(new_links);
-            if !p.is_quorum(prior, total) && p.is_quorum(after, total) {
+            if !p.is_quorum(prior, total) && p.is_quorum(after, total) && self.stake_floor_met(link.period) {
                 let justified = key.1 == p.root_slot() || self.fin.justified.contains_key(&key.1) || fs.justified.contains(&key.1);
                 if !justified {
                     fs.justified.push(key.1);
@@ -1131,11 +1285,13 @@ impl crate::Ledger {
         if stage.finality.evidence > MAX_BLOCK_VOTE_EVIDENCE {
             return Err(reject(VoteReject::BlockLimit));
         }
-        let (a, b) = (&ev.first.0, &ev.second.0);
-        if offence(a, b).is_none() {
+        let (a, b) = (&ev.first, &ev.second);
+        let paired = ev.second_registration.is_some();
+        let is_offence = if paired { cross_period_surround(&a.0, &b.0) } else { offence(&a.0, &b.0).is_some() };
+        if !is_offence {
             return Err(reject(VoteReject::NotAnOffence));
         }
-        let period = a.period;
+        let (first_period, period) = (a.0.period.min(b.0.period), a.0.period.max(b.0.period));
         if period > p.period_of(height) {
             return Err(reject(VoteReject::NotAnOffence));
         }
@@ -1143,16 +1299,85 @@ impl crate::Ledger {
         if self.stake_epoch_of(height) > period_epoch.saturating_add(EVIDENCE_EPOCHS) {
             return Err(reject(VoteReject::EvidenceExpired));
         }
-        let reg = AttestationStatement::from_bytes(&ev.registration).map_err(|_| reject(VoteReject::BadRegistration))?;
-        if reg.canonical_bytes().ok().as_deref() != Some(ev.registration.as_slice()) || reg.duty_id != z0_stake::session_key_duty_id(period) {
+        let (keys, denomination) = match &ev.second_registration {
+            None => {
+                let (id, bond, d) = self.evidence_key(&p, height, &ev.registration, &tx.proof, tx.proof_suite, &[a, b])?;
+                (vec![(id, bond)], d)
+            }
+            Some(second) => {
+                let (pa, pb) = split_pair_proof(&tx.proof).ok_or(reject(VoteReject::BadEncoding))?;
+                let (ia, ba, d) = self.evidence_key(&p, height, &ev.registration, pa, tx.proof_suite, &[a])?;
+                let (ib, bb, _) = self.evidence_key(&p, height, second, pb, tx.proof_suite, &[b])?;
+                // Two keys are one voter only when both registrations name the same bond.
+                if ba.is_none() || ba != bb {
+                    return Err(reject(VoteReject::NotAnOffence));
+                }
+                (vec![(ia, ba), (ib, bb)], d)
+            }
+        };
+        let ejected = |id: &Digest64, stage: &StakeStage| self.fin.ejected.contains_key(id) || stage.finality.ejected.contains(id);
+        if keys.iter().all(|(id, _)| ejected(id, stage)) {
+            return Err(reject(VoteReject::AlreadyEjected));
+        }
+        let bond = keys[0].1;
+        let mut ids: Vec<Digest64> = keys.iter().map(|(id, _)| *id).collect();
+        if let Some(tag) = bond {
+            ids.extend(self.bond_keys_from(&tag, first_period, stage));
+        }
+        for id in ids {
+            if !ejected(&id, stage) {
+                stage.finality.ejected.push(id);
+            }
+        }
+        let forfeited = match bond {
+            Some(tag) => self.stage_forfeit(height, &tag, denomination, period_epoch, stage),
+            None => false,
+        };
+        Ok(StakeSummary {
+            kind: tx.kind,
+            nullifiers: vec![],
+            vote_nullifier: Some(keys[0].0),
+            exit_tag: bond.filter(|_| forfeited),
+            bond_commitment: None,
+            epoch: Some(period),
+            denomination,
+            claim_amount: 0,
+            fee: 0,
+        })
+    }
+
+    /// Check one registration of vote evidence and the links its key signed: returns the key
+    /// id, the bond it names (with `bond_forfeit`) and its denomination.
+    fn evidence_key(
+        &self,
+        p: &FinalityParams,
+        height: u64,
+        bytes: &[u8],
+        proof: &[u8],
+        suite: u16,
+        signed: &[&(VoteLink, Vec<u8>)],
+    ) -> Result<(Digest64, Option<Digest64>, u64), StakeReject> {
+        let period = signed[0].0.period;
+        let reg = AttestationStatement::from_bytes(bytes).map_err(|_| reject(VoteReject::BadRegistration))?;
+        if reg.canonical_bytes().ok().as_deref() != Some(bytes) || reg.duty_id != z0_stake::session_key_duty_id(period) {
             return Err(reject(VoteReject::BadRegistration));
         }
         let pk = &reg.session_public_key;
         let chain = self.params.chain_id;
-        if !verify_vote(pk, &chain, a, &ev.first.1) || !verify_vote(pk, &chain, b, &ev.second.1) {
+        if !signed.iter().all(|(link, sig)| verify_vote(pk, &chain, link, sig)) {
             return Err(reject(VoteReject::BadSignature));
         }
         let id = key_id(pk);
+        // With bond_forfeit the registration names its bond: the checkpoint id is the bond's
+        // exit tag, pinned by the ended root the proof was made against.
+        let bond = if p.bond_forfeit {
+            if reg.ended_root.is_none() || reg.ended_root != z0_stake::pinned_ended_root(&chain, &reg.checkpoint_id) {
+                return Err(reject(VoteReject::BadRegistration));
+            }
+            Some(reg.checkpoint_id)
+        } else {
+            None
+        };
         // The registration is this branch's own (the same attestation), or its proof verifies
         // against the context its public fields describe (another branch, like kind 4). A
         // period below `retained_period` may already be pruned on some nodes, so it always needs
@@ -1162,28 +1387,28 @@ impl crate::Ledger {
                 .fin
                 .registrations
                 .get(&period)
-                .is_some_and(|list| list.iter().any(|r| r.key_id == id && r.vote_nullifier == reg.vote_nullifier));
-        if !on_branch || !tx.proof.is_empty() {
-            if tx.proof.is_empty() {
+                .is_some_and(|list| list.iter().any(|r| r.key_id == id && r.vote_nullifier == reg.vote_nullifier && r.bond == bond));
+        if !on_branch || !proof.is_empty() {
+            if proof.is_empty() {
                 return Err(reject(VoteReject::BadRegistration));
             }
             // the carried registration proof is of the evidence transaction's stake suite
-            self.verify_carried_attestation_suite(&ev.registration, &tx.proof, &reg, tx.proof_suite, height)?;
+            self.verify_carried_attestation_suite(bytes, proof, &reg, suite, height)?;
         }
-        if self.fin.ejected.contains_key(&id) || stage.finality.ejected.contains(&id) {
-            return Err(reject(VoteReject::AlreadyEjected));
-        }
-        stage.finality.ejected.push(id);
-        Ok(StakeSummary {
-            kind: tx.kind,
-            nullifiers: vec![],
-            vote_nullifier: Some(id),
-            exit_tag: None,
-            bond_commitment: None,
-            epoch: Some(period),
-            denomination: reg.denomination.atomic(),
-            claim_amount: 0,
-            fee: 0,
-        })
+        Ok((id, bond, reg.denomination.atomic()))
+    }
+
+    /// Session keys the bond with exit tag `tag` registered on this branch (or earlier in the
+    /// block) for period `from` or later.
+    fn bond_keys_from(&self, tag: &Digest64, from: u64, stage: &StakeStage) -> Vec<Digest64> {
+        let ours = |r: &Registration| r.bond.as_ref() == Some(tag);
+        let mut ids: Vec<Digest64> = self.fin.registrations.range(from..).flat_map(|(_, list)| list).filter(|r| ours(r)).map(|r| r.key_id).collect();
+        ids.extend(stage.finality.registrations.iter().filter(|(q, r)| *q >= from && ours(r)).map(|(_, r)| r.key_id));
+        ids
     }
 }
+crate::snap_struct!(FinalityState { registrations, justified, final_slot, tallies, links, link_count, ejected });
+crate::snap_struct!(FinalityUndo { registrations, justified, final_slot, tallies, links, ejected });
+crate::snap_struct!(Registration { key_id, public_key, denomination, height, epoch, vote_nullifier, bond });
+crate::snap_struct!(LinkTally { weight, count });
+

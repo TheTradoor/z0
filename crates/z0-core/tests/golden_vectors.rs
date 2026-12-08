@@ -4,8 +4,8 @@ use z0_core::{
     reward_block_index, scheduled_subsidy, Amount, SupplyState, PERIOD_SUBSIDIES_ATOMIC,
 };
 
-const GOLDEN: &str = include_str!("../../../testdata/emission/golden_vectors.csv");
-const SCHEDULE: &str = include_str!("../../../testdata/emission/schedule.csv");
+const GOLDEN: &str = include_str!("../../../research/emission/golden_vectors.csv");
+const SCHEDULE: &str = include_str!("../../../research/emission/schedule.csv");
 
 #[test]
 fn independent_schedule_matches_every_frozen_entry_and_height() {

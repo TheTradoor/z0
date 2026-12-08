@@ -2,7 +2,7 @@
 //!
 //! * The genesis premine and the first blocks are real blocks: the ledger's cumulative issuance
 //!   plus the reserved staking budget equals the reference model's `total_through` at every
-//!   height (`testdata/emission/golden_vectors_v2.csv`).
+//!   height (`research/emission/golden_vectors_v2.csv`).
 //! * Every golden vector height: the ledger's epoch-model budget at that height (restored as if
 //!   every earlier staking budget had been claimed, as in `z0-core/tests/emission_v2.rs`) yields
 //!   template notes with exactly the vector's miner, development and founder amounts, which the
@@ -18,7 +18,7 @@ use z0_ledger::stake::{StakeKind, StakeTx};
 use z0_ledger::{BlockBody, ChainParams, Ledger, LedgerError, PaymentProofVerifier, RewardPolicy, StakeReject, DEFAULT_STAKE_PROOF_SUITE};
 use z0_relation::{Digest64, TransportContext, NullifierSecret, RecipientCapability};
 
-const V2: &str = include_str!("../../../testdata/emission/golden_vectors_v2.csv");
+const V2: &str = include_str!("../../../research/emission/golden_vectors_v2.csv");
 const CHAIN: [u8; 32] = *b"z0-dev-test\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 const HEADER: [u8; 64] = [0x5A; 64];
 
@@ -253,7 +253,7 @@ fn stake_transactions_need_a_verifier_for_the_profiles_relation_parameters() {
     let c = caps();
     let tx = StakeTx { kind: StakeKind::Attestation, statement: vec![], proof: vec![], reference_height: 0, proof_suite: DEFAULT_STAKE_PROOF_SUITE };
     let main = StakeParams::from_emission(EmissionParams::main());
-    assert_eq!((main.epoch_blocks, main.reward_maturity_blocks), (2880, 20_160));
+    assert_eq!((main.epoch_blocks, main.reward_maturity_blocks), (2880, if z0_ledger::z0_core::ONE_DAY { 2880 } else { 20_160 }));
     let cases: [(&'static EmissionParams, Box<dyn StakeProofVerifier>, bool); 2] = [
         (EmissionParams::main(), Box::new(NativeStakeVerifier), true),
         (EmissionParams::main(), Box::new(NativeStakeVerifierFor(main)), false),

@@ -15,7 +15,6 @@ use crate::{
     attest::AttestationVerifier,
     create::{CreateVerifier, KeyMode},
     exit::ExitVerifier,
-    prove::decode_proof,
     unbond::UnbondVerifier,
 };
 
@@ -50,9 +49,7 @@ impl StakeVerifier {
     }
 
     pub fn verify_attestation(&self, statement: &[u8], proof: &[u8], context: &TransportAttestationContext) -> Result<(), String> {
-        let v = self.attestation.as_ref().ok_or("no attestation key pinned")?;
-        let p = decode_proof(proof)?;
-        v.verify(&p, statement, context).map_err(|e| format!("attestation proof refused: {e:?}"))
+        self.verify_attestation_for_duty(statement, proof, context, &z0_stake::checkpoint_duty_id())
     }
 
     /// An attestation for the duty the ledger expects: a finality session-key registration
@@ -66,26 +63,22 @@ impl StakeVerifier {
         duty: &[u8; 32],
     ) -> Result<(), String> {
         let v = self.attestation.as_ref().ok_or("no attestation key pinned")?;
-        let p = decode_proof(proof)?;
-        v.verify_for_duty(&p, statement, context, duty).map_err(|e| format!("attestation proof refused: {e:?}"))
+        v.verify_bytes_for_duty(proof, statement, context, duty).map_err(|e| format!("attestation proof refused: {e:?}"))
     }
 
     pub fn verify_bond_exit(&self, statement: &[u8], proof: &[u8], context: &TransportBondExitContext) -> Result<(), String> {
         let v = self.exit.as_ref().ok_or("no bond exit key pinned")?;
-        let p = decode_proof(proof)?;
-        v.verify(&p, statement, context).map_err(|e| format!("bond exit proof refused: {e:?}"))
+        v.verify_bytes(proof, statement, context).map_err(|e| format!("bond exit proof refused: {e:?}"))
     }
 
     pub fn verify_unbond(&self, statement: &[u8], proof: &[u8], context: &TransportUnbondContext) -> Result<(), String> {
         let v = self.unbond.as_ref().ok_or("no unbond request key pinned")?;
-        let p = decode_proof(proof)?;
-        v.verify(&p, statement, context).map_err(|e| format!("unbond request proof refused: {e:?}"))
+        v.verify_bytes(proof, statement, context).map_err(|e| format!("unbond request proof refused: {e:?}"))
     }
 
     pub fn verify_bond_create(&self, statement: &[u8], proof: &[u8], context: &TransportBondCreateContext) -> Result<(), String> {
         let n = z0_stake::BondCreateStatement::from_bytes(statement).map_err(|e| format!("statement: {e:?}"))?.input_nullifiers.len();
         let v = self.create.iter().find(|v| v.ids.n_in == n).ok_or_else(|| format!("no bond creation key pinned for {n} inputs"))?;
-        let p = decode_proof(proof)?;
-        v.verify(&p, statement, context).map_err(|e| format!("bond creation proof refused: {e:?}"))
+        v.verify_bytes(proof, statement, context).map_err(|e| format!("bond creation proof refused: {e:?}"))
     }
 }

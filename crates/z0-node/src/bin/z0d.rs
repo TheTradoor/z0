@@ -3,16 +3,27 @@
 //!            [--public-rpc-trust-proxy] [--public-rpc-max-request-mib N] [--public-rpc-rate R]]
 //!            [--max-inbound N] [--min-relay-fee ATOMS_PER_MIB]
 //!            [data_dir] [rpc_addr] [p2p_listen_addr] [peer ...]
+//!        z0d status [--network main|test|dev] [--json] [data_dir] [rpc_addr]
 //!        z0d genesis --network main|test --premine X --founder1 X --founder2 X --development X
 //!            --pa2-keys DIR --sa2-keys DIR --anchoring FILE [--genesis-time UNIX]
 //!            --governance-key KEY [--governance-threshold N]
 //!            --aux-treasury HEX_SCRIPT|ltc:ADDR|doge:ADDR|dgb:ADDR|xec:ADDR
-//!            --initial-hashrate sha256d=H/s --initial-hashrate scrypt=H/s
-//!            --initial-hashrate qpow=H/s [--data-dir DIR] [--print]
+//!            [--initial-hashrate sha256d=H/s] [--initial-hashrate scrypt=H/s]
+//!            [--initial-hashrate qpow=H/s] [--data-dir DIR] [--print]
 //!        z0d genesis --network dev --premine X [--name z0-dev...] [--dev-option a,b] [...]
+//!        z0d version | capabilities
+//!        z0d verify-proof payment|stake --bundle DIR --input FILE --proof FILE [--duty HEX]
+//! `z0d status` asks the running node why its tip is not moving and prints one screen (exit
+//! code 2 when no lane produces blocks). docs/deployment.md "When the tip does not move".
 //! `X` is a z0 address or a hex capability made for that network. Networks with mainnet rules
 //! have note version 3, so `X` is a version 3 capability (`z0-wallet create --note-version 3`),
 //! and the key directories are the note version 3 packages.
+//!
+//! `version` prints the build; `capabilities` prints one JSON object with the build's features
+//! and the suite pins of main. `verify-proof` checks one proof offline under those pins: `DIR`
+//! holds `payment-suites/pa2-main` and `stake-suites/sa2-main`, `--input` is the prover input the
+//! proof was made from. Exit status 0 only for a valid proof. Release packaging runs it
+//! (`z0_node::selfcheck`).
 //!
 //! Networks (`z0_node::profile`):
 //! * `main` (the default, `z0-main`) and `test` (`z0-test`) run from `<data_dir>/genesis.json`.
@@ -28,6 +39,7 @@
 //! `--proxy` sends every outbound peer connection through a SOCKS5 proxy (e.g. Tor's
 //! 127.0.0.1:9050; `.onion` peers then work). `<data_dir>/z0d.json` may add peers, pins, the
 //! proxy and Dandelion parameters (`z0_node::config`).
+//! The RPC method `stop` ends z0d cleanly (the desktop wallet stops its built-in node this way).
 //! The RPC token is created in `<data_dir>/rpc-token` on first start (like bitcoind's cookie);
 //! the P2P identity (ML-DSA-87) in `<data_dir>/p2p-identity` (mode 0600). Its fingerprint is
 //! printed at start: give it to operators who want to pin this node.
@@ -41,9 +53,9 @@
 //! fee admitted, in atoms per MiB of statement and proof (default 0, the wallet's default
 //! `zero` fee tier).
 //! Proofs: main and test verify payments with the PA2 suite and stake transactions with the
-//! SA2 suite in their zero-knowledge form (build with `--features pqzk`; the key directories are
-//! named in genesis.json and pinned by their manifest digests). Native staking
-//! (`dev-stake-native`) is dev tooling and is refused on main and test.
+//! SA2 suite (build with `--features payment-air,stake-air`; the key directories are named in
+//! genesis.json and pinned by their manifest digests). Native staking (`dev-stake-native`) is
+//! dev tooling and is refused on main and test.
 //! Privacy: docs/privacy.md.
 
 use std::path::PathBuf;
@@ -131,7 +143,94 @@ fn genesis(raw: Vec<String>) -> ! {
     std::process::exit(0);
 }
 
+/// `z0d status [--network main|test|dev] [data_dir] [rpc_addr]`: ask the running node why its
+/// tip is not moving and print the answer (docs/deployment.md). Changes nothing.
+fn status(raw: Vec<String>) -> ! {
+    let mut network = Profile::Main;
+    let mut json = false;
+    let mut args: Vec<String> = Vec::new();
+    let mut it = raw.into_iter();
+    while let Some(a) = it.next() {
+        if a == "--network" || a.starts_with("--network=") {
+            let v = a.strip_prefix("--network=").map(str::to_string).unwrap_or_else(|| it.next().unwrap_or_else(|| fail("--network needs main|test|dev".into())));
+            network = Profile::parse(&v).unwrap_or_else(|e| fail(e));
+        } else if a == "--json" {
+            json = true;
+        } else {
+            args.push(a);
+        }
+    }
+    let dir = PathBuf::from(args.first().map(String::as_str).unwrap_or("z0-data"));
+    let rpc_addr = args.get(1).cloned().unwrap_or_else(|| format!("127.0.0.1:{}", network.default_ports().0));
+    let token_path = dir.join("rpc-token");
+    let token = std::fs::read_to_string(&token_path).unwrap_or_else(|e| fail(format!("status: {}: {e}", token_path.display())));
+    let report = z0_node::stall::ask(&rpc_addr, token.trim(), "getstallreport").unwrap_or_else(|e| fail(format!("status: {e} (is z0d running?)")));
+    if json {
+        let mut report = report.clone();
+        report["build"] = serde_json::json!(z0_node::rpc::version());
+        println!("{}", serde_json::to_string_pretty(&report).expect("report"));
+    } else {
+        if z0_ledger::z0_core::ONE_DAY {
+            println!("build: one-day (main with a reward maturity of 2,880 blocks)");
+        }
+        print!("{}", z0_node::stall::render(&report));
+    }
+    std::process::exit(if report["stalled"] == serde_json::json!(true) { 2 } else { 0 });
+}
+
+/// `z0d verify-proof payment|stake --bundle DIR --input FILE --proof FILE [--duty HEX]`.
+fn verify_proof(raw: Vec<String>) -> ! {
+    let mut it = raw.into_iter();
+    let kind = it.next().unwrap_or_default();
+    let (mut bundle, mut input, mut proof, mut duty) = (None, None, None, None);
+    while let Some(k) = it.next() {
+        let v = it.next().unwrap_or_else(|| fail(format!("verify-proof: {k} needs a value")));
+        match k.as_str() {
+            "--bundle" => bundle = Some(PathBuf::from(v)),
+            "--input" => input = Some(v),
+            "--proof" => proof = Some(v),
+            "--duty" => {
+                let d: Option<[u8; 32]> = hex::decode(v.trim()).ok().and_then(|b| b.try_into().ok());
+                duty = Some(d.unwrap_or_else(|| fail("verify-proof: --duty is 64 hex characters".into())));
+            }
+            _ => fail(format!("verify-proof: unknown argument {k}")),
+        }
+    }
+    let (Some(bundle), Some(input), Some(proof)) = (bundle, input, proof) else {
+        fail("verify-proof: needs --bundle, --input and --proof".into());
+    };
+    let read = |p: &str| std::fs::read(p).unwrap_or_else(|e| fail(format!("verify-proof: {p}: {e}")));
+    let (input, proof) = (read(&input), read(&proof));
+    let result = match kind.as_str() {
+        "payment" => z0_node::selfcheck::verify_payment(&bundle, &input, &proof),
+        "stake" => z0_node::selfcheck::verify_stake(&bundle, &input, &proof, duty),
+        _ => fail("verify-proof: the first argument is payment or stake".into()),
+    };
+    match result {
+        Ok(what) => {
+            println!("verified: {kind} proof ({what}, {} bytes)", proof.len());
+            std::process::exit(0);
+        }
+        Err(e) => fail(format!("verify-proof: {kind} proof refused: {e}")),
+    }
+}
+
+/// Blocks and proofs are allocated and freed tens of MiB at a time. glibc would raise its mmap
+/// threshold to their size and keep what they freed in the heap: hundreds of MiB after a sync.
+/// A fixed 1 MiB threshold gives it back. `MALLOC_MMAP_THRESHOLD_` in the environment wins.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn return_freed_memory() {
+    if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
+        // SAFETY: only sets an allocator parameter, before any other thread exists.
+        unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20) };
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn return_freed_memory() {}
+
 fn main() {
+    return_freed_memory();
     let mut proxy_arg: Option<String> = None;
     let mut network: Option<Profile> = None;
     let mut public = PublicArgs::default();
@@ -142,6 +241,19 @@ fn main() {
     let first = raw.next();
     if first.as_deref() == Some("genesis") {
         genesis(raw.collect());
+    }
+    match first.as_deref() {
+        Some("status") => status(raw.collect()),
+        Some("version" | "--version") => {
+            println!("z0d {}", rpc::version());
+            return;
+        }
+        Some("capabilities" | "--capabilities") => {
+            println!("{}", z0_node::selfcheck::capabilities());
+            return;
+        }
+        Some("verify-proof") => verify_proof(raw.collect()),
+        _ => {}
     }
     let mut raw = first.into_iter().chain(raw);
     while let Some(a) = raw.next() {
@@ -229,38 +341,22 @@ fn main() {
     let payment_suites: Vec<String> = node.params().payment_suites.iter().map(|s| format!("{} (suite {}, {})", s.name, s.suite, s.params_id)).collect();
     eprintln!(
         "z0d: private payments {}",
-        match (payment_suites.is_empty(), node.payments_enabled()) {
-            (false, _) => format!("verified by {}", payment_suites.join(", ")),
-            (true, true) => "verified by the OpenVM verifier (dev tooling; pins from network.json, docs/payments.md)".to_string(),
-            (true, false) => "refused (no verifier configured)".to_string(),
-        }
+        if payment_suites.is_empty() { "refused (no verifier configured)".to_string() } else { format!("verified by {}", payment_suites.join(", ")) }
     );
     let stake_suites: Vec<String> = node.params().stake_suites.iter().map(|s| format!("{} (suite {}, {})", s.name, s.suite, s.params_id)).collect();
     eprintln!(
         "z0d: stake transactions {}",
         match (stake_suites.is_empty(), node.stake_verifier_name()) {
             (false, _) => format!("verified by {}", stake_suites.join(", ")),
-            (true, "openvm") => "verified by the OpenVM bond and stake guests (dev tooling; pins from network.json staking_proofs)".to_string(),
             (true, "dev-native") => "ENABLED (DEV-NATIVE: stakers' witnesses are revealed, NOT private)".to_string(),
             _ => "refused (no stake verifier configured)".to_string(),
         }
     );
-    if !payment_suites.is_empty() || !stake_suites.is_empty() || node.payments_enabled() || node.stake_verifier_name() == "openvm" {
+    if !payment_suites.is_empty() || !stake_suites.is_empty() {
         eprintln!("z0d: notice: {}", z0_node::profile::rules::PROOF_NOTICE);
     }
     let token_path = dir.join("rpc-token");
-    if !token_path.exists() {
-        let mut t = [0u8; 24];
-        // Operating-system entropy on every platform (no /dev/urandom on Windows).
-        getrandom::fill(&mut t).unwrap_or_else(|_| fail("operating system entropy unavailable for rpc-token".into()));
-        std::fs::write(&token_path, hex::encode(t)).expect("write rpc-token");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
-        }
-    }
-    let token = std::fs::read_to_string(&token_path).expect("read rpc-token").trim().to_string();
+    let token = rpc::load_or_create_token(&token_path).unwrap_or_else(|e| fail(format!("rpc-token: {e}")));
     let identity_path = dir.join("p2p-identity");
     let identity = Identity::load_or_create(&identity_path).unwrap_or_else(|e| fail(format!("{}: {e}", identity_path.display())));
     eprintln!("z0d: P2P identity {} ({})", hex::encode(identity.fingerprint()), identity_path.display());

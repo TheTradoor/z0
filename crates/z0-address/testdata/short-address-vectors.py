@@ -101,7 +101,7 @@ def main():
     outside = good[:30] + "b" + good[31:]
     padded_values = convertbits(b"\x10" + h, 8, 5)
     padded_values[-1] |= 1
-    wrong_network = lambda hrp: f'WrongNetwork {{ found: "a {KIND[hrp]} address, {hrp}1\u2026" }}'
+    wrong_network = lambda hrp: f'WrongNetwork {{ found: "a {KIND[hrp]} address, {hrp}1…" }}'
     invalid = [
         ("one character changed", "z0", changed, "BadChecksum"),
         ("last character missing", "z0", good[:-1], "BadChecksum"),

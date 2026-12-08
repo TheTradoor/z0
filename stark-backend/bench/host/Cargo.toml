@@ -1,0 +1,34 @@
+[package]
+name = "zkb-bench-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+members = []
+
+[dependencies]
+openvm-sdk = { path = "../.openvm-copy/crates/sdk", default-features = false, features = ["parallel"] }
+openvm-sdk-config = { path = "../.openvm-copy/crates/sdk-config" }
+openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", default-features = false }
+toml = "0.8"
+bitcode = { version = "0.6.7", features = ["serde"] }
+eyre = "0.6"
+serde_json = "1"
+
+[features]
+# Turns on salted (hiding) Merkle leaves in the forked backend.
+hiding = ["openvm-stark-sdk/hiding-merkle"]
+
+# Every stark-backend crate resolves to the local fork (with or without `hiding`).
+[patch."https://github.com/openvm-org/stark-backend.git"]
+openvm-stark-backend = { path = "../../crates/stark-backend" }
+openvm-stark-sdk = { path = "../../crates/stark-sdk" }
+openvm-cpu-backend = { path = "../../crates/cpu-backend" }
+openvm-codec-derive = { path = "../../crates/stark-backend/codec-derive" }
+openvm-cuda-backend = { path = "../../crates/cuda-backend" }
+openvm-cuda-builder = { path = "../../crates/cuda-builder" }
+openvm-cuda-common = { path = "../../crates/cuda-common" }
+
+[profile.release]
+debug = false

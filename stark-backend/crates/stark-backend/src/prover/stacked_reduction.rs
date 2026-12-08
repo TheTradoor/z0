@@ -37,7 +37,7 @@ pub trait StackedReductionProver<'a, PB: ProverBackend, PD> {
     fn new(
         device: &'a PD,
         stacked_per_commit: Vec<&'a PB::PcsData>,
-        need_rot_per_commit: Vec<Vec<bool>>,
+        need_rot_per_commit: Vec<Vec<Vec<bool>>>,
         r: &[PB::Challenge],
         lambda: PB::Challenge,
     ) -> Self;
@@ -68,7 +68,7 @@ pub fn prove_stacked_opening_reduction<'a, SC, PB, PD, TS, SRP>(
     transcript: &mut TS,
     n_stack: usize,
     stacked_per_commit: Vec<&'a PB::PcsData>,
-    need_rot_per_commit: Vec<Vec<bool>>,
+    need_rot_per_commit: Vec<Vec<Vec<bool>>>,
     r: &[PB::Challenge],
 ) -> (StackingProof<SC>, Vec<PB::Challenge>)
 where
@@ -95,7 +95,7 @@ pub fn prove_stacked_opening_reduction_with<'a, SC, PB, PD, TS, SRP>(
     transcript: &mut TS,
     n_stack: usize,
     stacked_per_commit: Vec<&'a PB::PcsData>,
-    need_rot_per_commit: Vec<Vec<bool>>,
+    need_rot_per_commit: Vec<Vec<Vec<bool>>>,
     r: &[PB::Challenge],
     mut zk: Option<&mut crate::prover::ZkP<'_, SC>>,
 ) -> (StackingProof<SC>, Vec<PB::Challenge>)
@@ -227,7 +227,7 @@ where
     fn new(
         device: &ReferenceDevice<SC>,
         stacked_per_commit: Vec<&'a StackedPcsData<SC::F, SC::Digest>>,
-        need_rot_per_commit: Vec<Vec<bool>>,
+        need_rot_per_commit: Vec<Vec<Vec<bool>>>,
         r: &[SC::EF],
         lambda: SC::EF,
     ) -> Self {
@@ -239,10 +239,10 @@ where
         for (com_idx, d) in stacked_per_commit.iter().enumerate() {
             let need_rot_for_commit = &need_rot_per_commit[com_idx];
             debug_assert_eq!(need_rot_for_commit.len(), d.layout.mat_starts.len());
-            for &(mat_idx, _col_idx, slice) in &d.layout.sorted_cols {
+            for &(mat_idx, col_idx, slice) in &d.layout.sorted_cols {
                 let lambda_eq_idx = lambda_idx;
                 lambda_idx += 1;
-                let lambda_rot_idx = if need_rot_for_commit[mat_idx] {
+                let lambda_rot_idx = if need_rot_for_commit[mat_idx][col_idx] {
                     Some(lambda_idx)
                 } else {
                     None

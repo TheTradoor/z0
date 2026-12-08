@@ -1,15 +1,17 @@
-//! The mainnet suite packages (PA2-MAIN and SA2-MAIN): the pins written in `profile::rules` are
-//! the packages' own, main and test take them (`z0d genesis` and every start), and z0d loads
-//! both on a dev network with mainnet rules (the payment maturity check and the stake
-//! relation-parameter check accept them; the payment keys of dev rules are refused). Both are
-//! the note version 3 packages; the note version 2 ones are refused.
+//! The suite packages of main (PA2-MAIN and SA2-MAIN) and test (PA2-TEST and SA2-TEST): the
+//! pins written in `profile::rules` are the packages' own, each profile takes its own
+//! (`z0d genesis` and every start) and refuses the other's, and z0d loads the main ones on a dev
+//! network with mainnet rules (the payment maturity check and the stake relation-parameter
+//! check accept them; the payment keys of dev rules are refused). All are note version 3
+//! packages; the note version 2 ones are refused.
 //!
 //! Needs z0d's `pqzk` feature (the packages are kinds `pa2-d2-pqzk` / `sa2-pqzk`) and the key
-//! packages in `$Z0_SUITE_PACKAGES/{pa2-main-note3,sa2-main-note3,pa2-main,sa2-main,pa2-v1}`
-//! (default `suites` next to the project checkout): `pa2-main` and `sa2-main` are note version 2 packages
-//! (only their manifests are read), `pa2-v1` a payment package of dev maturity (10,080) of the
-//! same kind:
+//! packages in `$Z0_SUITE_PACKAGES/{pa2-main-note3,sa2-main-note3,pa2-test,sa2-test,pa2-main,
+//! sa2-main,pa2-v1}` (default `suites` next to the project checkout): `pa2-main` and `sa2-main`
+//! are note version 2 packages (only their manifests are read), `pa2-v1` a payment package of
+//! dev maturity (10,080) of the same kind:
 //!   cargo test -p z0-node --features pqzk --test main_suites -- --ignored
+//! With `one-day` main takes the test packages and refuses the 20,160 ones.
 
 use std::path::PathBuf;
 
@@ -88,41 +90,85 @@ fn main_options(profile: Profile, pa2: &str, sa2: &str) -> GenesisOptions {
     }
 }
 
+const ONE_DAY: bool = z0_ledger::z0_core::ONE_DAY;
+
+/// The package names of a profile.
+fn names(p: Profile) -> (&'static str, &'static str) {
+    if p == Profile::Test || ONE_DAY {
+        ("pa2-test", "sa2-test")
+    } else {
+        ("pa2-main-note3", "sa2-main-note3")
+    }
+}
+
+/// The package directories of a profile.
+fn packages(p: Profile) -> (String, String) {
+    let (pa, sa) = names(p);
+    (keys(pa), keys(sa))
+}
+
 #[test]
 #[ignore]
-fn main_and_test_take_pa2_main_and_sa2_main() {
-    let (pa2, sa2) = (keys("pa2-main-note3"), keys("sa2-main-note3"));
+fn main_and_test_take_their_own_packages() {
     let (pay, stake) = profile::main_suites(Profile::Main).unwrap();
     assert_eq!((pay.manifest_sha3_512.as_str(), stake.manifest_sha3_512.as_str()), (rules::PA2_MAIN.manifest_sha3_512, rules::SA2_MAIN.manifest_sha3_512));
-    assert_eq!(profile::main_suites(Profile::Test).unwrap(), (pay, stake));
+    let (tpay, tstake) = profile::main_suites(Profile::Test).unwrap();
+    assert_eq!((tpay.manifest_sha3_512.as_str(), tstake.manifest_sha3_512.as_str()), (rules::PA2_TEST.manifest_sha3_512, rules::SA2_TEST.manifest_sha3_512));
+    assert_eq!((tpay.name.as_str(), tstake.name.as_str(), tpay.kind.as_str(), tstake.kind.as_str()), ("PA2-TEST", "SA2-TEST", pay.kind.as_str(), stake.kind.as_str()));
+    assert_eq!(tpay.manifest_sha3_512 == pay.manifest_sha3_512, ONE_DAY);
+    assert_eq!(tstake.manifest_sha3_512 == stake.manifest_sha3_512, ONE_DAY);
     assert!(profile::main_suites(Profile::Dev).is_none());
-    for p in [Profile::Main, Profile::Test] {
+    for (p, other) in [(Profile::Main, Profile::Test), (Profile::Test, Profile::Main)] {
+        let (pa2, sa2) = packages(p);
+        let (want_pay, want_stake) = profile::suite_packages(p).unwrap();
         let params = profile::genesis_params(p, &main_options(p, &pa2, &sa2)).unwrap();
-        assert_eq!(params.payment_suites[0].manifest_sha3_512, rules::PA2_MAIN.manifest_sha3_512, "the package is the one this build pins");
-        assert_eq!(params.stake_suites[0].manifest_sha3_512, rules::SA2_MAIN.manifest_sha3_512);
-        assert_eq!((params.payment_suites[0].name.as_str(), params.stake_suites[0].name.as_str()), ("PA2-MAIN", "SA2-MAIN"));
+        assert_eq!(params.payment_suites[0].manifest_sha3_512, want_pay.manifest_sha3_512, "the package is the one this build pins");
+        assert_eq!(params.stake_suites[0].manifest_sha3_512, want_stake.manifest_sha3_512);
+        assert_eq!((params.payment_suites[0].name.as_str(), params.stake_suites[0].name.as_str()), (want_pay.name, want_stake.name));
         profile::check_packages(&params).unwrap();
         assert_eq!(params.note_version, Some(3));
+        let maturity = if p == Profile::Main && !ONE_DAY { 20_160 } else { 2_880 };
+        assert_eq!(params.reward_accounts.unwrap().maturity_blocks, maturity);
+        // The other maturity's packages are refused (reward maturity and relation parameters).
+        let (opa2, osa2) = if ONE_DAY { (keys("pa2-main-note3"), keys("sa2-main-note3")) } else { packages(other) };
+        assert!(profile::genesis_params(p, &main_options(p, &opa2, &sa2)).unwrap_err().contains("maturity"));
+        assert!(profile::genesis_params(p, &main_options(p, &pa2, &osa2)).unwrap_err().contains("maturity"));
         // The note version 2 packages are refused by the genesis tool.
-        let mut o = main_options(p, &keys("pa2-main"), &sa2);
-        assert!(profile::genesis_params(p, &o).unwrap_err().contains("note version 2"));
-        o.pa2_keys = Some(pa2.clone());
-        o.sa2_keys = Some(keys("sa2-main"));
-        assert!(profile::genesis_params(p, &o).unwrap_err().contains("note version 2"));
+        if p == Profile::Main && !ONE_DAY {
+            let mut o = main_options(p, &keys("pa2-main"), &sa2);
+            assert!(profile::genesis_params(p, &o).unwrap_err().contains("note version 2"));
+            o.pa2_keys = Some(pa2.clone());
+            o.sa2_keys = Some(keys("sa2-main"));
+            assert!(profile::genesis_params(p, &o).unwrap_err().contains("note version 2"));
+        }
         // Any other package is refused, even with the right maturity line.
-        let mut other = params.clone();
-        other.payment_suites[0].manifest_sha3_512 = "00".repeat(64);
-        assert!(profile::check_packages(&other).unwrap_err().contains("PA2-MAIN"));
-        let mut other = params.clone();
-        other.stake_suites[0].manifest_sha3_512 = "00".repeat(64);
-        assert!(profile::check_packages(&other).unwrap_err().contains("SA2-MAIN"));
+        let mut o = params.clone();
+        o.payment_suites[0].manifest_sha3_512 = "00".repeat(64);
+        assert!(profile::check_packages(&o).unwrap_err().contains(want_pay.name));
+        let mut o = params.clone();
+        o.stake_suites[0].manifest_sha3_512 = "00".repeat(64);
+        assert!(profile::check_packages(&o).unwrap_err().contains(want_stake.name));
+    }
+}
+
+/// The test packages are the main circuits: every key file is the same apart from the
+/// public parameters in the manifest.
+#[test]
+#[ignore]
+fn test_packages_differ_from_main_only_in_parameters() {
+    for (main, test, line) in [("pa2-main-note3", "pa2-test", "maturity"), ("sa2-main-note3", "sa2-test", "params")] {
+        let read = |p: &str| std::fs::read_to_string(PathBuf::from(keys(p)).join("manifest.txt")).unwrap();
+        let (m, t) = (read(main), read(test));
+        let strip = |s: &str| s.lines().filter(|l| !l.starts_with(line)).map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(strip(&m), strip(&t), "{test}");
+        assert_ne!(m, t);
     }
 }
 
 #[test]
 #[ignore]
 fn a_mainnet_rules_node_loads_pa2_main_and_sa2_main() {
-    let (pa2, sa2) = (keys("pa2-main-note3"), keys("sa2-main-note3"));
+    let (pa2, sa2) = packages(Profile::Main);
     let p = profile::genesis_params(Profile::Dev, &dev_options(&pa2, &sa2)).unwrap();
     assert_eq!((p.payment_suites[0].name.as_str(), p.stake_suites[0].name.as_str()), ("PA2-MAIN", "SA2-MAIN"));
     let d = dir("load");
@@ -162,7 +208,12 @@ fn a_mainnet_rules_node_loads_pa2_main_and_sa2_main() {
 #[test]
 #[ignore]
 fn pinned_packages_require_every_air() {
-    for (package, pin) in [("pa2-main-note3", rules::PA2_MAIN.manifest_sha3_512), ("sa2-main-note3", rules::SA2_MAIN.manifest_sha3_512)] {
+    for (package, pin) in [
+        (names(Profile::Main).0, rules::PA2_MAIN.manifest_sha3_512),
+        (names(Profile::Main).1, rules::SA2_MAIN.manifest_sha3_512),
+        ("pa2-test", rules::PA2_TEST.manifest_sha3_512),
+        ("sa2-test", rules::SA2_TEST.manifest_sha3_512),
+    ] {
         let dir = PathBuf::from(keys(package));
         let manifest = std::fs::read(dir.join("manifest.txt")).unwrap();
         assert_eq!(payment_air_zk::suite::sha3_hex(&manifest), pin, "{package} is the pinned package");

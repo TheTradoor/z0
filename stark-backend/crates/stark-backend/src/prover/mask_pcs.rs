@@ -453,7 +453,7 @@ where
         SC, CpuColMajorBackend<SC>, ReferenceDevice<SC>, TS, StackedReductionCpu<SC>,
     >(
         device, transcript, geometry.n_stack, vec![&data[0], &data[1]],
-        vec![vec![false], vec![false]], &prism_point,
+        coefficient_claims.iter().map(|c| vec![vec![false; c.len()]]).collect(), &prism_point,
     );
     let Some((&u0, rest)) = u_prism.split_first() else {
         return Err(MaskPcsProverError::Context(

@@ -10,6 +10,15 @@
 #   /etc/z0/wallet-rpc-<network>.passphrase           root:root 0600, first line = passphrase
 #   /etc/z0/<network>.env                             ports and node URL (env/<network>.env)
 #
+# Prover: withdrawals need the payment prover. Set it in the env file (the flags --prover-kind,
+# --pa2-prover, --pa2-keys, --pa2-cache and --prover-memory-gib do the same), for example
+#   Z0_PROVER_KIND=pa2
+#   Z0_PA2_PROVER=/usr/local/bin/pa2-prover
+#   Z0_PA2_KEYS=<key directory the z0-wallet user can read>/pa2-main
+#   Z0_PA2_CACHE=/var/lib/z0-wallet-rpc/<network>/pa2-cache
+#   Z0_PROVER_MEMORY_GIB=6      GiB the prover may use; larger payments are made in steps
+# One proof needs about 1.7 GiB (1 input) to 5.4 GiB (8 inputs).
+#
 # Order: the node creates its rpc-token on first start. If this unit starts before that file
 # exists, LoadCredential fails and Restart= retries after RestartSec.
 

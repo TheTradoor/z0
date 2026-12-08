@@ -610,25 +610,14 @@ where
         .map(|trace| vec![Vec::new(); trace.vk.num_parts()])
         .collect_vec();
 
-    for (trace_idx, trace) in shapes.present_traces.iter().enumerate() {
-        column_openings[trace_idx][0] = read_column_openings_part::<SC, _>(
-            cursor,
-            trace.vk.params.width.common_main,
-            trace.vk.params.need_rot,
-        )?;
+    let rot = shapes.present_traces.iter().map(|trace| trace.vk.rot_columns()).collect_vec();
+    for (trace_idx, rot) in rot.iter().enumerate() {
+        column_openings[trace_idx][0] = read_column_openings_part::<SC, _>(cursor, &rot[0])?;
     }
 
-    for (trace_idx, trace) in shapes.present_traces.iter().enumerate() {
-        let mut part_idx = 1;
-        if let Some(width) = trace.vk.params.width.preprocessed {
-            column_openings[trace_idx][part_idx] =
-                read_column_openings_part::<SC, _>(cursor, width, trace.vk.params.need_rot)?;
-            part_idx += 1;
-        }
-        for &width in &trace.vk.params.width.cached_mains {
-            column_openings[trace_idx][part_idx] =
-                read_column_openings_part::<SC, _>(cursor, width, trace.vk.params.need_rot)?;
-            part_idx += 1;
+    for (trace_idx, rot) in rot.iter().enumerate() {
+        for (part_idx, cols) in rot.iter().enumerate().skip(1) {
+            column_openings[trace_idx][part_idx] = read_column_openings_part::<SC, _>(cursor, cols)?;
         }
     }
 
@@ -990,16 +979,15 @@ where
 
 fn read_column_openings_part<SC, State>(
     cursor: &mut TranscriptCursor<'_, SC::F, State>,
-    width: usize,
-    need_rot: bool,
+    rot: &[bool],
 ) -> ExtractionResult<ExtOpenings<SC>>
 where
     SC: StarkProtocolConfig,
 {
-    let mut openings = Vec::with_capacity(width * (1 + need_rot as usize));
-    for _ in 0..width {
+    let mut openings = Vec::with_capacity(2 * rot.len());
+    for &r in rot {
         openings.push(cursor.observe_ext::<SC>()?);
-        if need_rot {
+        if r {
             openings.push(cursor.observe_ext::<SC>()?);
         } else {
             cursor.observe_zero_ext::<SC>()?;

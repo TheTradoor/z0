@@ -15,7 +15,7 @@
 // sha2 0.10 and sha3 0.12 implement different `digest` major versions; import both traits.
 use sha2::{Digest as _, Sha256};
 use sha3::{Digest as _, Sha3_512};
-use z0_ledger::{BlockBody, BlockId, StakeTx};
+use z0_ledger::{BlockBody, BlockId, BodyDigest, StakeTx, TxDigest};
 
 use crate::big::U320;
 
@@ -108,6 +108,56 @@ pub fn body_root_full(body: &BlockBody, stake: &[StakeTx]) -> [u8; 64] {
 /// One header therefore fits exactly one body, and a relayer cannot re-encode a sealed block
 /// into a second valid block with another ledger id.
 pub fn body_root_anchored(body: &BlockBody, stake: &[StakeTx], anchors: Option<&[u8; 64]>) -> [u8; 64] {
+    body_root_of_digest(&BodyDigest::of(body, stake), anchors)
+}
+
+/// SHA3-512 of a transaction's statement and of its proof, as the body root and the ledger
+/// block id bind them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxDigests {
+    pub statement: [u8; 64],
+    pub proof: [u8; 64],
+}
+
+impl TxDigests {
+    pub fn of(statement: &[u8], proof: &[u8]) -> Self {
+        Self { statement: Sha3_512::digest(statement).into(), proof: Sha3_512::digest(proof).into() }
+    }
+}
+
+/// `body_root_anchored` with the statement and proof digests of every payment and stake
+/// transaction supplied (same order as the transactions), so that no proof is hashed. `None`
+/// unless there is exactly one digest pair per transaction. The digests must be those of the
+/// transactions' own bytes: a caller that kept them from an earlier hash of the same bytes.
+pub fn body_root_from_digests(
+    body: &BlockBody,
+    stake: &[StakeTx],
+    payment_digests: &[TxDigests],
+    stake_digests: &[TxDigests],
+    anchors: Option<&[u8; 64]>,
+) -> Option<[u8; 64]> {
+    Some(body_root_of_digest(&body_digest_from(body, stake, payment_digests, stake_digests)?, anchors))
+}
+
+/// `BodyDigest::of` with the statement and proof digests supplied, under the conditions of
+/// [`body_root_from_digests`]: no proof is hashed.
+pub fn body_digest_from(body: &BlockBody, stake: &[StakeTx], payment_digests: &[TxDigests], stake_digests: &[TxDigests]) -> Option<BodyDigest> {
+    if payment_digests.len() != body.payments.len() || stake_digests.len() != stake.len() {
+        return None;
+    }
+    let tx = |kind: u8, d: &TxDigests, reference_height: u64, suite: u16| TxDigest { kind, statement: d.statement, proof: d.proof, reference_height, suite };
+    Some(BodyDigest {
+        header_commitment: body.header_commitment,
+        reward_outputs: body.reward_outputs.clone(),
+        reward_openings: body.reward_openings.iter().map(|o| Sha3_512::digest(o).into()).collect(),
+        payments: body.payments.iter().zip(payment_digests).map(|(t, d)| tx(0, d, t.reference_height, t.proof_suite)).collect(),
+        stake: stake.iter().zip(stake_digests).map(|(t, d)| tx(t.kind as u8, d, t.reference_height, t.proof_suite)).collect(),
+    })
+}
+
+/// `body_root_anchored` from the body's digest form (`z0_ledger::BodyDigest`): what a client
+/// without the proofs recomputes to hold a body to its header.
+pub fn body_root_of_digest(body: &BodyDigest, anchors: Option<&[u8; 64]>) -> [u8; 64] {
     let mut h = Sha3_512::new();
     h.update(b"z0.mining.body.v2");
     h.update((body.reward_outputs.len() as u32).to_le_bytes());
@@ -116,26 +166,26 @@ pub fn body_root_anchored(body: &BlockBody, stake: &[StakeTx], anchors: Option<&
     }
     h.update((body.reward_openings.len() as u32).to_le_bytes());
     for o in &body.reward_openings {
-        h.update(Sha3_512::digest(o));
+        h.update(o);
     }
     h.update((body.payments.len() as u32).to_le_bytes());
     for tx in &body.payments {
-        h.update(Sha3_512::digest(&tx.statement));
-        h.update(Sha3_512::digest(&tx.proof));
+        h.update(tx.statement);
+        h.update(tx.proof);
         h.update(tx.reference_height.to_le_bytes());
     }
-    if !stake.is_empty() {
+    if !body.stake.is_empty() {
         h.update(b"z0.mining.stake.v1");
-        h.update((stake.len() as u32).to_le_bytes());
-        for tx in stake {
-            h.update([tx.kind as u8]);
-            h.update(Sha3_512::digest(&tx.statement));
-            h.update(Sha3_512::digest(&tx.proof));
+        h.update((body.stake.len() as u32).to_le_bytes());
+        for tx in &body.stake {
+            h.update([tx.kind]);
+            h.update(tx.statement);
+            h.update(tx.proof);
             h.update(tx.reference_height.to_le_bytes());
         }
     }
     // Payment suites (AG-1): absent when every payment is suite 1 (pre-suite commitments).
-    let suites = z0_ledger::non_default_suites(&body.payments);
+    let suites = body.payment_suites();
     if !suites.is_empty() {
         h.update(b"z0.mining.payment-suites.v1");
         h.update((suites.len() as u32).to_le_bytes());
@@ -145,7 +195,7 @@ pub fn body_root_anchored(body: &BlockBody, stake: &[StakeTx], anchors: Option<&
         }
     }
     // Stake proof suites (AG-1): absent when every stake transaction is suite 1.
-    let stake_suites = z0_ledger::stake::non_default_stake_suites(stake);
+    let stake_suites = body.stake_suites();
     if !stake_suites.is_empty() {
         h.update(b"z0.mining.stake-suites.v1");
         h.update((stake_suites.len() as u32).to_le_bytes());

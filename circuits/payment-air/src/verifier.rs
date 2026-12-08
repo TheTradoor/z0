@@ -45,6 +45,17 @@ pub enum VerifyError {
 /// AIRs of a shape and their names, independent of any witness (built from a zero witness; the
 /// AIR list, order and preprocessed wiring depend only on the program).
 pub fn shape_airs(p: &Program) -> (Vec<AirRef<SC>>, Vec<String>) {
+    let b = build(p, &evaluate(p, &zero_witness(p)));
+    (b.airs, b.names)
+}
+
+/// The AIR names of `p`, as [`shape_airs`] gives them, without building the traces.
+pub fn shape_names(p: &Program) -> Vec<String> {
+    crate::program::air_names(p, &evaluate(p, &zero_witness(p)))
+}
+
+/// A witness of zero bytes, bits and count for `p`.
+pub fn zero_witness(p: &Program) -> Witness {
     let mut w = Witness::default();
     for (o, (kind, len)) in p.objs.iter().enumerate().skip(1) {
         if matches!(kind, ObjKind::Blob | ObjKind::Public | ObjKind::External) {
@@ -53,8 +64,7 @@ pub fn shape_airs(p: &Program) -> (Vec<AirRef<SC>>, Vec<String>) {
     }
     w.bits = vec![false; p.merkle.len()];
     w.count = p.index_cmp.then_some(0);
-    let b = build(p, &evaluate(p, &w));
-    (b.airs, b.names)
+    w
 }
 
 /// Public values per AIR (key order) rebuilt from the expected statement. `extra_airs` AIRs
@@ -105,6 +115,8 @@ pub struct ShapeVerifier {
     pub program: Program,
     pub names: Vec<String>,
     pub extra_airs: usize,
+    /// the key's preprocessed commitment, rebuilt: proofs on the wire then leave out its openings
+    pub prep: Option<crate::wire::Prep>,
 }
 
 impl ShapeVerifier {
@@ -114,11 +126,51 @@ impl ShapeVerifier {
         let extra_airs = extra.len();
         airs.extend(extra);
         let (_pk, vk) = crate::keygen(&engine, &airs);
-        Self { engine, vk, program, names, extra_airs }
+        Self { engine, vk, program, names, extra_airs, prep: None }
+    }
+
+    /// Rebuilds the preprocessed commitment of the key from `airs`, all AIRs of the key in order;
+    /// refused unless it is the key's.
+    pub fn with_prep(mut self, airs: &[AirRef<SC>]) -> Result<Self, String> {
+        self.prep = crate::wire::prep_tree(&self.engine, &self.vk, airs)?;
+        Ok(self)
+    }
+
+    /// [`Self::with_prep`] through the cache file `cache` when there is one (pqzk build, see
+    /// `prep_cache`): `airs` is called only to rebuild it.
+    pub fn with_prep_cached(
+        mut self,
+        airs: impl FnOnce() -> Result<Vec<AirRef<SC>>, String>,
+        cache: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
+        self.prep = match cache {
+            Some(path) => crate::wire::prep_tree_cached(&self.engine, &self.vk, airs, path)?,
+            None => crate::wire::prep_tree(&self.engine, &self.vk, &airs()?)?,
+        };
+        Ok(self)
     }
 
     /// Verify `proof` as a proof of exactly `statement`.
     pub fn verify(&self, proof: &Proof<SC>, statement: &ExpectedStatement) -> Result<(), VerifyError> {
+        self.check_statement(proof, statement)?;
+        self.engine.verify(&self.vk, proof).map_err(|e| VerifyError::Proof(e.to_string()))
+    }
+
+    /// [`Self::verify`] for proof bytes off the wire.
+    pub fn verify_bytes(&self, bytes: &[u8], statement: &ExpectedStatement) -> Result<(), VerifyError> {
+        let public_values = expected_public_values(&self.program, &self.names, self.extra_airs, statement)?;
+        let wire = crate::wire::decode(&self.engine, bytes, public_values, self.prep.as_ref())
+            .map_err(|e| VerifyError::Proof(format!("proof decode: {e}")))?;
+        self.check_statement(&wire.proof, statement)?;
+        crate::wire::verify(&self.engine, &self.vk, &wire, self.prep.as_ref()).map_err(VerifyError::Proof)
+    }
+
+    /// Wire bytes of a proof that verifies under this key.
+    pub fn encode(&self, proof: &Proof<SC>) -> Result<Vec<u8>, String> {
+        crate::wire::encode(&self.engine, &self.vk, proof, self.prep.as_ref())
+    }
+
+    fn check_statement(&self, proof: &Proof<SC>, statement: &ExpectedStatement) -> Result<(), VerifyError> {
         // The pinned key's AIR list is the required set, whatever the proof or key flags say.
         required_airs(&self.vk)?;
         if proof.trace_vdata.len() != self.vk.inner.per_air.len() {
@@ -136,7 +188,7 @@ impl ShapeVerifier {
                 return Err(VerifyError::PublicValuesMismatch { air: i });
             }
         }
-        self.engine.verify(&self.vk, proof).map_err(|e| VerifyError::Proof(e.to_string()))
+        Ok(())
     }
 }
 

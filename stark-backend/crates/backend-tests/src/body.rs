@@ -177,8 +177,9 @@ pub fn fib_air_roundtrip<E: StarkEngine<SC = SC>>(
 ) -> eyre::Result<()> {
     setup_tracing_with_log_level(Level::DEBUG);
 
-    // z0 fork, feature `zk`: one more stacked variable (the ZK layout reserves rows).
-    let n_stack = 8 + usize::from(cfg!(feature = "zk"));
+    // z0 fork: one more stacked variable when the backend uses the ZK layout (it reserves rows).
+    // The backend's feature counts, not this crate's: a zk backend can be tested without it.
+    let n_stack = 8 + usize::from(openvm_stark_backend::test_utils::ZK);
     let w_stack = 8;
     let k_whir = 4;
     let whir_params = WhirParams {

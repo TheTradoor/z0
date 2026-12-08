@@ -1,21 +1,19 @@
-//! Staking relation v2: transparent local witness checks for z0 research (phase P1 of
-//! `docs/staking-proposal.md`).
+//! Staking relation v2: native witness checks (`docs/staking-proposal.md`).
 //!
 //! Three relations, each with a public statement, a private witness, a native checker and
-//! a private prover transport (`transport`) that a later fixed-program guest (P2) can
-//! consume:
+//! a private prover transport (`transport`) that a prover consumes:
 //!
 //! 1. **Bond creation** ([`check_bond_creation`]): ordinary payment notes are spent into one
 //!    bond note. Public: input nullifiers, the bond commitment, the denomination, the term,
 //!    the creation epoch and the fee. The hidden bond policy is proven to activate at
-//!    `creation_epoch + ACTIVATION_DELAY_EPOCHS` and to unlock `term` epochs later, with the
+//!    the activation delay after `creation_epoch` and to unlock `term` epochs later, with the
 //!    denomination and term from the fixed menus.
-//! 2. **Bond exit** ([`check_bond_exit`]): after `unlock_epoch + UNLOCK_LAG_EPOCHS`, the bond
+//! 2. **Bond exit** ([`check_bond_exit`]): the unlock lag after `unlock_epoch`, the bond
 //!    returns to one ordinary RecipientV2 payment note of `denomination - fee`. Public: the
 //!    bond nullifier, the exit tag (refused by nodes for slashed bonds), the denomination,
 //!    the exit epoch, the output commitment and envelope, and the fee.
 //! 4. **Unbond request** ([`check_unbond`], stake statement v3): the owner of an open-ended
-//!    bond ends it; the exit opens `1 + UNLOCK_LAG_EPOCHS` epochs after the request's epoch.
+//!    bond ends it; the exit opens one epoch plus the unlock lag after the request's epoch.
 //!
 //! Stake statement v3 (chains with note version 3, [`StakeParams::open_bonds`]): bonds have no
 //! term (creation term 0, hidden unlock [`OPEN_UNLOCK_EPOCH`]), the menu adds 100 Z0
@@ -71,7 +69,7 @@
 //!   documented domains (tests cross-check it against `OriginFrontier`).
 //! * **No change output in bond creation.** Inputs must sum exactly to the denomination plus
 //!   the fee. A wallet first pays itself the exact amount. Bond creation carries no envelope:
-//!   the bond opening and `k` are backed up by the wallet (phase P6).
+//!   the bond opening and `k` are backed up by the wallet.
 
 #![forbid(unsafe_code)]
 
@@ -94,16 +92,19 @@ pub use attest::{
     EquivocationEvidence, CLAIM_OPENING_VERSION, STAKING_ROLE,
 };
 pub use bond::{
-    check_bond_creation, check_bond_exit, BondCreateContext, BondCreateStatement,
+    check_bond_creation, check_bond_creation_bound, check_bond_exit, v1_owner_binding, BondCreateContext, BondCreateStatement,
     BondCreateWitness, BondExitContext, BondExitStatement, BondExitWitness, BondNote,
-    BondParameters, ExitOutputWitness, StakeSecret, BOND_NOTE_VERSION, BOND_OPENING_BYTES,
+    BondParameters, ExitOutputWitness, OwnerBinding, StakeSecret, BOND_NOTE_VERSION, BOND_OPENING_BYTES,
     MAX_BOND_INPUTS,
 };
-pub use ended::{empty_ended_root, ended_pair_commitment, EndedSet, EndedWitness, ENDED_DEPTH, ENDED_EMPTY_LEAF, ENDED_HIGH, ENDED_LOW};
+pub use ended::{
+    empty_ended_root, ended_pair_commitment, pinned_ended_root, pinned_ended_witness, EndedSet, EndedWitness, ENDED_DEPTH, ENDED_EMPTY_LEAF,
+    ENDED_HIGH, ENDED_LOW,
+};
 pub use error::StakeError;
 pub use unbond::{check_unbond, leave_epoch_in_range, unbond_leave_epoch, UnbondContext, UnbondStatement, UnbondWitness};
 pub use transport::{
-    check_transport_attestation, check_transport_attestation_for_duty, check_transport_bond_create, check_transport_bond_create_with,
+    check_transport_attestation, check_transport_attestation_for_duty, check_transport_bond_create, check_transport_bond_create_bound, check_transport_bond_create_with,
     check_transport_bond_exit, check_transport_bond_exit_with, decode_transport_attestation_input, decode_transport_bond_create_input,
     decode_transport_bond_exit_input, evaluate_transport_attestation, evaluate_transport_bond_create, evaluate_transport_bond_create_with,
     evaluate_transport_bond_exit, evaluate_transport_bond_exit_with, expected_transport_attestation_output,

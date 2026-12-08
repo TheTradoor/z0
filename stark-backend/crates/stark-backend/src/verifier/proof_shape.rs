@@ -498,8 +498,9 @@ pub fn verify_proof_shape<SC: StarkProtocolConfig>(
     }
 
     for (part_openings, &(air_idx, vk, _)) in batch_proof.column_openings.iter().zip(&per_trace) {
-        let need_rot = mvk.per_air[air_idx].params.need_rot;
-        let openings_per_col = if need_rot { 2 } else { 1 };
+        // one opening per column, and one more for each column read on the next row
+        let rot = vk.rot_columns();
+        let sent = |p: usize| rot.get(p).map_or(usize::MAX, |r| r.len() + r.iter().filter(|&&x| x).count());
         if part_openings.len() != vk.num_parts() {
             return ProofShapeError::invalid_batch_constraint(
                 BatchProofShapeError::InvalidColumnOpeningsPerAir {
@@ -508,38 +509,35 @@ pub fn verify_proof_shape<SC: StarkProtocolConfig>(
                     actual: part_openings.len(),
                 },
             );
-        } else if part_openings[0].len() != vk.params.width.common_main * openings_per_col {
+        } else if part_openings[0].len() != sent(0) {
             return ProofShapeError::invalid_batch_constraint(
                 BatchProofShapeError::InvalidColumnOpeningsPerAirMain {
                     air_idx,
-                    expected: vk.params.width.common_main,
+                    expected: sent(0),
                     actual: part_openings[0].len(),
                 },
             );
-        } else if let Some(preprocessed_width) = &vk.params.width.preprocessed {
-            if part_openings[1].len() != *preprocessed_width * openings_per_col {
+        } else if vk.params.width.preprocessed.is_some() {
+            if part_openings[1].len() != sent(1) {
                 return ProofShapeError::invalid_batch_constraint(
                     BatchProofShapeError::InvalidColumnOpeningsPerAirPreprocessed {
                         air_idx,
-                        expected: *preprocessed_width,
+                        expected: sent(1),
                         actual: part_openings[1].len(),
                     },
                 );
             }
         }
 
-        let cached_openings = &part_openings[1 + (vk.preprocessed_data.is_some() as usize)..];
-        for (cached_idx, (col_opening, &width)) in cached_openings
-            .iter()
-            .zip(&vk.params.width.cached_mains)
-            .enumerate()
-        {
-            if col_opening.len() != width * openings_per_col {
+        let first_cached = 1 + (vk.preprocessed_data.is_some() as usize);
+        let cached_openings = &part_openings[first_cached..];
+        for (cached_idx, col_opening) in cached_openings.iter().take(vk.params.width.cached_mains.len()).enumerate() {
+            if col_opening.len() != sent(first_cached + cached_idx) {
                 return ProofShapeError::invalid_batch_constraint(
                     BatchProofShapeError::InvalidColumnOpeningsPerAirCached {
                         air_idx,
                         cached_idx,
-                        expected: width,
+                        expected: sent(first_cached + cached_idx),
                         actual: col_opening.len(),
                     },
                 );

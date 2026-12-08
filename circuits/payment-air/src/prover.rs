@@ -26,7 +26,6 @@ use std::{
 };
 
 use openvm_stark_backend::{
-    codec::{Decode, Encode},
     keygen::types::MultiStarkProvingKey,
     p3_air::BaseAir,
     p3_matrix::dense::RowMajorMatrix,
@@ -250,10 +249,9 @@ impl Prover {
         );
         drop(traces);
         let proof = engine.prove(&loaded.d_pk, pctx).map_err(|e| format!("prover: {e:?}"))?;
-        let bytes = proof.encode_to_vec().map_err(|e| e.to_string())?;
         progress(Progress { phase: "verify", elapsed_s: started.elapsed().as_secs_f64() });
-        let back = openvm_stark_backend::proof::Proof::<SC>::decode_from_bytes(&bytes).map_err(|e| e.to_string())?;
-        loaded.verifier.verify(&back, &statement, ctx).map_err(|e| format!("self-check: {e:?}"))?;
+        let bytes = loaded.verifier.encode(&proof).map_err(|e| format!("self-check: {e}"))?;
+        loaded.verifier.verify_bytes(&bytes, &statement, ctx).map_err(|e| format!("self-check: {e:?}"))?;
         progress(Progress { phase: "done", elapsed_s: started.elapsed().as_secs_f64() });
         Ok(bytes)
     }

@@ -603,7 +603,7 @@ fn zk_full_proof_statistics_uniform_and_witness_independent() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 4. Section 6 zero-knowledge tests (docs/zk-engine-plan.md section 6), honest verifier
+// 4. Section 6 zero-knowledge tests, honest verifier
 //    (fixed coins). Test 1 (simulator): by the rank / relation test above, every affine revealed
 //    value is uniform on an affine subspace fixed by the statement, so the honest-verifier
 //    simulator for those coordinates is "uniform subject to the public relations"; its output

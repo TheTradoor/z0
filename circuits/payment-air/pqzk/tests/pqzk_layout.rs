@@ -26,7 +26,7 @@ const SHAPES: [(usize, usize); 7] = [(1, 1), (1, 2), (2, 1), (2, 2), (3, 2), (4,
 
 #[test]
 fn zk_layout_and_pq_estimate_per_shape() {
-    assert_eq!(PARAMS_ID, "fork-pq128-zk-m5pre");
+    assert_eq!(PARAMS_ID, "fork-pq128-zk-m5pre-k2-list4");
     let e = engine(LOG_STACKED);
     let params = e.config().params().clone();
     let mut failures = vec![];

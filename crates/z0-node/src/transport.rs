@@ -1,7 +1,9 @@
-//! Encrypted, authenticated peer transport (protocol version 1).
+//! Encrypted, authenticated peer transport (protocol version 2).
 //!
-//! Every z0d connection runs this handshake before any `p2p::Msg` is exchanged; the existing
-//! JSON messages then travel inside AEAD records. Design (docs/privacy.md, "Network"):
+//! Every z0d connection runs this handshake before any `p2p::Msg` is exchanged; the binary
+//! messages (`crate::wire`) then travel inside AEAD records. The version names the whole peer
+//! protocol: version 1 carried JSON messages over the same handshake and records, so a node of
+//! either version refuses the other at the first bytes. Design (docs/privacy.md, "Network"):
 //!
 //! Handshake (initiator I dials responder R; all integers big-endian):
 //!
@@ -55,8 +57,8 @@ use ml_kem::{Decapsulate, DecapsulationKey1024, EncapsulationKey1024, KeyExport,
 use sha3::{Digest, Sha3_256, Sha3_512};
 use zeroize::{Zeroize, Zeroizing};
 
-/// Transport protocol version. A peer with another version is refused cleanly.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// Peer protocol version (2: binary messages). A peer with another version is refused cleanly.
+pub const PROTOCOL_VERSION: u16 = 2;
 /// First bytes of every handshake. 0xFF makes the 4 bytes, read by a pre-transport z0d as a JSON
 /// length prefix, larger than any message cap, so an old node refuses at once.
 pub const MAGIC: [u8; 4] = [0xFF, b'z', b'0', b'P'];

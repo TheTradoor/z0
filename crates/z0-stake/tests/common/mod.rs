@@ -54,6 +54,16 @@ pub fn stake_secret(seed: u8) -> StakeSecret {
 
 thread_local! {
     static NOTE_VERSION_3: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OWNER_BINDING: std::cell::Cell<Option<fn(&[u8]) -> Digest64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with version 3 capabilities whose owner binding is `binding(pk)`, as under a payment
+/// suite that proves another binding than `SHA3-512(pk)`.
+pub fn with_owner_binding<T>(binding: fn(&[u8]) -> Digest64, f: impl FnOnce() -> T) -> T {
+    OWNER_BINDING.with(|b| b.set(Some(binding)));
+    let result = with_note_version_3(f);
+    OWNER_BINDING.with(|b| b.set(None));
+    result
 }
 
 /// Run `f` with the fixtures of a chain with note version 3: every capability built in it is a
@@ -67,7 +77,8 @@ pub fn with_note_version_3<T>(f: impl FnOnce() -> T) -> T {
 
 pub fn capability(owner: &AuthorizationKey, recipient: &RecipientKey, secret: &NullifierSecret) -> RecipientCapability {
     if NOTE_VERSION_3.with(|v| v.get()) {
-        let binding = key_binding(&owner.public_key()).unwrap();
+        let pk = owner.public_key();
+        let binding = OWNER_BINDING.with(|b| b.get()).map_or_else(|| key_binding(&pk).unwrap(), |f| f(&pk));
         return RecipientCapability::new_v3(CHAIN, binding, &recipient.public_key(), secret).unwrap();
     }
     RecipientCapability::new(CHAIN, &owner.public_key(), &recipient.public_key(), secret).unwrap()
@@ -328,6 +339,7 @@ impl Create {
                 protocol_version: PROTOCOL,
                 validation_tag: TAG,
                 creation_epoch: CREATION_EPOCH,
+                params: z0_stake::StakeParams::DEV,
                 accepted_anchors: &anchors,
                 spent_nullifiers: &spent,
             },
@@ -446,6 +458,7 @@ impl Exit {
                 protocol_version: PROTOCOL,
                 validation_tag: TAG,
                 exit_epoch: self.statement.exit_epoch,
+                params: z0_stake::StakeParams::DEV,
                 accepted_anchors: &anchors,
                 spent_nullifiers: &spent,
                 slashed_exit_tags: slashed,

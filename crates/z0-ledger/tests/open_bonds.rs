@@ -240,7 +240,7 @@ fn open_bonds_attest_unbond_and_exit() {
     h.l.reorganize_to(main.0).unwrap();
     assert_eq!(h.l.state_digest(), main.1);
     let ua = h.l.unbond_request(&a.exit_tag(&NET)).unwrap().clone();
-    assert_eq!((ua.request_epoch, ua.leave_epoch, ua.denomination, ua.exit_epoch()), (e, e + 1, D1000, e + 8));
+    assert_eq!((ua.request_epoch, ua.leave_epoch, ua.denomination, ua.exit_epoch(&h.l.stake_params())), (e, e + 1, D1000, e + 8));
     assert_eq!(h.l.precheck_stake_tx(&h.unbond(&a, h.tip())), Err(StakeReject::BondEnded), "a second request");
     let tc42 = h.attest(&c, &ctx42, 0x83);
     h.block(&[], vec![tc42.clone(), h.attest(&b, &ctx42, 0x84)]).unwrap();

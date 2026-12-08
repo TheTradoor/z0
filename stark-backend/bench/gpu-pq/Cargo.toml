@@ -1,0 +1,58 @@
+[package]
+name = "zkb-gpu-pq"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "z0 GPU PQ: differential tests and default-vs-pq128 GPU benchmark for the forked CUDA backend (built on Windows, see README)"
+
+# Own workspace (bench/ is excluded from the fork workspace): own Cargo.lock, so the Windows build
+# can resolve offline against the Windows cargo cache without touching the fork's Cargo.lock.
+[workspace]
+members = []
+
+[dependencies]
+openvm-stark-backend = { path = "../../crates/stark-backend", default-features = false, features = ["parallel", "test-utils"] }
+openvm-stark-sdk = { path = "../../crates/stark-sdk", default-features = false, features = ["parallel", "cpu-backend"] }
+openvm-cpu-backend = { path = "../../crates/cpu-backend", default-features = false, features = ["parallel"] }
+openvm-cuda-backend = { path = "../../crates/cuda-backend" }
+openvm-cuda-common = { path = "../../crates/cuda-common" }
+p3-keccak-air = { version = "=0.4.3", default-features = false }
+p3-baby-bear = { version = "=0.4.3", default-features = false }
+p3-field = { version = "=0.4.3", default-features = false }
+p3-symmetric = { version = "=0.4.3", default-features = false }
+rand = { version = "0.9", default-features = false, features = ["std_rng"] }
+itertools = "0.14"
+tracing = "0.1"
+
+[features]
+default = []
+pq128 = [
+    "openvm-cuda-backend/pq128",
+    "openvm-stark-sdk/pq128",
+    "openvm-stark-backend/pq128",
+    "openvm-cpu-backend/pq128",
+]
+# PQ + salted (hiding) Merkle commitments (M1) on GPU and CPU.
+hiding = [
+    "pq128",
+    "openvm-cuda-backend/hiding-merkle",
+    "openvm-stark-backend/hiding-merkle",
+    "openvm-stark-sdk/hiding-merkle",
+    "openvm-cpu-backend/hiding-merkle",
+]
+# PQ + the M3.4 zero-knowledge layer (feature `zk`) on GPU and CPU.
+zk = [
+    "hiding",
+    "openvm-cuda-backend/zk",
+    "openvm-stark-backend/zk",
+    "openvm-stark-sdk/zk",
+    "openvm-cpu-backend/zk",
+]
+
+# BabyBear^10 (vendored p3 crates of the fork, feature `z0-pq-ext`).
+[patch.crates-io]
+p3-monty-31 = { path = "../../vendor/p3-monty-31" }
+p3-baby-bear = { path = "../../vendor/p3-baby-bear" }
+
+[profile.release]
+debug = false

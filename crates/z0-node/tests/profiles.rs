@@ -54,23 +54,42 @@ fn options(dev_options: &[&str]) -> GenesisOptions {
     }
 }
 
+/// Main's reward maturity in this build: 20,160, or 2,880 with the `one-day` feature.
+const MAIN_MATURITY: u64 = if z0_ledger::z0_core::ONE_DAY { 2_880 } else { 20_160 };
+
 const DEV_OPTIONS: [&str; 2] = ["no-quantus-anchor", "no-proof-suites"];
 
 /// Key directories with manifests only (the genesis tool pins the manifest, it loads no key).
 fn key_dirs(d: &Path) -> (String, String, String) {
     let (pa2, sa2_dev, sa2_main) = (d.join("pa2"), d.join("sa2-v1"), d.join("sa2-main"));
+    let m = MAIN_MATURITY;
     for (k, text) in [
-        (&pa2, "maturity 20160\nnote 3\n1 1 00 a.vk\n"),
-        (&pa2_dev_dir(d), "1 1 00 a.vk\n"),
-        (&d.join("pa2-main-note2"), "maturity 20160\n1 1 00 a.vk\n"),
-        (&sa2_dev, "attest 00 attest.vk\n"),
-        (&sa2_main, "params 2880 20160 3\nattest 00 attest.vk\n"),
-        (&d.join("sa2-main-note2"), "params 2880 20160\nattest 00 attest.vk\n"),
+        (&pa2, format!("maturity {m}\nnote 3\n1 1 00 a.vk\n")),
+        (&pa2_dev_dir(d), "1 1 00 a.vk\n".into()),
+        (&d.join("pa2-main-note2"), format!("maturity {m}\n1 1 00 a.vk\n")),
+        (&sa2_dev, "attest 00 attest.vk\n".into()),
+        (&sa2_main, format!("params 2880 {m} 3\nattest 00 attest.vk\n")),
+        (&d.join("sa2-main-note2"), format!("params 2880 {m}\nattest 00 attest.vk\n")),
     ] {
         std::fs::create_dir_all(k).unwrap();
         std::fs::write(k.join("manifest.txt"), text).unwrap();
     }
     (pa2.display().to_string(), sa2_dev.display().to_string(), sa2_main.display().to_string())
+}
+
+/// Stand-ins for the test network's packages (reward maturity 2,880).
+fn test_key_dirs(d: &Path) -> (String, String) {
+    let (pa2, sa2) = (d.join("pa2-test"), d.join("sa2-test"));
+    for (k, text) in [
+        (&pa2, "maturity 2880\nnote 3\n1 1 00 a.vk\n"),
+        (&sa2, "params 2880 2880 3\nattest 00 attest.vk\n"),
+        (&d.join("pa2-test-note2"), "maturity 2880\n1 1 00 a.vk\n"),
+        (&d.join("sa2-test-note2"), "params 2880 2880\nattest 00 attest.vk\n"),
+    ] {
+        std::fs::create_dir_all(k).unwrap();
+        std::fs::write(k.join("manifest.txt"), text).unwrap();
+    }
+    (pa2.display().to_string(), sa2.display().to_string())
 }
 
 /// The payment keys of dev rules (maturity 10,080: no `maturity` line), written by [`key_dirs`].
@@ -100,6 +119,7 @@ fn main_options(profile: Profile, d: &Path) -> GenesisOptions {
     let chain = chain_of(profile.default_network());
     let cap = |label: &str| Some(hex::encode(dev_capability(chain, label)));
     let (pa2, _, sa2_main) = key_dirs(d);
+    let (pa2, sa2_main) = if profile == Profile::Test { test_key_dirs(d) } else { (pa2, sa2_main) };
     GenesisOptions {
         genesis_time: T0,
         premine: cap("launch-reserve-wallet").unwrap(),
@@ -163,13 +183,18 @@ fn main_genesis_needs_every_value_and_is_checked() {
         assert!(profile::check(&p).unwrap().is_empty(), "no notices on {name}");
         // The stand-in key directories are not the packages this build pins (z0d genesis and
         // every start refuse them; tests/main_suites.rs takes the real ones).
-        assert!(profile::check_packages(&p).unwrap_err().contains("PA2-MAIN"), "{name}");
+        let (pa2, sa2) = profile::suite_packages(profile).unwrap();
+        assert!(profile::check_packages(&p).unwrap_err().contains(pa2.name), "{name}");
+        assert_eq!((p.payment_suites[0].name.as_str(), p.stake_suites[0].name.as_str()), (pa2.name, sa2.name));
         let w = p.work();
         assert_eq!((w.block_spacing, w.family_spacing(), w.families.len()), (30, 90, 3));
-        assert_eq!((p.anchor_window, p.payment_window, p.finality_depth), (1440, 480, Some(60)));
-        // Checkpoint finality from the first epoch a bond of matured coins can vote in.
-        assert_eq!(p.finality.unwrap().activation_height, 28_800);
+        assert_eq!((p.anchor_window, p.payment_window, p.finality_depth), (1440, 480, Some(20)));
+        // Checkpoint finality from the first epoch boundary; the stake floor starts it.
+        assert_eq!(p.finality.unwrap().activation_height, 2_880);
+        assert_eq!(p.finality.unwrap().min_stake_bonds, Some(rules::MIN_STAKE_BONDS));
         assert_eq!(p.finality.unwrap().key_period_blocks, 360);
+        // A checkpoint every 5 blocks, and none justified below a tenth of the supply at stake.
+        assert_eq!((p.finality.unwrap().checkpoint_interval, p.finality.unwrap().min_stake_share), (5, Some([1, 10])));
         // R: one main epoch (2,880 blocks) of 360-block periods, not the dev 1,440.
         assert_eq!(p.finality.unwrap().registration_lead_periods, Some(8));
         let mut r4 = p.clone();
@@ -178,9 +203,9 @@ fn main_genesis_needs_every_value_and_is_checked() {
         // The dedicated circuits only, from genesis, with the mainnet relation parameters.
         // The zero-knowledge PQ128 suites only.
         assert_eq!((p.payment_suites.len(), p.payment_suites[0].suite, p.payment_suites[0].kind.as_str()), (1, 2, "pa2-d2-pqzk"));
-        assert_eq!((p.stake_suites.len(), p.stake_suites[0].suite, p.stake_suites[0].name.as_str()), (1, 2, "SA2-MAIN"));
+        assert_eq!((p.stake_suites.len(), p.stake_suites[0].suite, p.stake_suites[0].name.as_str()), (1, 2, sa2.name));
         assert_eq!(p.stake_suites[0].kind, "sa2-pqzk");
-        assert_eq!((p.payment_suites[0].params_id.as_str(), p.stake_suites[0].params_id.as_str()), ("fork-pq128-zk-m5pre", "fork-pq128-zk-m5pre"));
+        assert_eq!((p.payment_suites[0].params_id.as_str(), p.stake_suites[0].params_id.as_str()), ("fork-pq128-zk-m5pre-k2-list4", "fork-pq128-zk-m5pre-k2-list4"));
         // Main and test refuse the upstream (non-zero-knowledge) kinds.
         let mut up = p.clone();
         up.payment_suites[0].kind = "pa2-v1".into();
@@ -194,9 +219,35 @@ fn main_genesis_needs_every_value_and_is_checked() {
         // Note version 3 with the address registry: 0.01 Z0 burned per registration, 32 a block.
         assert_eq!((p.note_version, p.registry), (Some(3), Some(rules::REGISTRY)));
         assert_eq!((rules::REGISTRY.activation_height, rules::REGISTRY.burn, rules::REGISTRY.max_per_block), (0, 1_000_000, 32));
+        // The fee floor (0.001 Z0 + 0.001 Z0 per input and output) and reward accounts with the
+        // reward maturity, from genesis; nothing else and not without them.
+        assert_eq!((p.fee_floor, p.reward_accounts), (Some(rules::FEE_FLOOR_PINS), Some(rules::reward_account_pins(p.emission()))));
+        assert_eq!((rules::FEE_FLOOR.base, rules::FEE_FLOOR.per_item), (100_000, 100_000));
+        let maturity = if profile == Profile::Main { MAIN_MATURITY } else { 2_880 };
+        assert_eq!((p.emission().reward_maturity_blocks, p.reward_accounts.unwrap().maturity_blocks), (maturity, maturity));
+        let staking = (p.emission().staking_activation_epochs, p.emission().staking_unlock_lag_epochs);
+        assert_eq!(staking, if profile == Profile::Main && !z0_ledger::z0_core::ONE_DAY { (2, 7) } else { (1, 1) });
+        for floor in [None, Some(z0_node::params::FeeFloorPins { base: 0, per_item: 0 }), Some(z0_node::params::FeeFloorPins { base: 100_000, per_item: 1 })] {
+            let mut q = p.clone();
+            q.fee_floor = floor;
+            assert!(profile::check(&q).unwrap_err().contains("fee_floor"), "{floor:?}");
+        }
+        for accounts in [None, Some(z0_node::params::RewardAccountPins { maturity_blocks: 1 })] {
+            let mut q = p.clone();
+            q.reward_accounts = accounts;
+            assert!(profile::check(&q).unwrap_err().contains("reward_accounts"), "{accounts:?}");
+        }
+        // Both are in the genesis state.
+        let mut bare = p.clone();
+        (bare.fee_floor, bare.reward_accounts) = (None, None);
+        let digest = |p: &z0_node::NetworkParams| {
+            let policy = z0_node::node::Issuance::for_params(p).unwrap().into_policy();
+            z0_node::node::genesis_chain(p, p.chain(), Box::new(NoPay), policy).unwrap().ledger().state_digest()
+        };
+        assert_ne!(digest(&p), digest(&bare));
         // The approved anchor set with the owner's treasuries, required from genesis.
         let a = p.anchoring.as_ref().unwrap();
-        assert_eq!((a.required_from, a.dev_qpow_unanchored, a.chains.len()), (0, false, 3));
+        assert_eq!((a.required_from, a.dev_qpow_unanchored, a.chains.len()), (0, false, 4));
         // The genesis id is fixed by the values and binds the premine recipient.
         let id = z0_node::node::genesis_id(&p).unwrap();
         let mut other = o.clone();
@@ -221,18 +272,17 @@ fn main_genesis_needs_every_value_and_is_checked() {
         missing(&|m| m.governance_keys = z0_node::params::GovernancePins::dev().keys, "dev key");
         missing(&|m| m.genesis_time = 0, "--genesis-time");
         missing(&|m| m.aux_treasury = None, "--aux-treasury");
-        missing(&|m| m.initial_hashrate[1] = None, "--initial-hashrate qpow");
-        missing(&|m| m.initial_hashrate = [None; 3], "--initial-hashrate sha256d");
         // Nothing a dev network may do.
         missing(&|m| m.dev_options.push("no-proof-suites".into()), "dev networks");
         missing(&|m| m.name = Some("z0-main2".into()), "--name");
-        missing(&|m| m.sa2_keys = Some(key_dirs(&d).1), "sa2-main");
+        missing(&|m| m.sa2_keys = Some(key_dirs(&d).1), "--sa2-keys");
         missing(&|m| m.development = Some(hex::encode(dev_capability(chain_of(name), "development"))), "deterministic dev capability");
         // Version 2 capabilities and key packages of note version 2 are refused.
         missing(&|m| m.premine = hex::encode(dev_capability_v2(chain_of(name), "launch-reserve-wallet")), "version 2 capability");
         missing(&|m| m.founders[1] = Some(hex::encode(dev_capability_v2(chain_of(name), "founder-wallet-2"))), "version 2 capability");
-        missing(&|m| m.pa2_keys = Some(d.join("pa2-main-note2").display().to_string()), "note version 2");
-        missing(&|m| m.sa2_keys = Some(d.join("sa2-main-note2").display().to_string()), "note version 2");
+        let net = if profile == Profile::Test { "test" } else { "main" };
+        missing(&|m| m.pa2_keys = Some(d.join(format!("pa2-{net}-note2")).display().to_string()), "note version 2");
+        missing(&|m| m.sa2_keys = Some(d.join(format!("sa2-{net}-note2")).display().to_string()), "note version 2");
         missing(&|m| m.premine = hex::encode(dev_capability(dev_chain(), "launch-reserve-wallet")), "premine");
         missing(&|m| m.anchoring.as_mut().unwrap().chains[0].checkpoint.hash = "00".repeat(32), "no checkpoint");
         missing(&|m| m.anchoring.as_mut().unwrap().dev_qpow_unanchored = true, "dev");
@@ -246,12 +296,15 @@ fn main_genesis_needs_every_value_and_is_checked() {
             profile::check(&q).unwrap_err()
         };
         bad(&|q| q.payment_window = 240);
-        bad(&|q| q.finality_depth = Some(20));
+        bad(&|q| q.finality_depth = Some(60));
         bad(&|q| q.aux_chain_id = 0x7A32);
         bad(&|q| q.scrypt_target_bits = None);
         bad(&|q| q.network = "z0-dev".into());
         bad(&|q| q.finality = None);
-        bad(&|q| q.finality.as_mut().unwrap().activation_height = 2_880);
+        bad(&|q| q.finality.as_mut().unwrap().activation_height = 28_800);
+        bad(&|q| q.finality.as_mut().unwrap().min_stake_bonds = None);
+        bad(&|q| q.finality.as_mut().unwrap().checkpoint_interval = 10);
+        bad(&|q| q.finality.as_mut().unwrap().min_stake_share = None);
         bad(&|q| q.anchoring = None);
         bad(&|q| q.anchoring.as_mut().unwrap().required_from = 10);
         bad(&|q| q.dev_stake_native = true);
@@ -274,20 +327,31 @@ fn main_genesis_needs_every_value_and_is_checked() {
         bad(&|q| q.governance.as_mut().unwrap().delay = 20);
         bad(&|q| q.governance = Some(z0_node::params::GovernancePins { delay: 20_160, ..z0_node::params::GovernancePins::dev() }));
         bad(&|q| q.governance.as_mut().unwrap().threshold = 4);
-        // Difficulty: the 6 h ASERT half-life and the 15 min future limit; initial targets 2^bits
-        // unless measured hashrate is given, then one block per 90 s at that rate.
-        assert_eq!((p.asert_half_life, w.half_life), (Some(21_600), 21_600));
-        assert_eq!((p.future_limit, w.future_limit), (Some(900), 900));
+        // Difficulty: the 10 min ASERT half-life, the 5 min future limit and the 45 s family
+        // minimum spacing; initial targets 2^bits unless measured hashrate is given, then one
+        // block per 90 s at that rate.
+        assert_eq!((p.asert_half_life, w.half_life), (Some(600), 600));
+        assert_eq!((p.future_limit, w.future_limit), (Some(300), 300));
+        assert_eq!((p.family_min_spacing, w.family_min_spacing), (Some(45), 45));
         assert!(p.initial_targets.is_some(), "main and test start from measured hashrate");
         bad(&|q| q.initial_targets = None);
         bad(&|q| q.asert_half_life = None);
         bad(&|q| q.asert_half_life = Some(172_800));
         bad(&|q| q.future_limit = None);
         bad(&|q| q.future_limit = Some(7_200));
+        bad(&|q| q.family_min_spacing = None);
+        bad(&|q| q.family_min_spacing = Some(10));
         // The network-wide Quantus preimage is the owner's treasury inner hash.
         assert_eq!(hex::encode(w.treasury.quantus_rewards_preimage), z0_node::anchoring::QTC_TREASURY_INNER_HASH);
         bad(&|q| q.quantus_rewards_preimage = None);
         bad(&|q| q.quantus_rewards_preimage = Some("10".repeat(32)));
+        // Without --initial-hashrate every family starts from the launch hashrate.
+        let mut l = o.clone();
+        l.initial_hashrate = [None, Some(1e6), None];
+        let wl = profile::genesis_params(profile, &l).unwrap().work();
+        let want = |h: f64| z0_node::params::target_for_hashrate(h, rules::FAMILY_SPACING_SECONDS).unwrap();
+        let got: Vec<_> = wl.families.iter().map(|f| f.initial_target).collect();
+        assert_eq!(got, vec![want(rules::LAUNCH_HASHRATE[0]), want(1e6), want(rules::LAUNCH_HASHRATE[2])]);
         let mut h = o.clone();
         h.initial_hashrate = [Some(1e15), Some(1e6), Some(4e12)];
         let ph = profile::genesis_params(profile, &h).unwrap();
@@ -317,6 +381,62 @@ fn main_genesis_needs_every_value_and_is_checked() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Main and test pin every parent chain's own rules to `approved_registry`; dev does not.
+#[test]
+fn main_and_test_pin_the_parent_chain_rules() {
+    use z0_node::anchoring::{AnchorChainPins, DifficultyPins, MinDifficultyPins, SubsidyPins, ID_DGB, ID_DOGE, ID_LTC, ID_QTC};
+    let d = dir("parent-rules");
+    type Tamper = (u8, Box<dyn Fn(&mut AnchorChainPins)>);
+    fn t(id: u8, f: impl Fn(&mut AnchorChainPins) + 'static) -> Tamper {
+        (id, Box::new(f))
+    }
+    let tampers: Vec<Tamper> = vec![
+        t(ID_LTC, |c| c.difficulty = DifficultyPins::Retarget { interval: 2016, timespan: 302_400, pow_limit: "1e0fffff".into(), litecoin: false }),
+        t(ID_LTC, |c| c.difficulty = DifficultyPins::Retarget { interval: 2015, timespan: 302_400, pow_limit: "1e0fffff".into(), litecoin: true }),
+        t(ID_LTC, |c| c.difficulty = DifficultyPins::Retarget { interval: 2016, timespan: 302_400, pow_limit: "1d00ffff".into(), litecoin: true }),
+        t(ID_LTC, |c| c.treasury.subsidy = Some(SubsidyPins { initial: 5_000_000_000, halving_interval: 210_000, tail: 0 })),
+        t(ID_LTC, |c| c.treasury.subsidy = None),
+        t(ID_LTC, |c| c.bip34 = false),
+        t(ID_LTC, |c| c.cochild_aux_chain_id = Some(0x30)),
+        t(ID_DOGE, |c| c.difficulty = DifficultyPins::Digishield { timespan: 240, pow_limit: "1e0fffff".into(), min_difficulty: None }),
+        t(ID_DOGE, |c| c.difficulty = DifficultyPins::Digishield { timespan: 60, pow_limit: "1e0fffff".into(), min_difficulty: Some(MinDifficultyPins { from_height: 157_500, after_seconds: 120 }) }),
+        t(ID_DOGE, |c| c.cochild_aux_chain_id = None),
+        t(ID_DOGE, |c| c.treasury.subsidy = None),
+        t(ID_DGB, |c| {
+            if let DifficultyPins::Multishield { averaging_interval, .. } = &mut c.difficulty {
+                *averaging_interval = 11;
+            }
+        }),
+        t(ID_DGB, |c| c.odo_shapechange_interval = Some(432_000)),
+        t(ID_DGB, |c| c.bip34 = false),
+        t(ID_QTC, |c| c.difficulty = DifficultyPins::QuantusStorageProof { min_difficulty: 2 }),
+    ];
+    for profile in [Profile::Main, Profile::Test] {
+        let good = profile::genesis_params(profile, &main_options(profile, &d)).unwrap();
+        assert!(profile::check(&good).is_ok());
+        for (i, (id, tamper)) in tampers.iter().enumerate() {
+            let mut q = good.clone();
+            tamper(q.anchoring.as_mut().unwrap().chains.iter_mut().find(|c| c.id == *id).unwrap());
+            assert_ne!(q.anchoring, good.anchoring, "tamper {i} changes the file");
+            let e = profile::check(&q).unwrap_err();
+            assert!(e.contains(&format!("anchor chain {id}")) && e.contains("difficulty rule"), "tamper {i}: {e}");
+            let mut o = main_options(profile, &d);
+            tamper(o.anchoring.as_mut().unwrap().chains.iter_mut().find(|c| c.id == *id).unwrap());
+            assert!(profile::genesis_params(profile, &o).is_err(), "genesis refuses tamper {i}");
+        }
+    }
+    // Dev with mainnet rules keeps its freedom.
+    let mut o = options(&DEV_OPTIONS);
+    for (id, tamper) in &tampers {
+        if *id == ID_LTC {
+            tamper(o.anchoring.as_mut().unwrap().chains.iter_mut().find(|c| c.id == *id).unwrap());
+        }
+    }
+    let p = profile::genesis_params(Profile::Dev, &o).unwrap();
+    assert!(profile::check(&p).is_ok());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn hashrate_to_target() {
     use z0_mining::U320;
@@ -339,6 +459,7 @@ fn dev_keeps_the_two_day_half_life() {
     let p = profile::genesis_params(Profile::Dev, &options(&DEV_OPTIONS)).unwrap();
     assert_eq!((p.asert_half_life, p.work().half_life), (None, 172_800));
     assert_eq!((p.future_limit, p.work().future_limit), (None, 7_200));
+    assert_eq!((p.family_min_spacing, p.work().family_min_spacing), (None, 0));
     assert_eq!(NetworkParams::dev(T0).work().half_life, 172_800);
 }
 
@@ -398,10 +519,22 @@ fn dev_genesis_with_mainnet_rules() {
     let w = p.work();
     assert_eq!((w.block_spacing, w.family_spacing(), w.families.len()), (30, 90, 3));
     assert_eq!(p.finality.unwrap().key_period_blocks, 360);
-    assert_eq!((p.anchor_window, p.payment_window, p.finality_depth), (1440, 480, Some(60)));
-    // Main keeps the maturity-based activation; a dev network starts at the first epoch boundary.
+    assert_eq!((p.anchor_window, p.payment_window, p.finality_depth), (1440, 480, Some(20)));
+    // Every profile starts at the first epoch boundary, whatever the reward maturity; only main
+    // and test wait for the stake floor.
     assert_eq!(p.finality.unwrap().activation_height, 2_880);
-    assert_eq!(profile::finality(Profile::Main, z0_ledger::z0_core::EmissionParams::main()).activation_height, 28_800);
+    assert_eq!(p.finality.unwrap().min_stake_share, None);
+    let main = z0_ledger::z0_core::EmissionParams::main();
+    let day = z0_ledger::z0_core::EmissionParams { reward_maturity_blocks: 2_880, ..*main };
+    for e in [main, &day] {
+        let f = profile::finality(Profile::Main, e);
+        assert_eq!((f.activation_height, f.min_stake_share, f.min_stake_bonds), (2_880, Some([1, 10]), Some(16)));
+        assert!(f.params().validate_for(e.staking_epoch_blocks).is_ok());
+    }
+    // No bond forfeiture at launch: a double vote ejects the session key only.
+    for profile in [Profile::Main, Profile::Test, Profile::Dev] {
+        assert!(!profile::finality(profile, main).bond_forfeit);
+    }
     // The genesis id is fixed by the values and binds the premine recipient.
     let id = z0_node::node::genesis_id(&p).unwrap();
     assert_eq!(z0_node::node::genesis_id(&p).unwrap(), id);
@@ -429,8 +562,8 @@ fn dev_suite_kinds_follow_upstream_suites() {
         profile::genesis_params(Profile::Dev, &o).unwrap()
     };
     let zk = with(&["no-quantus-anchor"]);
-    assert_eq!((zk.payment_suites[0].kind.as_str(), zk.payment_suites[0].params_id.as_str()), ("pa2-d2-pqzk", "fork-pq128-zk-m5pre"));
-    assert_eq!((zk.stake_suites[0].kind.as_str(), zk.stake_suites[0].params_id.as_str()), ("sa2-pqzk", "fork-pq128-zk-m5pre"));
+    assert_eq!((zk.payment_suites[0].kind.as_str(), zk.payment_suites[0].params_id.as_str()), ("pa2-d2-pqzk", "fork-pq128-zk-m5pre-k2-list4"));
+    assert_eq!((zk.stake_suites[0].kind.as_str(), zk.stake_suites[0].params_id.as_str()), ("sa2-pqzk", "fork-pq128-zk-m5pre-k2-list4"));
     profile::check(&zk).unwrap();
     let up = with(&["no-quantus-anchor", "upstream-suites"]);
     assert_eq!((up.payment_suites[0].kind.as_str(), up.payment_suites[0].params_id.as_str()), ("pa2-v1", "upstream-100bit-ls20"));
@@ -459,7 +592,7 @@ fn dev_with_mainnet_rules_refuses_consensus_changes() {
         profile::check(&p).unwrap_err()
     };
     bad(&|p| p.payment_window = 240);
-    bad(&|p| p.finality_depth = Some(20));
+    bad(&|p| p.finality_depth = Some(60));
     bad(&|p| p.aux_chain_id = 0x7A30);
     bad(&|p| p.scrypt_target_bits = None);
     bad(&|p| p.network = "my-net".into());
@@ -493,11 +626,9 @@ fn mine_qpow_paying(node: &mut Node, time: u64, preimage: [u8; 32]) -> Result<Su
     node.submit(&t.header.to_bytes(), &seal.to_bytes(), &t.body_bytes(), time).map_err(|e| format!("{e:?}"))
 }
 
-/// Owner-signed registry update on a dev node (deterministic dev keys, delay 20): submitted by
-/// RPC, mined, pending with a countdown, then in force; the old Quantus treasury is refused from
-/// the activation height, and a restart replays to the same state.
+/// A signed registry update cannot move a treasury: the node refuses it at submission.
 #[test]
-fn a_registry_update_changes_the_quantus_treasury_at_activation() {
+fn a_registry_update_cannot_change_a_treasury() {
     use z0_ledger::governance::{dev_key, ActionKind, RegistryUpdate, DEV_DELAY};
     use z0_mining::governance::{encode_set_treasury, TreasuryTarget};
     let d = dir("dev-governance");
@@ -505,50 +636,20 @@ fn a_registry_update_changes_the_quantus_treasury_at_activation() {
     o.anchoring.as_mut().unwrap().chains.retain(|c| c.id == z0_node::anchoring::ID_DOGE);
     o.genesis_time = rpc::now() - 7200;
     let p = profile::genesis_params(Profile::Dev, &o).unwrap();
-    assert!(p.governance.as_ref().unwrap().uses_dev_keys());
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(d.join(Profile::Dev.file()), serde_json::to_vec_pretty(&p).unwrap()).unwrap();
     let (node, _) = Node::open(&d, rpc::now()).unwrap();
-    let new = [0x6B; 32];
     let ctx = node.chain().ledger().governance_context();
-    let mut u = RegistryUpdate::new(0, 1 + DEV_DELAY, ActionKind::SetTreasury, encode_set_treasury(TreasuryTarget::Quantus, &new));
+    let mut u = RegistryUpdate::new(0, 1 + DEV_DELAY, ActionKind::SetTreasury, encode_set_treasury(TreasuryTarget::Quantus, &[0x6B; 32]));
     for i in [0u8, 2] {
         u.add_signature(i, dev_key(i).sign(&ctx, &u.signing_bytes()).unwrap());
     }
     let shared = std::sync::Mutex::new(node);
     let r = rpc::handle(&shared, &json!({"method": "submitregistryupdate", "params": {"update_hex": hex::encode(u.to_bytes())}}));
-    assert!(r["error"].is_null(), "{r}");
-    let mut node = shared.into_inner().unwrap();
-    let mut time = o.genesis_time;
-    let old = TreasuryParams::dev().quantus_rewards_preimage;
-    time += 30;
-    assert_eq!(mine_qpow_paying(&mut node, time, old).unwrap(), Submitted::Extended);
-    let shared = std::sync::Mutex::new(node);
-    let reg = rpc::handle(&shared, &json!({"method": "getregistry"}))["result"].clone();
-    assert_eq!(reg["governance"]["threshold"], json!(2));
-    assert_eq!(reg["pending"][0]["action"], json!("set_treasury"));
-    assert_eq!(reg["pending"][0]["blocks_left"], json!(DEV_DELAY - 1));
-    assert_eq!(reg["treasury"]["quantus_rewards_preimage"], json!(hex::encode(old)));
-    let mut node = shared.into_inner().unwrap();
-    while node.height() < DEV_DELAY {
-        time += 30;
-        mine_qpow_paying(&mut node, time, old).unwrap();
-    }
-    // The next block is at the activation height: the old treasury is refused.
-    time += 30;
-    assert!(mine_qpow_paying(&mut node, time, old).is_err());
-    assert_eq!(mine_qpow_paying(&mut node, time, new).unwrap(), Submitted::Extended);
-    let shared = std::sync::Mutex::new(node);
+    assert!(r["error"].to_string().contains("hard fork"), "{r}");
     let reg = rpc::handle(&shared, &json!({"method": "getregistry"}))["result"].clone();
     assert_eq!(reg["pending"], json!([]));
-    assert_eq!(reg["history"][0]["status"], json!("applied"));
-    let info = rpc::handle(&shared, &json!({"method": "getinfo"}))["result"].clone();
-    assert_eq!(info["quantus_treasury_preimage"], json!(hex::encode(new)));
-    let node = shared.into_inner().unwrap();
-    let (tip, digest) = (node.chain().ledger().tip_id(), node.chain().ledger().state_digest());
-    drop(node);
-    let (node, _) = Node::open(&d, rpc::now()).unwrap();
-    assert_eq!((node.chain().ledger().tip_id(), node.chain().ledger().state_digest()), (tip, digest));
+    assert_eq!(reg["treasury"]["quantus_rewards_preimage"], json!(hex::encode(TreasuryParams::dev().quantus_rewards_preimage)));
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -598,7 +699,7 @@ fn a_dev_node_with_mainnet_rules_mines_v2_blocks_and_replays_them() {
     let node = shared.into_inner().unwrap();
     // The witness index holds the premine note.
     let premine = node.chain().ledger().genesis_body().reward_outputs[0];
-    assert_eq!(node.leaves().unwrap().find(&premine), Some(0));
+    assert_eq!(node.leaves().unwrap().find(node.chain().ledger(), &premine), Some(0));
     // Unlocked premine: an ordinary origin, so no reward maturity.
     let path = node.leaves().unwrap().origin_path(node.chain().ledger(), &premine, 3).unwrap();
     assert!(!path.leaf.reward);
@@ -629,7 +730,7 @@ fn payout_names_are_dev_only() {
 /// 2880 / 20,160 under mainnet rules, and the genesis tool takes only an sa2-main manifest.
 #[test]
 fn mainnet_rules_stake_with_main_relation_parameters() {
-    let main = z0_stake::StakeParams { epoch_blocks: 2880, reward_maturity_blocks: 20_160, note_version: 3 };
+    let main = z0_stake::StakeParams { epoch_blocks: 2880, reward_maturity_blocks: MAIN_MATURITY, note_version: 3 };
     let mut p = profile::genesis_params(Profile::Dev, &options(&["no-quantus-anchor", "no-proof-suites", "native-stake"])).unwrap();
     p.dev_stake_native = true;
     profile::check(&p).unwrap();

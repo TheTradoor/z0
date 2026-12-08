@@ -222,6 +222,8 @@ pub struct NodeInfo {
     /// The chain's fee floor as (atoms per payment, atoms per input and per output); `None`:
     /// no floor.
     pub fee_floor: Option<(u64, u64)>,
+    /// The chain's genesis time; 0 when the node does not report it.
+    pub genesis_time: u64,
 }
 
 impl NodeInfo {
@@ -276,6 +278,7 @@ pub fn node_info(rpc: &mut dyn NodeRpc) -> Result<NodeInfo, WalletError> {
         registry_burn: v.get("registry").and_then(|r| r.get("burn")).and_then(Value::as_u64),
         registry_activation: v.get("registry").and_then(|r| r.get("activation_height")).and_then(Value::as_u64).unwrap_or(0),
         fee_floor: v.get("fee_floor").and_then(|f| Some((f.get("base")?.as_u64()?, f.get("per_item")?.as_u64()?))),
+        genesis_time: opt_u64("genesis_time"),
     })
 }
 
@@ -520,6 +523,25 @@ fn below_finality(common: u64, finalized: u64) -> WalletError {
     ))
 }
 
+/// Fastest the chain can grow: three families, each at least 30 s between its blocks.
+const MIN_SECONDS_PER_BLOCK: u64 = 10;
+
+/// Whether the scan state belongs to an earlier chain of the same network, one that was
+/// started again from a new genesis. A state that knows its genesis time compares it; an older
+/// state without one is on another chain when the node's chain is too young to have reached
+/// the scanned height.
+fn on_another_chain(scan: &crate::scan::ScanState, genesis_time: u64, now: u64) -> bool {
+    let Some(cursor) = scan.cursor() else { return false };
+    if genesis_time == 0 {
+        return false;
+    }
+    if scan.genesis_time != 0 {
+        return scan.genesis_time != genesis_time;
+    }
+    let reachable = now.saturating_sub(genesis_time).saturating_add(600) / MIN_SECONDS_PER_BLOCK;
+    cursor.height > reachable
+}
+
 /// Rewind the scan state to the highest block it shares with the node's best chain. Only a
 /// block id that differs from the scanned one moves the wallet back, and never below the
 /// finalized height: a node that is behind or has gaps changes nothing.
@@ -576,6 +598,14 @@ pub fn sync(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<SyncReport, Wa
     // reported by the node on a dev network.
     let chain_timing = crate::ChainTiming::for_network(wallet.network()).unwrap_or_else(|| crate::ChainTiming::from_node(rpc));
     let mut report = SyncReport { tip_height: info.height, ..SyncReport::default() };
+    if on_another_chain(wallet.scan(), info.genesis_time, now_unix()) {
+        // The network started again from a new genesis: nothing scanned so far is on it.
+        report.rewound_blocks += wallet.scan().next_height();
+        let scan = wallet.scan_mut();
+        scan.reset();
+        scan.finalized = 0;
+        scan.anchor = 0;
+    }
     if rpc.third_party() {
         report.warnings.push(UNVERIFIED_NODE.to_string());
     }
@@ -620,6 +650,9 @@ pub fn sync(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<SyncReport, Wa
     scan.finalized = info.finalized_height.min(scanned_tip);
     scan.anchor = info.anchor_height.min(scanned_tip);
     scan.reward_maturity = chain_timing.reward_maturity;
+    if info.genesis_time != 0 {
+        scan.genesis_time = info.genesis_time;
+    }
     let (expired, completed) = scan.settle_pending(scanned_tip);
     report.expired_pending = expired;
     report.completed_pending = completed;
@@ -629,6 +662,23 @@ pub fn sync(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<SyncReport, Wa
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_restarted_chain_is_recognised() {
+        let now = 2_000_000_000;
+        let mut s = crate::scan::ScanState::default();
+        assert!(!on_another_chain(&s, now - 3_600, now), "nothing scanned yet");
+        s.recent.push(crate::scan::BlockRef { height: 16_780, id: "00".into() });
+        // An older state without a genesis time: the node's chain is an hour old.
+        assert!(on_another_chain(&s, now - 3_600, now));
+        // The node's chain is old enough to be the same one, only behind.
+        assert!(!on_another_chain(&s, now - 30 * 86_400, now));
+        // A node that does not report its genesis time changes nothing.
+        assert!(!on_another_chain(&s, 0, now));
+        s.genesis_time = now - 30 * 86_400;
+        assert!(!on_another_chain(&s, now - 30 * 86_400, now));
+        assert!(on_another_chain(&s, now - 3_600, now));
+    }
 
     /// A local port and what the peer behind it does with one request.
     pub(crate) fn peer(act: impl FnOnce(std::net::TcpStream) + Send + 'static) -> (String, std::thread::JoinHandle<()>) {

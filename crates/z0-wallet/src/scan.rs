@@ -188,6 +188,9 @@ pub struct ScanState {
     /// First height to scan (a restore's `--birthday`; 0 scans from genesis).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub birthday: u64,
+    /// Genesis time of the chain this state was scanned on (0: not yet known).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub genesis_time: u64,
     /// Note commitment (hex) -> subaddress index, for notes paid to a subaddress (index 0, the
     /// primary address, is not stored).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

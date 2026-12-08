@@ -1141,6 +1141,7 @@ mod tests {
             registry_burn: Some(burn),
             registry_activation: 0,
             fee_floor: None,
+            genesis_time: 0,
         }
     }
 

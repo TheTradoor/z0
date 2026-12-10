@@ -147,7 +147,7 @@ fn dev_profile_pages() {
 
     // Treasury without a registry; supply without premine or founders.
     let page = html(&ex, "/treasury", "");
-    assert!(page.contains("no anchoring registry") && page.contains("76a914") && page.contains("revenue log") && page.contains("Cumulative burns") && !page.contains("Registration burns"));
+    assert!(page.contains("no anchoring registry") && page.contains("76a914") && !page.contains("Balance</th>") && page.contains("Burned supply by block height") && !page.contains("Registration burns"));
     let sup = json(&ex, "/api/page/supply", "");
     assert_eq!((sup["roles"][3]["role"].as_str(), sup["roles"][3]["amount"].as_u64(), sup["roles"].as_array().unwrap().len()), (Some("premine"), Some(0), 4));
     assert_eq!(sup["schedule"]["points"].as_array().unwrap().len(), 121);
@@ -236,10 +236,24 @@ fn mainnet_rules_profile_pages() {
     assert_eq!((t["chains"][0]["address"].as_str(), t["chains"][0]["script_kind"].as_str()), (Some(fake::DGB_ADDRESS), Some("P2WPKH")));
     assert_eq!((t["chains"][1]["address"].as_str(), t["chains"][1]["script_kind"].as_str()), (Some(fake::DOGE_ADDRESS), Some("P2PKH")));
     assert_eq!((t["chains"][2]["address"].as_str(), t["chains"][2]["script_kind"].as_str()), (Some(fake::QTC_ADDRESS), Some("account")));
-    assert_eq!(t["revenue"]["available"], false);
+    assert!(t["balances"].is_null(), "no balances file configured");
     let page = html(&ex, "/treasury", "");
     assert!(page.contains(fake::DGB_ADDRESS) && page.contains(fake::DOGE_ADDRESS) && page.contains(fake::QTC_ADDRESS) && page.contains(fake::QTC_ACCOUNT) && !page.contains("see script"));
     assert!(!page.contains("Treasury share") && !page.contains("Fees burned") && !page.contains("fees now go to"));
+
+    // Treasury balances from the feed file: shown while fresh, a dash for a chain it lacks.
+    let file = std::env::temp_dir().join(format!("z0-explorer-balances-{}.json", std::process::id()));
+    let now = chain.now();
+    std::fs::write(&file, serde_json::json!({"updated": now - 600, "chains": {"DGB": {"balance": 490.32672856}, "DOGE": {"balance": 0.0}}}).to_string()).unwrap();
+    let (ex2, _) = explorer(&chain, History::memory());
+    let ex2 = ex2.with_treasury_balances(file.clone());
+    let t = json(&ex2, "/api/page/treasury", "");
+    assert_eq!((t["balances"]["age_seconds"].as_u64(), t["balances"]["chains"]["DGB"]["balance"].as_f64()), (Some(600), Some(490.32672856)));
+    let page = html(&ex2, "/treasury", "");
+    assert!(page.contains("Balance</th>") && page.contains("490.32672856 DGB") && page.contains("0.00 DOGE") && page.contains("updated 10 min ago"), "{page}");
+    std::fs::write(&file, serde_json::json!({"updated": now - 3 * 3600, "chains": {"DGB": {"balance": 1.0}}}).to_string()).unwrap();
+    assert!(json(&ex2, "/api/page/treasury", "")["balances"].is_null(), "older than two hours");
+    std::fs::remove_file(&file).unwrap();
 
     // Network: suites and their activation heights.
     let page = html(&ex, "/network", "");
@@ -528,10 +542,17 @@ fn burns_are_listed_with_subtotals_and_the_burn_address() {
         assert_eq!((b["burn_address"].as_str(), b["burn_list"].as_array().unwrap().len()), (Some(fake::BURN_ADDRESS), 3), "{path}");
         let page = html(&ex, &format!("/{path}"), "");
         check_document(&format!("/{path}"), &page, "");
-        for text in ["Burn outputs", "Registration burns", "300.00", "0.01", fake::BURN_ADDRESS, "Cumulative burns", "address registration", "burn output", "/block/341", &format!("/tx/{}", chain.payment_id(340, 1))] {
+        for text in ["Burn outputs", "Registration burns", "300.00", "0.01", fake::BURN_ADDRESS, "Burned supply by block height", "address registration", "burn output", "/block/341", &format!("/tx/{}", chain.payment_id(340, 1))] {
             assert!(page.contains(text), "{path}: {text}");
         }
     }
+    // The burn chart climbs from the blocks and ends at the burned supply.
+    let series = json(&ex, "/api/page/treasury", "")["burns"]["series"].clone();
+    let series = series.as_array().unwrap();
+    assert!(series.len() > 3, "{series:?}");
+    assert_eq!(series.last().unwrap()[1].as_u64(), Some(burned));
+    assert!(series.windows(2).all(|w| w[0][1].as_u64() <= w[1][1].as_u64()));
+    assert!(html(&ex, "/treasury", "").contains("aria-label=\"Burned supply\""));
     let supply = json(&ex, "/api/page/supply", "");
     assert_eq!(supply["circulating"].as_u64(), Some(supply["issued"].as_u64().unwrap() - burned));
     let home = html(&ex, "/", "");
@@ -653,6 +674,36 @@ fn pool_sums(chain: &Chain, pool: &str, keep: impl Fn(u64) -> bool, entry: impl 
         }
     }
     (treasury, pending, waiting)
+}
+
+#[test]
+fn blocks_show_transactions_and_the_pool() {
+    let chain = Arc::new(Chain::main(9000));
+    let (ex, _) = explorer(&chain, History::memory());
+    let names = z0_explorer::parse_pool_names(&format!(r#"{{"pools": [{{"name": "z0 pool", "address": "{}"}}, {{"name": "Second Pool", "address": "{}"}}]}}"#, fake::POOL_A_SHORT, fake::POOL_B)).unwrap();
+    let ex = ex.with_pool_names(names);
+    let page = json(&ex, "/api/page/blocks", "count=9");
+    for b in page["blocks"].as_array().unwrap() {
+        let h = b["height"].as_u64().unwrap();
+        let want = match chain.pool_of(h) {
+            a if a == fake::POOL_A => "z0 pool",
+            a if a == fake::POOL_B => "Second Pool",
+            _ => "Solo",
+        };
+        assert_eq!(b["pool"].as_str(), Some(want), "height {h}");
+        assert_eq!(b["transactions"].as_u64(), Some(b["payments"].as_u64().unwrap() + b["stake"].as_u64().unwrap()));
+    }
+    let page = html(&ex, "/blocks", "");
+    assert!(page.contains("<th>Pool</th>") && page.contains("z0 pool") && page.contains("Second Pool") && page.contains(">Solo<"));
+    assert!(page.contains("<th class=\"n\">Transactions</th>") && !page.contains("Stake txs") && page.contains(" staking\""));
+    let home = html(&ex, "/", "");
+    assert!(home.contains("<th>Pool</th>"));
+    assert!(z0_explorer::parse_pool_names(r#"{"pools": [{"name": "x"}]}"#).is_err());
+
+    // Without pool names: no Pool column.
+    let (plain, _) = explorer(&chain, History::memory());
+    let page = html(&plain, "/blocks", "");
+    assert!(!page.contains("<th>Pool</th>") && page.contains("Transactions"));
 }
 
 #[test]

@@ -28,6 +28,9 @@ fn u(v: &Value) -> u64 {
     v.as_u64().unwrap_or(0)
 }
 
+/// Burns listed per page on the treasury and supply pages.
+const BURNS_PER_PAGE: u64 = 20;
+
 pub fn emission_by_name(name: &str) -> Option<&'static EmissionParams> {
     match name {
         "dev" => Some(EmissionParams::dev()),
@@ -163,6 +166,7 @@ impl Explorer {
                     stake: u(&r["stake"]),
                     size: u(&r["size"]),
                     fees: u(&r["fees"]),
+                    miner: r["miner"].as_u64(),
                     target: r["target_hex"].as_str().map(str::to_string),
                     payment_ids,
                 });
@@ -400,10 +404,60 @@ impl Explorer {
             },
             "reduction": em.map(|e| reduction(e, height)),
             "mempool": {"count": mempool["count"].as_u64().or(info["mempool"].as_u64()), "bytes": mempool["bytes"]},
-            "latest_blocks": latest["blocks"],
+            "latest_blocks": self.tag_blocks(&latest["blocks"]),
             "latest_payments": payments,
             "charts": {"blocks_per_hour": self.blocks_per_hour(48), "activity_per_day": self.activity_per_day(14)},
         }))
+    }
+
+    /// Block rows with `transactions` (payments and stake transactions) and, when pool names are
+    /// configured, `pool`: the pool whose payout address the block pays, `Solo` for any other
+    /// address, null when the node does not say.
+    fn tag_blocks(&self, blocks: &Value) -> Value {
+        let mut rows: Vec<Value> = blocks.as_array().cloned().unwrap_or_default();
+        for r in &mut rows {
+            r["transactions"] = json!(u(&r["payments"]) + u(&r["stake"]));
+        }
+        if self.pool_names.is_empty() || rows.is_empty() {
+            return Value::Array(rows);
+        }
+        let heights: Vec<u64> = rows.iter().map(|r| u(&r["height"])).collect();
+        let (lo, hi) = (*heights.iter().min().unwrap(), *heights.iter().max().unwrap());
+        let share = self.opt("getpoolshare", json!({"from_height": lo, "to_height": hi}));
+        let mut paid: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+        for x in share["rows"].as_array().into_iter().flatten() {
+            if let (Some(h), Some(a)) = (x["height"].as_u64(), x["pool_address"].as_str()) {
+                paid.entry(h).or_insert_with(|| a.to_string());
+            }
+        }
+        let known = share["rows"].is_array();
+        let names = self.pool_long_names();
+        for r in &mut rows {
+            let h = u(&r["height"]);
+            r["pool"] = match paid.get(&h) {
+                Some(a) => json!(names.iter().find(|(_, l)| l == a).map_or("Solo", |(n, _)| n.as_str())),
+                None if known && h > 0 => json!("Solo"),
+                None => Value::Null,
+            };
+        }
+        Value::Array(rows)
+    }
+
+    /// The configured pools with their long payout addresses (short ones resolved once).
+    fn pool_long_names(&self) -> Vec<(String, String)> {
+        let mut cache = self.pool_long.lock().unwrap();
+        self.pool_names
+            .iter()
+            .map(|(name, a)| {
+                if !cache.contains_key(a) {
+                    let long = self.opt("resolveaddress", json!({"address": a}))["address"].as_str().map(str::to_string);
+                    if let Some(l) = long {
+                        cache.insert(a.clone(), l);
+                    }
+                }
+                (name.clone(), cache.get(a).cloned().unwrap_or_else(|| a.clone()))
+            })
+            .collect()
     }
 
     pub fn page_blocks(&self, from: Option<u64>, count: u64) -> Result<Value, WalletError> {
@@ -421,7 +475,7 @@ impl Explorer {
             "justified_height": finality["justified_height"],
             "depth_hint_height": finality["depth_hint_height"],
             "count": count,
-            "blocks": page["blocks"],
+            "blocks": self.tag_blocks(&page["blocks"]),
             "newer_from": (first < tip).then(|| tip.min(first + count)),
             "older_from": last.checked_sub(1),
         }))
@@ -711,7 +765,7 @@ impl Explorer {
             "issued": issued,
             "burned": burned,
             "circulating": issued.saturating_sub(burned),
-            "burns": self.burns(&supply),
+            "burns": self.burns(&supply, 0),
             "remaining": supply["remaining"],
             "reserved_staking": supply["reserved_staking"],
             "issued_percent": issued as f64 * 100.0 / ISSUANCE_CAP_ATOMIC as f64,
@@ -726,10 +780,13 @@ impl Explorer {
 
     /// Burns as the Supply and Treasury pages show them: the supply's burned total, both kinds
     /// as separate subtotals, the burn address and the newest burns (`getburns`).
-    fn burns(&self, supply: &Value) -> Value {
-        let burns = self.opt("getburns", json!({"count": 100}));
+    fn burns(&self, supply: &Value, from: u64) -> Value {
+        let burns = self.opt("getburns", json!({"from": from, "count": BURNS_PER_PAGE}));
+        let recent = if from == 0 { self.opt("getburns", json!({"count": 1000})) } else { burns.clone() };
         let supported = burns["supported"] == true;
+        let series = self.burn_series(supply, &recent["burns"]);
         json!({
+            "series": series.iter().map(|(h, b)| json!([h, b])).collect::<Vec<_>>(),
             "supported": supported,
             "burned": supply["burned"],
             "outputs": burns["outputs"],
@@ -744,10 +801,48 @@ impl Explorer {
                 json!("not on this network: burns need notes of version 3 (docs/issuance.md, Burns)")
             },
             "burn_list": burns["burns"],
+            "page": {"from": from, "count": BURNS_PER_PAGE, "total": burns["count"]},
         })
     }
 
-    pub fn page_treasury(&self) -> Result<Value, WalletError> {
+    /// Total burned by height: per block the fees the miner did not receive (the fee floor and
+    /// registration burns), plus burn outputs. What the history does not cover sits at its start,
+    /// so the last point is the burned supply.
+    fn burn_series(&self, supply: &Value, list: &Value) -> Vec<(u64, u64)> {
+        let Some(em) = emission_by_name(supply["emission"].as_str().unwrap_or("dev")) else { return Vec::new() };
+        let mut per_block: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        let history = self.history.lock().unwrap();
+        for b in history.blocks() {
+            let Some(miner) = b.miner else { continue };
+            if b.height == 0 || b.fees == 0 {
+                continue;
+            }
+            let base = split(em, b.height, em.base_subsidy(b.height).atomic()).0;
+            let burned = b.fees.saturating_sub(miner.saturating_sub(base));
+            if burned > 0 {
+                *per_block.entry(b.height).or_default() += burned;
+            }
+        }
+        for x in list.as_array().into_iter().flatten() {
+            if x["kind"] == "output" {
+                if let (Some(h), Some(a)) = (x["height"].as_u64(), x["amount"].as_u64()) {
+                    *per_block.entry(h).or_default() += a;
+                }
+            }
+        }
+        let total = u(&supply["burned"]);
+        let counted: u64 = per_block.values().sum();
+        let mut sum = total.saturating_sub(counted);
+        let start = history.first().map_or(0, |b| b.height);
+        let mut out = vec![(start, sum)];
+        for (h, a) in per_block {
+            sum += a;
+            out.push((h, sum));
+        }
+        out
+    }
+
+    pub fn page_treasury(&self, burns_from: u64) -> Result<Value, WalletError> {
         let (info, supply, _) = self.base()?;
         let anchors = self.opt("getanchorstate", json!({}));
         let chains: Vec<Value> = anchors["chains"]
@@ -774,11 +869,24 @@ impl Explorer {
             "chains": chains,
             // Pre-registry treasury values the node still reports (dev mining rules).
             "legacy": {"sha256d_treasury_script": info["sha256d_treasury_script"], "quantus_treasury_preimage": info["quantus_treasury_preimage"]},
-            "burns": self.burns(&supply),
+            "burns": self.burns(&supply, burns_from),
             // Null from a z0d without registry updates (docs/governance.md).
             "registry": self.registry(&info),
-            "revenue": {"available": false, "note": "The pool's public revenue log (parent-chain blocks found, treasury receipts, buybacks and burns) is not published yet. This feed stays empty until it is."},
+            "balances": self.treasury_balances(),
         }))
+    }
+
+    /// The balances file of scripts/treasury-balances.py, or null when none is configured, it
+    /// cannot be read or it is more than two hours old.
+    fn treasury_balances(&self) -> Value {
+        let Some(path) = &self.treasury_balances else { return Value::Null };
+        let Ok(text) = std::fs::read_to_string(path) else { return Value::Null };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else { return Value::Null };
+        let updated = v["updated"].as_u64().unwrap_or(0);
+        if !v["chains"].is_object() || updated + 7200 < self.now() {
+            return Value::Null;
+        }
+        json!({"updated": updated, "age_seconds": self.now().saturating_sub(updated), "chains": v["chains"]})
     }
 
     pub fn page_network(&self) -> Result<Value, WalletError> {

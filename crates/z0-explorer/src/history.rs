@@ -30,6 +30,8 @@ pub struct BlockRec {
     pub stake: u64,
     pub size: u64,
     pub fees: u64,
+    /// The miner note amount (`miner`); `None` in records of an older explorer.
+    pub miner: Option<u64>,
     /// Big-endian hex target, when the node reports one (`target_hex`; an older z0d has none).
     pub target: Option<String>,
     /// Ids of the block's payments (public), so a payment id can be searched.
@@ -38,7 +40,7 @@ pub struct BlockRec {
 
 impl BlockRec {
     pub fn to_json(&self) -> Value {
-        json!({"h": self.height, "id": self.id, "t": self.time, "f": self.family, "p": self.payments, "s": self.stake, "z": self.size, "fee": self.fees, "tg": self.target, "pids": self.payment_ids})
+        json!({"h": self.height, "id": self.id, "t": self.time, "f": self.family, "p": self.payments, "s": self.stake, "z": self.size, "fee": self.fees, "m": self.miner, "tg": self.target, "pids": self.payment_ids})
     }
 
     pub fn from_json(v: &Value) -> Option<Self> {
@@ -51,6 +53,7 @@ impl BlockRec {
             stake: v["s"].as_u64().unwrap_or(0),
             size: v["z"].as_u64().unwrap_or(0),
             fees: v["fee"].as_u64().unwrap_or(0),
+            miner: v["m"].as_u64(),
             target: v["tg"].as_str().map(str::to_string),
             payment_ids: v["pids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
         })
@@ -276,7 +279,7 @@ mod tests {
     use super::*;
 
     fn rec(h: u64) -> BlockRec {
-        BlockRec { height: h, id: format!("{h:0128x}"), time: 1000 + 30 * h, family: Some("sha256d".into()), payments: 1, stake: 0, size: 900, fees: 5, target: None, payment_ids: vec![format!("{:0128x}", h + 1000)] }
+        BlockRec { height: h, id: format!("{h:0128x}"), time: 1000 + 30 * h, family: Some("sha256d".into()), payments: 1, stake: 0, size: 900, fees: 5, miner: None, target: None, payment_ids: vec![format!("{:0128x}", h + 1000)] }
     }
 
     #[test]

@@ -172,6 +172,16 @@ Enable it with `systemctl enable --now z0-pool-status.timer`. `--days` should co
 }}
 ```
 
+## Treasury balances
+
+With `--treasury-balances FILE` the Treasury page shows the balance of each parent chain treasury address and the age of the figures. The file comes from `scripts/treasury-balances.py`, run every 10 minutes by a timer:
+
+```
+scripts/treasury-balances.py --qtc-rpc http://127.0.0.1:9945 > balances.json.tmp && mv balances.json.tmp balances.json
+```
+
+DigiByte, Litecoin and Dogecoin balances come from public block explorers, Quantus from a local Quantus node. The file is read on every request; figures older than two hours are not shown. Without the option the column is left out.
+
 ## Node fields the explorer uses
 
 z0d reports these since the explorer fields were added. The explorer reads each one optionally, so it still works against an older z0d and then shows "not reported" for it:

@@ -41,6 +41,22 @@ pub struct Explorer {
     clock: Clock,
     pub(crate) pool_share: Option<pools::Config>,
     pub(crate) pool_cache: Mutex<pools::Cache>,
+    pub(crate) treasury_balances: Option<std::path::PathBuf>,
+    /// (name, payout address as configured) and the long form of short ones once resolved.
+    pub(crate) pool_names: Vec<(String, String)>,
+    pub(crate) pool_long: Mutex<std::collections::HashMap<String, String>>,
+}
+
+/// The `--pool-names` file: {"pools": [{"name": "...", "address": "z01..."}]}.
+pub fn parse_pool_names(text: &str) -> Result<Vec<(String, String)>, String> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for p in v["pools"].as_array().ok_or("`pools` must be a list")? {
+        let name = p["name"].as_str().filter(|s| !s.is_empty()).ok_or("every pool needs a `name`")?;
+        let address = p["address"].as_str().filter(|s| s.starts_with("z0")).ok_or("every pool needs a z0 `address`")?;
+        out.push((name.to_string(), address.to_string()));
+    }
+    Ok(out)
 }
 
 /// One documented API endpoint (the API page and `/api/docs` are generated from this list).
@@ -95,7 +111,7 @@ pub const API_DOCS: &[ApiDoc] = &[
     ApiDoc { group: "Supply", path: "/api/issuance", summary: "z0d getissuance: cumulative issuance sampled evenly over the chain.", params: &[("points", "samples; default 200, 2 to 1000")], example: Example::Fixed("/api/issuance?points=3") },
     ApiDoc { group: "Supply", path: "/api/devfund", summary: "z0d getdevfund: the development fund's coinbase notes, newest first.", params: &[("from", "receipts to skip; default 0"), ("count", "receipts to return; default 100, at most 1000")], example: Example::Fixed("/api/devfund?count=2") },
     ApiDoc { group: "Supply", path: "/api/burns", summary: "z0d getburns: every burn, newest first (`kind` is `output` for a payment to the burn address, `registration` for the burn of an address registration), with the totals of both kinds and the burn address.", params: &[("from", "burns to skip; default 0"), ("count", "burns to return; default 100, at most 1000")], example: Example::Fixed("/api/burns?count=2") },
-    ApiDoc { group: "Treasury", path: "/api/page/treasury", summary: "Parent-chain treasury scripts and addresses from the registry, burned supply and fees, the burn list, the revenue feed placeholder.", params: &[], example: Example::Fixed("/api/page/treasury") },
+    ApiDoc { group: "Treasury", path: "/api/page/treasury", summary: "Parent-chain treasury scripts and addresses from the registry, burned supply and fees, the burn list 20 at a time from `burns` (newest first), the treasury balances when configured.", params: &[("burns", "offset into the burn list, default 0")], example: Example::Fixed("/api/page/treasury") },
     ApiDoc { group: "Treasury", path: "/api/registry", summary: "z0d getregistry: the registry key set, treasuries and anchor chains in force, scheduled changes with blocks left, change history.", params: &[], example: Example::Fixed("/api/registry") },
     ApiDoc { group: "Pool share", path: "/api/page/pools", summary: "The pools of the explorer's pool-share.json: blocks this week, treasury revenue per parent coin, the share due and the payouts so far.", params: &[], example: Example::Fixed("/api/page/pools") },
     ApiDoc { group: "Pool share", path: "/api/page/pool/<address>", summary: "One listed pool by its payout address: weekly totals with payouts and their transactions, then its blocks with parent coin, parent hash, status (matured, waiting or orphaned, from the status file of scripts/pool-share.sh), treasury amount and share. The pool page links it as its download.", params: &[], example: Example::None },
@@ -169,7 +185,7 @@ impl Explorer {
 
     pub fn with_history(node: NodeFactory, history: History) -> Self {
         let clock: Clock = Arc::new(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
-        Self { node, history: Mutex::new(history), clock, pool_share: None, pool_cache: Mutex::new(pools::Cache::default()) }
+        Self { node, history: Mutex::new(history), clock, pool_share: None, pool_cache: Mutex::new(pools::Cache::default()), treasury_balances: None, pool_names: Vec::new(), pool_long: Mutex::new(Default::default()) }
     }
 
     /// Replace the clock (tests render pages at a fixed time).
@@ -181,6 +197,18 @@ impl Explorer {
     /// List the pools of a `pool-share.json` on the pool share pages.
     pub fn with_pool_share(mut self, config: pools::Config) -> Self {
         self.pool_share = Some(config);
+        self
+    }
+
+    /// Tag the blocks in the block lists with these pools (name, payout address).
+    pub fn with_pool_names(mut self, names: Vec<(String, String)>) -> Self {
+        self.pool_names = names;
+        self
+    }
+
+    /// Show the parent-chain treasury balances of this file on the treasury page.
+    pub fn with_treasury_balances(mut self, path: std::path::PathBuf) -> Self {
+        self.treasury_balances = Some(path);
         self
     }
 
@@ -219,7 +247,7 @@ impl Explorer {
             ["mining"] => page(self.page_mining(), html::render_mining),
             ["staking"] => page(self.page_staking(), html::render_staking),
             ["supply"] => page(self.page_supply(), html::render_supply),
-            ["treasury"] => page(self.page_treasury(), html::render_treasury),
+            ["treasury"] => page(self.page_treasury(num(query, "burns").unwrap_or(0)), html::render_treasury),
             ["pools"] => page(self.page_pools(), html::render_pools),
             ["pool", key] => page(self.page_pool(&decode_component(key)), html::render_pool),
             ["network"] => page(self.page_network(), html::render_network),
@@ -345,7 +373,7 @@ impl Explorer {
             ["api", "page", "mining"] => self.page_mining(),
             ["api", "page", "staking"] => self.page_staking(),
             ["api", "page", "supply"] => self.page_supply(),
-            ["api", "page", "treasury"] => self.page_treasury(),
+            ["api", "page", "treasury"] => self.page_treasury(num(query, "burns").unwrap_or(0)),
             ["api", "page", "network"] => self.page_network(),
             ["api", "page", "pools"] => self.page_pools(),
             ["api", "page", "pool", key] => self.page_pool(&decode_component(key)),

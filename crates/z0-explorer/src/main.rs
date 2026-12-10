@@ -31,6 +31,14 @@ struct Cli {
     /// Status file of scripts/pool-share.sh --status-out, instead of `status_file` in the config.
     #[arg(long)]
     pool_status: Option<PathBuf>,
+    /// Treasury balances file of scripts/treasury-balances.py --json, read again on every
+    /// request. Balances older than two hours are not shown.
+    #[arg(long)]
+    treasury_balances: Option<PathBuf>,
+    /// Pool names for the block lists: {"pools": [{"name": "...", "address": "z01..."}]}, the
+    /// payout address short or long. A block paying another address shows as Solo.
+    #[arg(long)]
+    pool_names: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -56,6 +64,18 @@ fn main() -> ExitCode {
         None => z0_explorer::history::History::memory(),
     };
     let mut explorer = Explorer::with_history(factory, history);
+    if let Some(path) = &cli.pool_names {
+        match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| z0_explorer::parse_pool_names(&t)) {
+            Ok(names) => explorer = explorer.with_pool_names(names),
+            Err(e) => {
+                eprintln!("z0-explorer: {}: {e}", path.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(path) = cli.treasury_balances {
+        explorer = explorer.with_treasury_balances(path);
+    }
     if let Some(path) = &cli.pool_share {
         match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| z0_explorer::pools::Config::parse(&t)) {
             Ok(mut c) => {

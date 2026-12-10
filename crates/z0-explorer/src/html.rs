@@ -531,8 +531,18 @@ fn history_note(h: &Value) -> String {
 
 // Tables shared by pages
 
+fn tx_title(payments: &Value, stake: &Value) -> String {
+    let (p, s) = (payments.as_u64().unwrap_or(0), stake.as_u64().unwrap_or(0));
+    format!("{p} payment{}, {s} staking", if p == 1 { "" } else { "s" })
+}
+
 fn blocks_table(now: u64, blocks: &Value, finalized: &Value, justified: &Value, settled: &Value) -> String {
-    let mut o = String::from("<div class=\"card\"><table><tr><th>Height</th><th>Block id</th><th>Time</th><th>Algorithm</th><th class=\"n\">Miner reward</th><th class=\"n\">Payments</th><th class=\"n\">Stake txs</th><th class=\"n\">Fees</th><th class=\"n\">Size</th><th>Finality</th></tr>");
+    let pools = arr(blocks).iter().any(|b| b.get("pool").is_some());
+    let mut o = String::from("<div class=\"card\"><table><tr><th>Height</th><th>Block id</th><th>Time</th><th>Algorithm</th>");
+    if pools {
+        o.push_str("<th>Pool</th>");
+    }
+    o.push_str("<th class=\"n\">Miner reward</th><th class=\"n\">Transactions</th><th class=\"n\">Fees</th><th class=\"n\">Size</th><th>Finality</th></tr>");
     for b in arr(blocks) {
         let h = b["height"].as_u64().unwrap_or(0);
         let state = if finalized.as_u64().is_some_and(|f| h <= f) {
@@ -545,15 +555,22 @@ fn blocks_table(now: u64, blocks: &Value, finalized: &Value, justified: &Value, 
             "<span class=\"mute\">pending</span>"
         };
         o.push_str(&format!(
-            "<tr><td>{}</td><td class=\"mono\"><a href=\"/block/{h}\">{}</a></td><td title=\"{}\">{}</td><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{} B</td><td>{state}</td></tr>",
+            "<tr><td>{}</td><td class=\"mono\"><a href=\"/block/{h}\">{}</a></td><td title=\"{}\">{}</td><td>{}</td>{}<td class=\"n\">{}</td><td class=\"n\" title=\"{}\">{}</td><td class=\"n\">{}</td><td class=\"n\">{} B</td><td>{state}</td></tr>",
             block_link(&b["height"]),
             short(b["id"].as_str().unwrap_or("")),
             time(&b["time"]),
             ago(now, &b["time"]),
             family_label(&b["family"]),
+            if !pools {
+                String::new()
+            } else if let Some(p) = b["pool"].as_str() {
+                format!("<td><span class=\"badge{}\">{}</span></td>", if p == "Solo" { "" } else { " main" }, esc(p))
+            } else {
+                "<td><span class=\"mute\">-</span></td>".into()
+            },
             z(&b["miner"]),
-            n(&b["payments"]),
-            n(&b["stake"]),
+            tx_title(&b["payments"], &b["stake"]),
+            n(&b["transactions"]),
             z(&b["fees"]),
             n(&b["size"]),
         ));
@@ -1022,7 +1039,7 @@ pub fn render_supply(m: &Value) -> String {
 
 pub fn render_treasury(m: &Value) -> String {
     let c = &m["chrome"];
-    let mut b = String::from("<h1>Treasury</h1><p class=\"note\">Parent rewards buy Z0 on the open market. Miners are paid in Z0.</p>");
+    let mut b = String::from("<h1>Treasury</h1><p class=\"note\">For the first 3 years every merge mined parent block reward goes to these addresses. Treasury coins are sold for USDT, which buys Z0 on the open market at random times, and that Z0 is burned. Miners are paid in Z0.</p>");
     b.push_str("<h2>Parent-chain treasury addresses</h2>");
     if m["anchoring_enabled"] != true || arr(&m["chains"]).is_empty() {
         b.push_str("<p class=\"note\">This network has no anchoring registry.</p>");
@@ -1031,12 +1048,22 @@ pub fn render_treasury(m: &Value) -> String {
             b.push_str(&kv(&[("SHA256d treasury script", format!("<span class=\"mono\">{}</span>", s(&l["sha256d_treasury_script"]))), ("Quantus treasury preimage", format!("<span class=\"mono\">{}</span>", s(&l["quantus_treasury_preimage"])))]));
         }
     } else {
-        b.push_str("<div class=\"card\"><table><tr><th>Chain</th><th>Status</th><th>Treasury address</th><th>Output script (from the registry)</th></tr>");
+        let bal = &m["balances"];
+        b.push_str("<div class=\"card\"><table><tr><th>Chain</th><th>Status</th><th>Treasury address</th>");
+        if bal.is_object() {
+            b.push_str("<th class=\"r\">Balance</th>");
+        }
+        b.push_str("<th>Output script (from the registry)</th></tr>");
         for x in arr(&m["chains"]) {
+            let ticker = s(&x["ticker"]);
+            let balance = match bal["chains"][x["ticker"].as_str().unwrap_or("")]["balance"].as_f64() {
+                Some(v) => format!("<td class=\"r mono\" style=\"white-space:nowrap\">{} {ticker}</td>", parent_amount(v)),
+                None if bal.is_object() => "<td class=\"r mute\">-</td>".into(),
+                None => String::new(),
+            };
             b.push_str(&format!(
-                "<tr><td>{} <span class=\"mute\">{}</span></td><td>{}</td><td class=\"mono\">{}</td><td class=\"mono\">{} <span class=\"mute\">{}</span></td></tr>",
+                "<tr><td>{} <span class=\"mute\">{ticker}</span></td><td>{}</td><td class=\"mono\">{}</td>{balance}<td class=\"mono\">{} <span class=\"mute\">{}</span></td></tr>",
                 s(&x["name"]),
-                s(&x["ticker"]),
                 if x["active"] == true { "<span class=\"ok\">active</span>" } else { "<span class=\"mute\">inactive</span>" },
                 if x["address"].is_null() { "<span class=\"mute\">see script</span>".into() } else { s(&x["address"]) },
                 s(&x["treasury_script_hex"]),
@@ -1044,11 +1071,23 @@ pub fn render_treasury(m: &Value) -> String {
             ));
         }
         b.push_str("</table></div>");
+        if bal.is_object() {
+            b.push_str(&format!(
+                "<p class=\"note\">Balances from public block explorers, updated {} ago.</p>",
+                dur(bal["age_seconds"].as_u64().unwrap_or(0))
+            ));
+        }
     }
     b.push_str(&registry_changes(&m["registry"]));
     b.push_str(&burns_section(&m["burns"], c["height"].as_u64().unwrap_or(0)));
-    b.push_str(&format!("<h2>Revenue feed</h2><div class=\"card\"><p class=\"mute\">{}</p></div>", s(&m["revenue"]["note"])));
     layout("/treasury", "Treasury", c, &b, false)
+}
+
+/// A parent coin balance as the balances file gives it: 1,234.56 or 0.00012.
+fn parent_amount(v: f64) -> String {
+    let cents = format!("{:.8}", v.fract());
+    let frac = cents.trim_start_matches('0').trim_start_matches('.').trim_end_matches('0');
+    format!("{}.{frac:0<2}", num(v.trunc() as u64))
 }
 
 /// A parent coin amount in base units with its decimals: 1,234.5 DGB.
@@ -1202,23 +1241,33 @@ fn burns_section(bu: &Value, tip: u64) -> String {
         b.push_str(&tile("Registration burns", &format!("{} Z0", z(&bu["registrations"]))));
     }
     b.push_str("</div>");
-    // Cumulative burns by height, from the newest-first list (a flat line until the first burn).
-    let mut events: Vec<(u64, u64)> = arr(&bu["burn_list"]).iter().filter_map(|x| Some((x["height"].as_u64()?, x["amount"].as_u64()?))).collect();
-    events.sort_unstable();
-    let mut total = 0u64;
-    let mut points = vec![(0.0, 0.0)];
-    for (h, a) in &events {
-        points.push((*h as f64, total as f64 / ATOMS as f64));
-        total += a;
-        points.push((*h as f64, total as f64 / ATOMS as f64));
+    // Total burned by height from the history snapshots, from just before the first burn to the
+    // tip, ending at the burned supply above.
+    let series: Vec<(u64, u64)> = arr(&bu["series"]).iter().filter_map(|p| Some((p[0].as_u64()?, p[1].as_u64()?))).collect();
+    let end = tip.max(series.last().map_or(0, |p| p.0)).max(1);
+    // From just before the first burn, as steps: a block's burn shows at its height.
+    let first = series.iter().position(|p| p.1 > 0).unwrap_or(series.len());
+    let lead = if first > 0 { series[first - 1].1 } else { 0 };
+    let start = series.get(first).map_or(0, |p| p.0.saturating_sub(((end - p.0) / 40).max(1)));
+    let rest = &series[first..];
+    let step = rest.len().div_ceil(240).max(1);
+    let mut points = vec![(start as f64, lead as f64 / ATOMS as f64)];
+    for (i, &(h, v)) in rest.iter().enumerate() {
+        if i % step == 0 || i + 1 == rest.len() {
+            points.push((h as f64, v as f64 / ATOMS as f64));
+        }
     }
-    let end = tip.max(events.last().map_or(0, |e| e.0)).max(1);
-    points.push((end as f64, total as f64 / ATOMS as f64));
-    b.push_str(&format!(
-        "<div class=\"card\"><div class=\"l mute\">Cumulative burns by block height (Z0)</div>{}{}</div></div>",
-        line_chart("Cumulative burns", &[(0, points)], &["Burned"], &|m| if m >= 1e6 { format!("{:.1}M", m / 1e6) } else { format!("{m:.2}") }, &|h| format!("Height {}", num(h as u64)), "0", &num(end)),
-        legend(&[(0, "Burned, all kinds")])
-    ));
+    let last = rest.last().map_or(lead, |p| p.1);
+    points.push((end as f64, last as f64 / ATOMS as f64));
+    if points.len() < 3 {
+        b.push_str("<div class=\"card\"><div class=\"l mute\">Burned supply by block height (Z0)</div><p class=\"mute\">The chart fills in as the explorer records the burned supply.</p></div></div>");
+    } else {
+        b.push_str(&format!(
+            "<div class=\"card\"><div class=\"l mute\">Burned supply by block height (Z0)</div>{}{}</div></div>",
+            line_chart("Burned supply", &[(0, points)], &["Burned"], &|m| if m >= 1e6 { format!("{:.1}M", m / 1e6) } else { format!("{m:.2}") }, &|h| format!("Height {}", num(h as u64)), &num(start), &num(end)),
+            legend(&[(0, "Fee floor, registrations and burn outputs")])
+        ));
+    }
     if let Some(address) = bu["burn_address"].as_str() {
         b.push_str(&format!(
             "<div class=\"card\"><p>Burn address. No one can spend what is sent to it.</p><p class=\"mono\" style=\"word-break:break-all\">{}</p></div>",
@@ -1227,19 +1276,38 @@ fn burns_section(bu: &Value, tip: u64) -> String {
     }
     let list = arr(&bu["burn_list"]);
     if !list.is_empty() {
-        b.push_str("<div class=\"card\"><table><tr><th class=\"n\">Amount (Z0)</th><th>Kind</th><th>Block</th><th>Payment</th></tr>");
+        b.push_str("<div class=\"card\" id=\"burns\"><table><tr><th class=\"n\">Amount (Z0)</th><th>Kind</th><th>Block</th><th>Payment</th></tr>");
         for x in list {
             let id = x["payment_id"].as_str().unwrap_or("");
+            let payment = if id.is_empty() || id.bytes().all(|c| c == b'0') {
+                "<span class=\"mute\">-</span>".to_string()
+            } else {
+                format!("<a href=\"/tx/{}\">{}</a>", esc(id), short(id))
+            };
             b.push_str(&format!(
-                "<tr><td class=\"n\">{}</td><td>{}</td><td>{}</td><td class=\"mono\"><a href=\"/tx/{}\">{}</a></td></tr>",
+                "<tr><td class=\"n\">{}</td><td>{}</td><td>{}</td><td class=\"mono\">{payment}</td></tr>",
                 z(&x["amount"]),
-                if x["kind"] == "registration" { "address registration" } else { "burn output" },
+                match x["kind"].as_str() {
+                    Some("registration") => "address registration",
+                    Some("fee") => "fee floor",
+                    _ => "burn output",
+                },
                 block_link(&x["height"]),
-                esc(id),
-                short(id),
             ));
         }
         b.push_str("</table></div>");
+        let pg = &bu["page"];
+        let (from, count, total) = (pg["from"].as_u64().unwrap_or(0), pg["count"].as_u64().unwrap_or(20), pg["total"].as_u64().unwrap_or(0));
+        if total > count {
+            let mut links = Vec::new();
+            if from > 0 {
+                links.push(format!("<a href=\"/treasury?burns={}#burns\">Newer</a>", from.saturating_sub(count)));
+            }
+            if from + count < total {
+                links.push(format!("<a href=\"/treasury?burns={}#burns\">Older</a>", from + count));
+            }
+            b.push_str(&format!("<p class=\"note\">{} to {} of {} &middot; {}</p>", num(from + 1), num((from + count).min(total)), num(total), links.join(" &middot; ")));
+        }
     }
     b
 }

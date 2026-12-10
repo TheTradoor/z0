@@ -33,8 +33,9 @@ use crate::{format_amount, Wallet, WalletError};
 pub const MERGE_LABEL: &str = "consolidation";
 /// Spendable notes above which [`plan_tidy`] merges (the background consolidation).
 pub const DEFAULT_MANY_NOTES: usize = 32;
-/// Most rounds [`consolidate_for_payment`] runs.
-pub const MAX_ROUNDS: u32 = 4;
+/// Most rounds [`consolidate_for_payment`] runs: with 4 -> 1 merges, enough for a payment
+/// from about 250,000 small notes.
+pub const MAX_ROUNDS: u32 = 8;
 
 /// The largest pinned input count in `2..=n`.
 pub fn shape_at_most(n: usize) -> Option<usize> {
@@ -298,6 +299,34 @@ mod tests {
             opening: Some(String::new()),
             key: None,
         }
+    }
+
+    /// Thousands of pool payouts between 0.01 and 0.05 Z0: the rounds of merges end with a
+    /// payment of at most 4 notes, well within [`MAX_ROUNDS`].
+    #[test]
+    fn thousands_of_tiny_notes_merge_in_rounds() {
+        let cent = crate::ATOMS_PER_COIN / 100;
+        let mut amounts: Vec<u64> = (0..4000).map(|i| (1 + i as u64 % 5) * cent).collect();
+        let need = 100 * crate::ATOMS_PER_COIN;
+        let mut rounds = 0;
+        loop {
+            let s = scan(&amounts);
+            let plan = plan_for_payment(&s, need, 4, 4).unwrap();
+            if plan.groups.is_empty() {
+                break;
+            }
+            rounds += 1;
+            assert!(rounds <= MAX_ROUNDS, "round {rounds}");
+            let mut merged: Vec<u64> = Vec::new();
+            let mut gone = std::collections::BTreeSet::new();
+            for g in &plan.groups {
+                merged.push(g.iter().map(|n| n.amount).sum::<u64>() - crate::send::FEE_FLOOR.0 - crate::send::FEE_FLOOR.1 * (g.len() as u64 + 1));
+                gone.extend(g.iter().map(|n| n.commitment.clone()));
+            }
+            amounts = s.notes.iter().filter(|n| !gone.contains(&n.commitment)).map(|n| n.amount).chain(merged).collect();
+        }
+        assert!(rounds >= 5, "{rounds} rounds");
+        assert!(select_inputs(&scan(&amounts), need, 4).is_ok());
     }
 
     fn scan(amounts: &[u64]) -> ScanState {

@@ -378,6 +378,8 @@ fn stake_amount(
         term,
         fee,
         send_fee,
+        stake::BOND_NOTE_INPUTS,
+        stake::BOND_NOTE_INPUTS,
         sp.as_ref(),
         &prover.timing(),
         &mut |p| {
@@ -549,9 +551,10 @@ enum Command {
         #[arg(long, default_value = "zero")]
         fee: String,
         /// Spend up to N notes (1..=8) when no single note covers amount + fee (payment-air
-        /// shapes 1, 2, 3, 4, 6 and 8 -> 2; dev key packages pin only up to 4). The input count is public; the default 1 keeps every payment of
-        /// this wallet in the same 1 -> 2 shape. Use it to consolidate small notes (`--to self`).
-        #[arg(long, default_value_t = 1)]
+        /// shapes 1, 2, 3, 4, 6 and 8 -> 2; dev key packages pin only up to 4). The input count is
+        /// public; a payment one note covers still spends one. A payment that needs more notes
+        /// merges notes first. 1: one note only, never merged.
+        #[arg(long, default_value_t = 4)]
         max_inputs: usize,
         /// With --max-inputs 2..=8: when the payment needs more notes than that, do NOT merge
         /// notes first (by default the wallet merges notes to itself in rounds, waits until the

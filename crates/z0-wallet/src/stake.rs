@@ -1678,9 +1678,15 @@ pub fn clear_stake_queue(wallet: &mut Wallet) {
     wallet.staking_mut().stake_queue.clear();
 }
 
+/// Notes a bond's exact note may be built from (4 -> 2 and 4 -> 1 are pinned by every
+/// payment-air key package). Smaller notes are merged first.
+pub const BOND_NOTE_INPUTS: usize = 4;
+
 /// Run the stake queue to the end: for each queued bond, a self-payment of exactly
 /// `denomination + fee` when no such note exists (proven by `prove_send`, as a merge; all of
-/// them at once when other notes cover them, so their waits overlap), waiting until it can be
+/// them at once when other notes cover them, so their waits overlap; from up to `max_inputs`
+/// notes, merging small notes `merge_inputs` at a time first when more would be needed),
+/// waiting until it can be
 /// spent, then the bond creation ([`create_bond_timed`], `term` only on
 /// fixed-term chains). Saves through `save` after every step, so a restart resumes without a
 /// double spend or a duplicate bond. Stops with an error (the queue and the bonds made so far
@@ -1694,6 +1700,8 @@ pub fn run_stake_queue(
     term: u64,
     fee: u64,
     send_fee: u64,
+    max_inputs: usize,
+    merge_inputs: usize,
     prover: Option<&crate::stake_prover::StakeProver>,
     timing: &StakeTiming,
     prove_send: &mut crate::consolidate::MergeProve<'_>,
@@ -1731,10 +1739,30 @@ pub fn run_stake_queue(
             if exact_supply(wallet.scan(), n) >= wanted {
                 continue;
             }
+            if i == 0 && merge_needed(wallet, rpc, n, send_fee, &reserved, max_inputs)? {
+                let floor = crate::send::fee_floor(wallet, &crate::node::node_info(rpc)?, max_inputs)?;
+                notice(&format!("bond {} of {total}: merging small notes first", made.len() + 1));
+                crate::consolidate::consolidate_for_payment(
+                    wallet,
+                    keys,
+                    rpc,
+                    n.saturating_add(send_fee.max(floor)),
+                    max_inputs,
+                    merge_inputs.max(2),
+                    send_fee,
+                    &slot,
+                    prove_send,
+                    notice,
+                    save,
+                    timing.poll_secs,
+                    timing.stall_secs,
+                )?;
+                break;
+            }
             notice(&format!("bond {} of {total}: preparing a note of exactly {} (a payment to this wallet)", made.len() + i + 1, format_amount(n)));
             let guard = slot.acquire(&mut || notice("another proof holds the prover slot: waiting for it"))?;
             // The first bond takes what the wallet has; a later one waits for change.
-            let Some(prepared) = prepare_bond_note(wallet, keys, rpc, n, send_fee, &reserved, i == 0)? else { break };
+            let Some(prepared) = prepare_bond_note(wallet, keys, rpc, n, send_fee, &reserved, if i == 0 { max_inputs } else { 0 })? else { break };
             let (proof, suite) = prove_send(&prepared)?;
             drop(guard);
             crate::send::submit_and_record(wallet, rpc, &prepared, &proof, suite, now_unix())?;
@@ -1752,9 +1780,31 @@ pub fn run_stake_queue(
     }
 }
 
+/// Whether the note of exactly `need` must wait for merges: no single spendable note outside
+/// `reserved` covers it, and neither do `max_inputs` notes together.
+fn merge_needed(wallet: &Wallet, rpc: &mut dyn NodeRpc, need: u64, send_fee: u64, reserved: &[u64], max_inputs: usize) -> Result<bool, WalletError> {
+    if max_inputs < 2 || single_bond_input(wallet, rpc, need, send_fee, reserved)?.is_some() {
+        return Ok(false);
+    }
+    let floor = crate::send::fee_floor(wallet, &crate::node::node_info(rpc)?, max_inputs)?;
+    let cover = need.saturating_add(send_fee.max(floor));
+    Ok(crate::consolidate::plan_for_payment(wallet.scan(), cover, max_inputs, max_inputs).is_ok_and(|p| !p.groups.is_empty()))
+}
+
+fn single_bond_input(wallet: &Wallet, rpc: &mut dyn NodeRpc, need: u64, send_fee: u64, reserved: &[u64]) -> Result<Option<crate::scan::Note>, WalletError> {
+    let floor = crate::send::fee_floor(wallet, &crate::node::node_info(rpc)?, 1)?;
+    let scan = wallet.scan();
+    Ok(scan
+        .notes
+        .iter()
+        .filter(|x| scan.is_spendable(x) && x.amount >= need.saturating_add(send_fee.max(floor)) && !reserved.contains(&x.amount))
+        .min_by_key(|x| x.amount)
+        .cloned())
+}
+
 /// The self-payment that makes one note of exactly `need` for a bond, from the smallest
-/// spendable note that covers it and whose amount is not in `reserved` (with `merge`, from
-/// several notes when no single one does). It can pay only this wallet: the recipient is the
+/// spendable note that covers it and whose amount is not in `reserved` (with `max_inputs`
+/// above 0, from up to that many notes when no single one does). It can pay only this wallet: the recipient is the
 /// wallet's own address and the change returns to it. `None`: no such input.
 pub fn prepare_bond_note(
     wallet: &Wallet,
@@ -1763,20 +1813,12 @@ pub fn prepare_bond_note(
     need: u64,
     send_fee: u64,
     reserved: &[u64],
-    merge: bool,
+    max_inputs: usize,
 ) -> Result<Option<crate::send::PreparedSend>, WalletError> {
     let req = crate::send::SendRequest { recipient: wallet.capability().to_vec(), label: STAKE_PREP_LABEL.into(), amount: need, fee: send_fee };
-    let floor = crate::send::fee_floor(wallet, &crate::node::node_info(rpc)?, 1)?;
-    let scan = wallet.scan();
-    let input = scan
-        .notes
-        .iter()
-        .filter(|x| scan.is_spendable(x) && x.amount >= need.saturating_add(send_fee.max(floor)) && !reserved.contains(&x.amount))
-        .min_by_key(|x| x.amount)
-        .cloned();
-    match input {
+    match single_bond_input(wallet, rpc, need, send_fee, reserved)? {
         Some(x) => crate::send::prepare_send_notes_with(wallet, keys, rpc, &req, vec![x], &crate::send::SendOptions::default()).map(Some),
-        None if merge => crate::send::prepare_send(wallet, keys, rpc, &req).map(Some),
+        None if max_inputs > 0 => crate::send::prepare_send_inputs(wallet, keys, rpc, &req, max_inputs).map(Some),
         None => Ok(None),
     }
 }

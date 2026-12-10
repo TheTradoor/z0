@@ -542,6 +542,10 @@ fn burns_are_listed_with_subtotals_and_the_burn_address() {
         assert_eq!((b["burn_address"].as_str(), b["burn_list"].as_array().unwrap().len()), (Some(fake::BURN_ADDRESS), 3), "{path}");
         let page = html(&ex, &format!("/{path}"), "");
         check_document(&format!("/{path}"), &page, "");
+        if path == "supply" {
+            assert!(page.contains("href=\"/treasury\">treasury page</a>") && !page.contains("Burned supply by block height"));
+            continue;
+        }
         for text in ["Burn outputs", "Registration burns", "300.00", "0.01", fake::BURN_ADDRESS, "Burned supply by block height", "address registration", "burn output", "/block/341", &format!("/tx/{}", chain.payment_id(340, 1))] {
             assert!(page.contains(text), "{path}: {text}");
         }

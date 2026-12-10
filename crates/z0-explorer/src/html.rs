@@ -32,6 +32,7 @@ header.top{position:sticky;top:0;z-index:10;background:rgba(245,245,246,.95);bor
 .bname{font:11px/1 var(--monof);letter-spacing:.12em;text-transform:uppercase;color:var(--ink)}
 .badge{font:10px/1 var(--monof);letter-spacing:.08em;text-transform:uppercase;padding:5px 7px;border:1px solid var(--silver);color:var(--titanium);white-space:nowrap}
 .badge.main{color:var(--ink);border-color:var(--ink)}.badge.test,.badge.dev{color:var(--titanium)}
+.badge.pool{text-transform:none;letter-spacing:.02em}
 .bar>.mute{font:11px var(--monof);letter-spacing:.04em}
 form.search{margin-left:auto;display:flex;flex:1 1 300px;max-width:470px}
 form.search input{flex:1;min-width:0;padding:11px 14px;border:1px solid var(--silver);border-right:0;border-radius:0;background:var(--card);color:var(--ink);font:14px var(--sans);appearance:none}
@@ -376,10 +377,34 @@ pub fn bar_chart(title: &str, bars: &[(String, Vec<f64>, bool)], classes: &[usiz
 
 /// Lines over a shared x range. `series`: (colour class, points), named `names[i]` on the
 /// hover cards; `x_label` names an x value there and `max_label` formats the values.
+/// A round axis maximum a little above `v`: 1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 7 or 8 times a power of 10.
+fn nice_ceil(v: f64) -> f64 {
+    if !v.is_finite() || v <= 0.0 {
+        return 1.0;
+    }
+    let want = v * 1.05;
+    let e = 10f64.powf(want.log10().floor());
+    [1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0].iter().map(|m| m * e).find(|x| *x >= want).unwrap_or(10.0 * e)
+}
+
+/// 950, 270.1K, 1.25M.
+fn compact(v: f64) -> String {
+    let t = |x: f64, d: usize| {
+        let s = format!("{x:.d$}");
+        if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
+    };
+    if v >= 1e6 {
+        format!("{}M", t(v / 1e6, 2))
+    } else if v >= 1e3 {
+        format!("{}K", t(v / 1e3, 1))
+    } else {
+        t(v, 2)
+    }
+}
+
 pub fn line_chart(title: &str, series: &[(usize, Vec<(f64, f64)>)], names: &[&str], max_label: &dyn Fn(f64) -> String, x_label: &dyn Fn(f64) -> String, x0: &str, x1: &str) -> String {
     let all = || series.iter().flat_map(|s| s.1.iter());
-    let ymax = all().map(|p| p.1).fold(0.0, f64::max);
-    let ymax = if ymax > 0.0 { ymax } else { 1.0 };
+    let ymax = nice_ceil(all().map(|p| p.1).fold(0.0, f64::max));
     let xmin = all().map(|p| p.0).fold(f64::INFINITY, f64::min);
     let xmax = all().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
     let span = if xmax > xmin { xmax - xmin } else { 1.0 };
@@ -564,7 +589,7 @@ fn blocks_table(now: u64, blocks: &Value, finalized: &Value, justified: &Value, 
             if !pools {
                 String::new()
             } else if let Some(p) = b["pool"].as_str() {
-                format!("<td><span class=\"badge{}\">{}</span></td>", if p == "Solo" { "" } else { " main" }, esc(p))
+                format!("<td><span class=\"badge pool{}\">{}</span></td>", if p == "Solo" { "" } else { " main" }, esc(p))
             } else {
                 "<td><span class=\"mute\">-</span></td>".into()
             },
@@ -921,7 +946,7 @@ pub fn render_staking(m: &Value) -> String {
     let series: Vec<(f64, f64)> = arr(&m["charts"]["weight"]).iter().filter_map(|x| Some((x["time"].as_f64()?, x["eligible_weight"].as_f64()? / ATOMS as f64))).collect();
     if series.len() >= 2 {
         let (t0, t1) = (series[0].0 as u64, series[series.len() - 1].0 as u64);
-        b.push_str(&format!("<div class=\"card\"><div class=\"l mute\">Eligible weight (Z0), explorer snapshots</div>{}</div>", line_chart("Eligible weight", &[(3, series)], &["Eligible weight"], &|m| num(m.round() as u64), &|t| format!("{} UTC", hour_label(t as u64)), &hour_label(t0), &hour_label(t1))));
+        b.push_str(&format!("<div class=\"card\"><div class=\"l mute\">Eligible weight (Z0), explorer snapshots</div>{}</div>", line_chart("Eligible weight", &[(3, series)], &["Eligible weight"], &compact, &|t| format!("{} UTC", hour_label(t as u64)), &hour_label(t0), &hour_label(t1))));
     }
 
     b.push_str("<h2>Attestations per epoch</h2><div class=\"card\"><table><tr><th class=\"n\">Epoch</th><th class=\"n\">Attestations</th><th class=\"n\">Attesting weight (Z0)</th><th class=\"n\">Participation</th></tr>");
@@ -999,7 +1024,7 @@ pub fn render_supply(m: &Value) -> String {
     }
     b.push_str(&format!("<tr><td>Not issued yet</td><td class=\"n\">{}</td></tr></table></div>", z(&m["remaining"])));
     if m["burns"].is_object() {
-        b.push_str(&burns_section(&m["burns"], c["height"].as_u64().unwrap_or(0)));
+        b.push_str(&format!("<p class=\"note\">Burned so far: {} Z0. The burn list and chart are on the <a href=\"/treasury\">treasury page</a>.</p>", z(&m["burns"]["burned"])));
     }
 
     let sc = &m["schedule"];
@@ -1515,6 +1540,10 @@ mod tests {
         let l = line_chart("t", &[(0, vec![(0.0, 1.0), (1.0, 2.0)]), (1, vec![])], &["p", "q"], &|m| format!("{m}"), &|x| format!("at {x}"), "a", "b");
         assert!(l.contains("<polyline") && !l.contains("NaN") && l.contains("<b>at 1</b>"), "{l}");
         assert!(!line_chart("t", &[(0, vec![(5.0, 0.0)])], &["p"], &|m| format!("{m}"), &|x| format!("{x}"), "a", "b").contains("NaN"));
+        assert_eq!(nice_ceil(270_100.0), 300_000.0);
+        assert_eq!(nice_ceil(63_000_000.0), 70_000_000.0);
+        assert_eq!(compact(270_100.0), "270.1K");
+        assert_eq!(compact(300_000.0), "300K");
         assert!(zone(700.0, 710.0, None, "<x>", &[]).contains("<b>&lt;x&gt;</b>"), "escaped");
     }
 }

@@ -37,7 +37,7 @@
 //! * `get_transfers {in?: true, out?: true, min_height?: 0, subaddress?}` -> `{transfers: [{type,
 //!   amount, fee, subaddress, address, label, height, confirmations, final, commitment, id, kind,
 //!   spent}]}`.
-//! * `transfer {address, amount, fee?: 0, max_inputs?: 1, consolidate?: true, request_id?}` ->
+//! * `transfer {address, amount, fee?: 0, max_inputs?: 4, consolidate?: true, request_id?}` ->
 //!   `{job, status}` at once. With `request_id` (1..=64 printable ASCII characters, chosen by the
 //!   caller, one per payout) the call is safe to repeat: a second call with the same id starts
 //!   nothing and answers `{job, status, payment_id?, commitment?, error?, repeated: true}` for
@@ -101,6 +101,9 @@ use crate::{payproof, receive, sync, transfers, Wallet, WalletError};
 
 /// How long a `transfer` request id is remembered: 7 days.
 pub const REQUEST_ID_KEEP_SECS: u64 = 7 * 86_400;
+/// Notes a transfer spends unless the caller says otherwise; one that needs more merges first.
+pub const TRANSFER_INPUTS: usize = 4;
+
 /// Most merges of one pass of the automatic consolidation.
 pub const AUTO_MERGES: usize = 4;
 
@@ -1072,7 +1075,7 @@ impl WalletService {
         }
         let amount = u64_param(p, "amount")?.ok_or("missing amount (atoms)")?;
         let fee = u64_param(p, "fee")?.unwrap_or(0);
-        let max_inputs = u64_param(p, "max_inputs")?.unwrap_or(1) as usize;
+        let max_inputs = u64_param(p, "max_inputs")?.unwrap_or(TRANSFER_INPUTS as u64) as usize;
         if !(1..=MAX_MULTI_INPUTS).contains(&max_inputs) {
             return Err(format!("max_inputs must be 1..={MAX_MULTI_INPUTS}"));
         }

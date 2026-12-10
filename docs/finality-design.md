@@ -167,7 +167,7 @@ Code: `z0-ledger/src/finality.rs`, `z0-ledger/src/stake.rs` (registrations),
 - **Decision (2026-11-30):** the public network uses K = 60 only with the compressed PQ+ZK
   stake suite. If that suite is not ready at launch, main starts with **K = 360 (6 hours)**. K = 60
   stays the default for dev and test networks (`docs/mainnet-plan.md`, finality row).
-- **Dev activation waits for stake-air.** The dev servers verify OpenVM P2 stake proofs
+- **Dev activation waits for stake-air.** The dev network verifies OpenVM P2 stake proofs
   (`staking_proofs`), which take 26 to 47 minutes to prove, so hourly registration is impossible
   there. S2a is activated on the dev once stake-air is stake suite 2, with a registration program
   that takes the duty as a public input.
@@ -1042,7 +1042,7 @@ payment-pin change.
   surround.
 
 **Acceptance:**
-- Two weeks on the two dev servers.
+- Two weeks on a two-node dev network.
 - With >= 2/3 of the weight online: `F_ckpt` lag p50 <= 1.5N + d + 1 and p99 <= 2N + d + 3.
 - No conflict alarms, and no block refused for a finality reason that the depth rule would have
   accepted.

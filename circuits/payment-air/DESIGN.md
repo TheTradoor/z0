@@ -337,7 +337,7 @@ it falls on the GPU kernels like the rest, so ~1.5-5 s hardened is the realistic
 laptop GPU, less on a desktop GPU (an RTX 4090-class card has ~6-8x the 4050 Laptop's compute and
 4x its memory bandwidth; not measured). Verification stays at 0.1-0.2 s (native).
 
-Remaining levers, in order: (1) GPU (done: x20); (2) d2 (done in design + reference: halves the
+Remaining levers, in order: (1) GPU (done: 20 times faster); (2) d2 (done in design + reference: halves the
 Keccak trace); (3) measure and tune the hardened parameter set on GPU (log_blowup, stacked height,
 query count; grinding contributes nothing under PQ mode and can go); (4) narrower Keccak
 arithmetization (research); (5) Poseidon2 trees (plan 7.2b, not approved; would remove 224 more

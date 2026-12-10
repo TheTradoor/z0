@@ -6,7 +6,7 @@
 #       [--dgb http://127.0.0.1:14022] [--doge http://127.0.0.1:22555]
 #       [--ltc http://127.0.0.1:9332] [--qtc http://127.0.0.1:9944]
 #       [--dgb-cookie FILE] [--doge-cookie FILE] [--ltc-cookie FILE]
-#       [--bps 500] [--dgb-maturity 100] [--doge-maturity 240] [--ltc-maturity 100] [--json]
+#       [--bps 0] [--dgb-maturity 100] [--doge-maturity 240] [--ltc-maturity 100] [--json]
 #       [--days N] [--status-out FILE]
 #   scripts/pool-share.sh --rows rows.json ...      rows saved from getpoolshare
 #   scripts/pool-share.sh --replies DIR ...         parent answers from files, no parent node
@@ -29,7 +29,7 @@ exec python3 - "$@" <<'PY'
 import base64, json, os, subprocess, sys, time, urllib.request
 
 args = sys.argv[1:]
-opt = {"z0": "http://127.0.0.1:9930", "bps": "500", "dgb-maturity": "100", "doge-maturity": "240", "ltc-maturity": "100"}
+opt = {"z0": "http://127.0.0.1:9930", "bps": "0", "dgb-maturity": "100", "doge-maturity": "240", "ltc-maturity": "100"}
 flags = set()
 while args:
     a = args.pop(0)

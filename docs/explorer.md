@@ -107,11 +107,11 @@ With `--history-file` it is a JSON lines file, replayed and compacted at start (
 
 ## Pool share
 
-The project pays each integrating pool a share of the parent chain revenue its z0 blocks brought to the treasury (docs/POOL-OPERATORS.md section 15). With `--pool-share pool-share.json` the explorer lists the pools of that file. Without it the Pools page is empty.
+The explorer can list pools with the parent chain revenue their z0 blocks brought to the treasury (docs/POOL-OPERATORS.md section 15). With `--pool-share pool-share.json` the explorer lists the pools of that file. Without it the Pools page is empty.
 
 ```
 {
-  "share_bps": 500,
+  "share_bps": 100,
   "weeks": 4,
   "explorers": {"QTC": "https://<quantus explorer>/tx/{txid}"},
   "decimals": {"QTC": 12},
@@ -126,7 +126,7 @@ The project pays each integrating pool a share of the parent chain revenue its z
 
 1. `pools`: the pools shown, in this order. `address` is the pool's payout address, short or long. `name` is optional. The pool page is `/pool/<address>` in either form.
 2. `paid`: one entry per payout. `week` is the Monday (UTC) that starts the week paid, `coin` is `DGB`, `DOGE` or `QTC`, `amount` is in the coin's base units, `txid` is the payout transaction (letters and digits).
-3. `share_bps`: the share in basis points, default 500 (5%). The share due is `floor(treasury * share_bps / 10000)` per pool, week and coin.
+3. `share_bps`: a share in basis points, default 0. The share is `floor(treasury * share_bps / 10000)` per pool, week and coin.
 4. `weeks`: how many weeks the pool pages cover, default 4, at most 52.
 5. `explorers`: the transaction link of each coin, with `{txid}`. Defaults: DigiByte `https://digiexplorer.info/tx/{txid}`, Dogecoin `https://dogechain.info/tx/{txid}`. Quantus has no default and its txids are shown without a link.
 6. `decimals`: base unit decimals per coin. Defaults: DGB 8, DOGE 8, QTC 12.
@@ -166,7 +166,7 @@ WantedBy=timers.target
 Enable it with `systemctl enable --now z0-pool-status.timer`. `--days` should cover the weeks shown (`weeks` times 7, plus a few days). Status file format:
 
 ```
-{"updated": 1796515200, "share_bps": 500, "parents": {
+{"updated": 1796515200, "share_bps": 100, "parents": {
   "<parent hash>": {"chain": "DGB", "status": "waiting", "confirmations": 37, "maturity": 100, "amount": 2770000000},
   "<parent hash>": {"chain": "QTC", "status": "matured", "finalized": true, "amount": 3000000000000}
 }}

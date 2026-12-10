@@ -78,7 +78,7 @@ impl Config {
             pools.push(Pool { name: p["name"].as_str().unwrap_or("").to_string(), address: text_of(p, "address")?, paid });
         }
         Ok(Self {
-            share_bps: v["share_bps"].as_u64().unwrap_or(500),
+            share_bps: v["share_bps"].as_u64().unwrap_or(0),
             weeks: v["weeks"].as_u64().unwrap_or(4).clamp(1, 52),
             explorers,
             decimals,

@@ -303,7 +303,7 @@ The `governance` block is null on a network without governance. The scripts in t
 
 ### 3.7 getpoolshare
 
-Read-only. One row per parent block that a best-chain z0 block's seal names: the AuxPoW parent or the Quantus block, and each co-child. It is the data behind the pool rebate (section 15).
+Read-only. One row per parent block that a best-chain z0 block's seal names: the AuxPoW parent or the Quantus block, and each co-child. It is the data behind the pool share report (section 15).
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -710,17 +710,17 @@ Poll these every 30 to 60 s and alert on:
 5. Refused blocks: `Anchor(Stale)`, `Anchor(TipTooOld)`, `Anchor(UnknownAnchor)` follow from the feed. `Anchor(Underpaid ...)` and `Anchor(Bip34)` mean the parent coinbase is wrong: compare it with `getanchorstate`. `TimeNotAfterMedian` and `FamilySpacing` mean an old template: take a new one.
 6. Restarting z0d is safe; feed the parent headers again afterwards.
 
-## 15. Pool rebate
+## 15. Pool share
 
-The project pays each integrating pool 5% of the treasury revenue its z0 blocks bring, weekly, in the parent coin. Everything needed to check the figure is public chain data: a pool computes it with its own z0d and parent nodes.
+The parent chain revenue a pool's z0 blocks bring to the treasury is public chain data: a pool computes it with its own z0d and parent nodes, per week and parent coin.
 
 ### 15.1 Which blocks count
 
-1. The pool of a z0 block is the recipient of its pool note: the miner note paid to `payout` of `getblocktemplate`, not to a `payouts` entry. A block with a single miner note names that note's recipient. A block whose `payouts` take the whole miner amount has no pool note and counts for no pool. A pool that wants the rebate keeps a remainder for `payout` in every template: more than 0, at least 0.01 Z0 when there are `payouts`.
+1. The pool of a z0 block is the recipient of its pool note: the miner note paid to `payout` of `getblocktemplate`, not to a `payouts` entry. A block with a single miner note names that note's recipient. A block whose `payouts` take the whole miner amount has no pool note and counts for no pool. A pool that wants its blocks counted keeps a remainder for `payout` in every template: more than 0, at least 0.01 Z0 when there are `payouts`.
 2. Each parent block a seal names is one row of `getpoolshare`: the AuxPoW parent or the Quantus block, and each Dogecoin co-child. For AuxPoW blocks the amount is what the parent coinbase in the seal pays the treasury. A Quantus row has no amount; the reward is read from the Quantus node.
 3. A row counts once its parent block is on the parent chain's main chain and mature: 100 confirmations on DigiByte and Litecoin, 240 on Dogecoin, finalized on Quantus. A parent block unknown to the parent node or off its main chain counts nothing. A seal whose parent header did not meet the parent target never became a parent block and counts nothing.
-4. The rebate per pool, week and parent coin is `floor(sum of matured treasury amounts * 500 / 10000)` in the coin's base units. Weeks start Monday 00:00 UTC; a block belongs to the week of its z0 header time.
-5. The pool is identified by its z0 payout address. The project records each payment per week and coin; the explorer's pool pages show them (`explorer.md`, Pool share).
+4. A share of it per pool, week and parent coin is `floor(sum of matured treasury amounts * bps / 10000)` in the coin's base units, for a share of `bps` basis points. Weeks start Monday 00:00 UTC; a block belongs to the week of its z0 header time.
+5. The pool is identified by its z0 payout address. The explorer's pool pages show the totals and any payments listed for it (`explorer.md`, Pool share).
 
 ### 15.2 scripts/pool-share.sh
 
@@ -735,7 +735,7 @@ It reads the `getpoolshare` rows, asks the DigiByte, Litecoin and Dogecoin nodes
 | Option | Meaning |
 |---|---|
 | `--json` | Output as JSON |
-| `--bps N` | Share in basis points (default 500) |
+| `--bps N` | Share in basis points (default 0: revenue only) |
 | `--dgb-maturity`, `--ltc-maturity`, `--doge-maturity` | Confirmations (defaults 100, 100, 240) |
 | `--dgb-cookie`, `--ltc-cookie`, `--doge-cookie` | Read a node cookie file |
 | `--days N` | Only the z0 blocks of the last N days |

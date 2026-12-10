@@ -582,8 +582,9 @@ fn registry_entry(n: &Node, handle: &z0_relation::RegistryHandle, e: &z0_ledger:
         "capability": hex::encode(&e.capability),
         "height": e.height,
         "index": e.index,
-        "final": e.height <= n.finalized_height(),
-        // At or below the anchor height: as deep as a note must be to be spent.
+        // At or below the anchor height: as deep as a note must be to be spent (the finality
+        // depth, or the final checkpoint once checkpoints run).
+        "final": e.height <= n.anchor_height(),
         "settled": e.height <= n.anchor_height(),
     })
 }

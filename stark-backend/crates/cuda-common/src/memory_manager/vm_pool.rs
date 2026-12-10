@@ -24,7 +24,11 @@ extern "C" {
 // Configuration
 // ============================================================================
 
+#[cfg(not(windows))]
 const DEFAULT_VA_SIZE: usize = 8 << 40; // 8 TB
+// WDDM refuses a reservation that large
+#[cfg(windows)]
+const DEFAULT_VA_SIZE: usize = 32 << 30;
 
 /// Configuration for the Virtual Memory Pool.
 ///
@@ -34,7 +38,7 @@ const DEFAULT_VA_SIZE: usize = 8 << 40; // 8 TB
 pub(super) struct VpmmConfig {
     /// Page size override. If `None`, uses CUDA's minimum granularity for the device.
     pub page_size: Option<usize>,
-    /// Virtual address space size per reserved chunk (default: 8 TB).
+    /// Virtual address space size per reserved chunk (default: 8 TB, 32 GiB on Windows).
     pub va_size: usize,
     /// Number of pages to preallocate at startup (default: 0).
     pub initial_pages: usize,
@@ -53,7 +57,7 @@ impl Default for VpmmConfig {
 impl VpmmConfig {
     /// Load configuration from environment variables:
     /// - `VPMM_PAGE_SIZE`: Page size in bytes (must be multiple of CUDA granularity)
-    /// - `VPMM_VA_SIZE`: Virtual address space size per chunk (default: 8 TB)
+    /// - `VPMM_VA_SIZE`: Virtual address space size per chunk (default: 8 TB, 32 GiB on Windows)
     /// - `VPMM_PAGES`: Number of pages to preallocate (default: 0)
     pub fn from_env() -> Self {
         let page_size = std::env::var("VPMM_PAGE_SIZE").ok().map(|val| {

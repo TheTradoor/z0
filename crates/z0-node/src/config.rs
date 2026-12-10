@@ -9,7 +9,7 @@
 //!     { "addr": "abcdef...xyz.onion:9931" }
 //!   ],
 //!   "dandelion": { "enabled": true, "epoch_secs": 600, "fluff_probability": 0.1,
-//!                  "embargo_base_secs": 30, "embargo_mean_extra_secs": 15 }
+//!                  "embargo_base_secs": 15, "embargo_mean_extra_secs": 3 }
 //! }
 //! ```
 //!
@@ -129,7 +129,7 @@ mod tests {
         assert_eq!(t[1].pin, Some(id.fingerprint()), "a full public key pins its fingerprint");
         assert_eq!(t[2].pin, None);
         let d = c.dandelion_params().unwrap();
-        assert_eq!((d.fluff_probability, d.epoch, d.embargo_base), (0.2, Duration::from_secs(60), Duration::from_secs(30)));
+        assert_eq!((d.fluff_probability, d.epoch, d.embargo_base), (0.2, Duration::from_secs(60), Duration::from_secs(15)));
         assert!(serde_json::from_value::<NodeConfig>(serde_json::json!({"allowlist": []})).is_err());
         let bad: NodeConfig = serde_json::from_value(serde_json::json!({"dandelion": {"fluff_probability": 2.0}})).unwrap();
         assert!(bad.dandelion_params().is_err());

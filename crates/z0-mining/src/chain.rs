@@ -1211,7 +1211,7 @@ impl Chain {
                 let (batches, anchors) = section.map(|s| (&s.relay[..], &s.anchors[..])).unwrap_or((&[], &[]));
                 let budget = relay_budget(&self.work, parent.time, header.time);
                 let view = before.apply(params, store, header.height, header.time, budget, batches).map_err(|e| ChainError::Anchor(AnchorError::Relay(e)))?;
-                let ctx = AnchorCtx { params, store, branch: &view, header, aux_chain_id: self.work.aux_chain_id };
+                let ctx = AnchorCtx { params, store, branch: &view, header, aux_chain_id: self.work.aux_chain_id, treasury_due: self.work.treasury_due(header.height) };
                 parent_anchored = check_anchors(&ctx, seal, anchors).map_err(ChainError::Anchor)?;
                 Some(if batches.is_empty() { before.clone() } else { Arc::new(view) })
             }
@@ -1219,8 +1219,9 @@ impl Chain {
         };
         // The network-wide SOAP rule, unless a parent-position anchor passed: then the parent
         // IS a registry chain and its per-chain treasury rule (R5) already governed this
-        // coinbase (one treasury script per chain). Without anchoring: always.
-        if !parent_anchored {
+        // coinbase (one treasury script per chain). Without anchoring: always. Neither from
+        // the treasury end height on.
+        if !parent_anchored && self.work.treasury_due(header.height) {
             match seal {
                 Seal::AuxPow(a) => treasury::check_sha256d(&treasury_params, a),
                 Seal::Qpow(q) => treasury::check_quantus(&treasury_params, q),

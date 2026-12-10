@@ -42,7 +42,7 @@ A dev network whose `network.json` has a `profile` block runs mainnet rules, exc
 | Reward maturity | 20,160 blocks (7 days at the block target) | `reward_maturity_blocks` |
 | Staking epoch | 2,880 blocks | `staking_epoch_blocks` |
 | Bond denominations | 100, 1,000, 10,000, 100,000 Z0, no term | `z0-stake/src/params.rs` `DENOMINATION_COINS_V3` |
-| Bond activation and exit | active 2 epochs after creation. Exit from the unbond request's epoch + 1 + 7 | `ACTIVATION_DELAY_EPOCHS`, `UNLOCK_LAG_EPOCHS` |
+| Bond activation and exit | active 1 epoch after creation. Exit from the unbond request's epoch + 1 + 7 | `StakeParams::activation_delay_epochs`, `UNLOCK_LAG_EPOCHS` |
 | Checkpoint interval N | 5 blocks; a block is final 6 to 10 blocks after it | `profile.rs` `CHECKPOINT_INTERVAL` |
 | Key period K | 360 blocks | `profile.rs` `KEY_PERIOD_BLOCKS` |
 | Vote window V | 120 blocks after the target checkpoint | `vote_window` |

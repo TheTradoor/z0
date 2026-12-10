@@ -24,7 +24,7 @@ OpenVM prover and the dev-native stake verifier. Those parts say so.
   file, the receive identity, the reward-note scanner, balance, and the node client. It has no
   UI toolkit dependency. The `z0-wallet` CLI is a thin shell over it; the desktop GUI must be
   one too (no wallet logic in the GUI layer); see *Desktop GUI* below.
-* **Node-backed, like Bitcoin-Qt.** The wallet does not validate consensus. It runs alongside,
+* **Node-backed.** The wallet does not validate consensus. It runs alongside,
   or attaches to, a local `z0d` and trusts that node for block validity and best-chain
   selection. It checks what it can on its own: the node's chain id and protocol version match
   the wallet's, block parent links, and that each of its notes recomputes from the public
@@ -561,7 +561,7 @@ z0-wallet recover-bonds                             # after a restore
   with `Sum inputs = denomination + fee` and **no change output**, and the wallet spends exactly
   one input. Without a spendable note of exactly that amount, `stake` explains it and proposes a
   send to yourself (`z0-wallet send --to self --amount 1000`, one normal payment proof of about
-  20 minutes; in the GUI the "Send myself exactly ..." button). The default fee is the `zero` tier.
+  25 to 42 s on a CPU, 4 to 5 s on an NVIDIA GPU; in the GUI the "Send myself exactly ..." button). The default fee is the `zero` tier.
   A bond created in epoch `c` attests epochs `c+2 ... c+1+term` and can exit from `c+2+term+7`;
   the creation must be mined in its own epoch (ledger rule), else the input is released.
 * **Claims are automatic.** Each attestation mints that epoch's reward, exactly
@@ -897,7 +897,8 @@ touching wallet logic: only `src/main.rs` and `ui/*.slint` are Slint code.
   public fee does not single out the sender). **Review**: the amount large, the recipient with
   its fingerprint, amount / fee / total, a reminder to compare the fingerprint, and the
   passphrase, then "Prove and send". **Proving screen**: Build, Prove, Submit, Done with a
-  progress bar and percentage while the prover runs (about 20 minutes, Cancel), then a success
+  progress bar and percentage while the prover runs (seconds on an NVIDIA GPU, half a minute to a minute
+  on a CPU, Cancel), then a success
   or failure state ("Send another", or "Back to the payment" with the draft kept). Send is
   enabled only when the prover is configured (Settings -> Payment prover); otherwise a banner
   links to Settings. The draft survives switching pages. All logic is in the core (`send`,

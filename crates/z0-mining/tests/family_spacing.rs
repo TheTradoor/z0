@@ -41,6 +41,7 @@ fn params(bits: u32, family_min_spacing: u64) -> WorkParams {
         future_limit: MAINNET_FUTURE_LIMIT,
         family_min_spacing,
         rules_v2_height: 0,
+        treasury_end_height: 0,
         treasury: TreasuryParams::dev(),
     }
 }

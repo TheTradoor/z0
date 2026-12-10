@@ -3,7 +3,7 @@ name = "z0-gpu-pqzk"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Suite PA2-D2-PQZK on the GPU: the z0-gpu-bench sources (bench, diff, pa2-prover) built with payment-air feature pqzk against the z0 fork at M4 (feature zk; nvcc cannot build from a UNC path, so it builds from a Windows copy of the checkouts)"
+description = "Suite PA2-D2-PQZK on the GPU: the z0-gpu-bench sources (bench, diff, pa2-prover) built with payment-air feature pqzk against the z0 fork (features zk, shared-preprocessed, compact-proof; nvcc cannot build from a UNC path, so it builds from a Windows copy of the checkouts)"
 
 # Own workspace and lockfile; the sources are ../src (cfg feature `pqzk`). Built on Windows from a copy
 # of this directory beside the z0-gpu-bench copy (README.md); nvcc cannot build from a UNC path.
@@ -15,17 +15,18 @@ name = "z0-gpu-pqzk"
 path = "../src/main.rs"
 
 [[bin]]
-name = "pa2-prover"
-path = "../src/bin/pa2-prover.rs"
-
-[[bin]]
 name = "pa2-prover-cuda"
 path = "../src/bin/pa2-prover-cuda.rs"
 
+[[example]]
+name = "make_input"
+path = "../../examples/make_input.rs"
+
 [dependencies]
-openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk"] }
-openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk"] }
-openvm-cuda-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk"] }
+openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed", "compact-proof"] }
+openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "cpu-backend", "shared-preprocessed", "compact-proof", "packed-proof"] }
+openvm-cpu-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed"] }
+openvm-cuda-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed"] }
 openvm-cuda-common = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0" }
 p3-keccak-air = { version = "=0.4.3", default-features = false }
 p3-baby-bear = { version = "=0.4.3", default-features = false }
@@ -44,6 +45,8 @@ debug = 1
 default = ["zeroize-on-free", "pqzk"]
 zeroize-on-free = ["openvm-cuda-common/zeroize-on-free"]
 pqzk = []
+# seeded ZK randomness for the CPU/GPU byte comparison (`pa2-prover-cuda same`); never ship it
+seeded = ["openvm-stark-backend/test-utils"]
 
 [patch."https://github.com/openvm-org/stark-backend.git"]
 openvm-stark-backend = { path = "../../../../stark-backend/crates/stark-backend" }

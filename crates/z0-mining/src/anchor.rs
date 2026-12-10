@@ -277,6 +277,8 @@ pub struct AnchorCtx<'a> {
     pub branch: &'a BranchRelay,
     pub header: &'a ChildHeader,
     pub aux_chain_id: u32,
+    /// Below `WorkParams::treasury_end_height`: parent coinbases must pay the treasury (R5).
+    pub treasury_due: bool,
 }
 
 /// R1 and R3-R5 for the seal's anchors, on the branch view after this block's relay section.
@@ -394,6 +396,9 @@ fn check_parent(ctx: &AnchorCtx<'_>, index: usize, chain: &AnchorChain, seal: &S
         if q.header.number as u64 != node.height + 1 {
             return Err(AnchorError::ParentVersion);
         }
+        if !ctx.treasury_due {
+            return Ok(());
+        }
         return check_quantus_treasury(&chain.treasury, q);
     }
     let aux = aux_of(seal).ok_or(AnchorError::ParentVersion)?;
@@ -420,7 +425,7 @@ fn check_parent(ctx: &AnchorCtx<'_>, index: usize, chain: &AnchorChain, seal: &S
     }
     let node = fresh_and_healthy(ctx, index, chain, &h.prev, h.version)?;
     exact_bits(ctx, chain, &h)?;
-    check_treasury(&chain.treasury, chain.bip34, &aux.coinbase_tx, node.height + 1)
+    parent_coinbase(ctx, chain, &aux.coinbase_tx, node.height + 1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -463,12 +468,19 @@ fn check_cochild(
     if merkle_root(sha256d(child_coinbase), coinbase_branch, 0) != child_header[36..68] {
         return Err(AnchorError::CoinbaseMerkle);
     }
-    check_treasury(&chain.treasury, chain.bip34, child_coinbase, node.height + 1)
+    parent_coinbase(ctx, chain, child_coinbase, node.height + 1)
 }
 
-/// R5 on one coinbase at chain height `height`.
-pub fn check_treasury(t: &AnchorTreasury, bip34: bool, coinbase: &[u8], height: u64) -> Result<(), AnchorError> {
-    let outputs = coinbase_outputs(coinbase).map_err(|_| AnchorError::Coinbase)?;
+/// R5 while the treasury is due, after it only the coinbase height (BIP34).
+fn parent_coinbase(ctx: &AnchorCtx<'_>, chain: &AnchorChain, coinbase: &[u8], height: u64) -> Result<(), AnchorError> {
+    if ctx.treasury_due {
+        return check_treasury(&chain.treasury, chain.bip34, coinbase, height);
+    }
+    coinbase_outputs(coinbase).map_err(|_| AnchorError::Coinbase)?;
+    check_bip34(chain.bip34, coinbase, height)
+}
+
+fn check_bip34(bip34: bool, coinbase: &[u8], height: u64) -> Result<(), AnchorError> {
     if bip34 {
         let script = coinbase_script_sig(coinbase).map_err(|_| AnchorError::Coinbase)?;
         let mut expect = Vec::new();
@@ -477,6 +489,13 @@ pub fn check_treasury(t: &AnchorTreasury, bip34: bool, coinbase: &[u8], height: 
             return Err(AnchorError::Bip34);
         }
     }
+    Ok(())
+}
+
+/// R5 on one coinbase at chain height `height`.
+pub fn check_treasury(t: &AnchorTreasury, bip34: bool, coinbase: &[u8], height: u64) -> Result<(), AnchorError> {
+    let outputs = coinbase_outputs(coinbase).map_err(|_| AnchorError::Coinbase)?;
+    check_bip34(bip34, coinbase, height)?;
     let total: u64 = outputs.iter().map(|(v, _)| v).sum();
     let floor = t.subsidy.map(|s| s.at(height)).unwrap_or(0);
     let base = total.max(floor);

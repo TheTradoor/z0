@@ -783,7 +783,7 @@ for (const [fid, qid, hid] of [["sf", "q", "qh"], ["sf2", "q2", "qh2"]]) {
   const update = () => {
     const c = classify(q.value);
     if (!c) { hint.classList.remove("show"); return; }
-    hint.replaceChildren(el("b", {}, c.kind), " · " + c.text + (c.ok ? " — press Enter" : ""));
+    hint.replaceChildren(el("b", {}, c.kind), " · " + c.text + (c.ok ? ", press Enter" : ""));
     hint.classList.add("show");
   };
   q.addEventListener("input", update);

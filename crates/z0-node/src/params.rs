@@ -662,6 +662,10 @@ impl NetworkParams {
                 Some("main" | "test") => crate::profile::rules::DIFFICULTY_RULES_V2_HEIGHT,
                 _ => 0,
             },
+            treasury_end_height: match self.profile.as_ref().map(|p| p.name.as_str()) {
+                Some("main" | "test") => self.emission().founder_reward_blocks + 1,
+                _ => 0,
+            },
             aux_chain_id: self.aux_chain_id,
             // 60 s on dev rules; 30 s (90 s per family) on mainnet rules.
             block_spacing: self.emission().block_target_seconds,

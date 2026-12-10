@@ -89,9 +89,8 @@ impl RewardPolicy for Dev {
     }
 }
 
-#[test]
-fn chain_rejects_blocks_that_do_not_pay_the_treasury() {
-    let work = WorkParams {
+fn work(treasury_end_height: u64) -> WorkParams {
+    WorkParams {
         genesis_time: 1_800_000_000,
         families: vec![
             FamilyParams { family: ProofFamily::Sha256dAuxPow, initial_target: U320::pow2(250), easiest_target: U320::pow2(255) },
@@ -103,10 +102,19 @@ fn chain_rejects_blocks_that_do_not_pay_the_treasury() {
         future_limit: z0_mining::work::FUTURE_LIMIT,
         family_min_spacing: 0,
         rules_v2_height: 0,
+        treasury_end_height,
         treasury: tp(),
-    };
+    }
+}
+
+fn chain(treasury_end_height: u64) -> Chain {
     let lp = ChainParams { chain_id: [1; 32], protocol_version: 1, validation_tag: [2; 32], anchor_window: 100, payment_window: 100 };
-    let mut c = Chain::new(lp, work, Box::new(NoPayments), Box::new(Dev)).unwrap();
+    Chain::new(lp, work(treasury_end_height), Box::new(NoPayments), Box::new(Dev)).unwrap()
+}
+
+#[test]
+fn chain_rejects_blocks_that_do_not_pay_the_treasury() {
+    let mut c = chain(0);
     let g = c.ledger().genesis_id();
     let t = 1_800_000_060;
     let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[1; 64]], payments: vec![], reward_openings: vec![] };
@@ -129,4 +137,34 @@ fn chain_rejects_blocks_that_do_not_pay_the_treasury() {
     // Paying the treasury: accepted.
     let fair = z0_qpow::mine(z0_qpow::test_header(3, tp().quantus_rewards_preimage), q.aux_hash(), &q.target_value().to_be_bytes().unwrap(), 1 << 20).unwrap();
     assert_eq!(c.submit(&q, &Seal::Qpow(fair), qb, t).unwrap().1, Submitted::Extended);
+}
+
+#[test]
+fn parent_miners_keep_the_reward_from_the_treasury_end_height() {
+    let mut c = chain(2);
+    let g = c.ledger().genesis_id();
+    let t = 1_800_000_060;
+    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[1; 64]], payments: vec![], reward_openings: vec![] };
+    let h = c.template(&g, 0, &b, t).unwrap();
+    b.header_commitment = h.commitment();
+    let greedy = |h: &z0_mining::ChildHeader| {
+        mine_with(h.aux_hash(), CHAIN_ID, &h.target_value(), None, 0, |root, size, nonce| {
+            build_coinbase(&ECASH, 1, root, size, nonce, &[(100, pool_script())], b"").unwrap()
+        })
+    };
+    // Height 1 is below the end: the treasury is still due.
+    assert_eq!(
+        c.submit(&h, &Seal::AuxPow(greedy(&h)), b.clone(), t),
+        Err(ChainError::Treasury(TreasuryError::Underpaid { paid: 0, required: 100 }))
+    );
+    let fair = mine_with(h.aux_hash(), CHAIN_ID, &h.target_value(), None, 0, |root, size, nonce| {
+        build_coinbase(&ECASH, 1, root, size, nonce, &[(100, tp().sha256d_script)], b"").unwrap()
+    });
+    let (tip, _) = c.submit(&h, &Seal::AuxPow(fair), b.clone(), t).unwrap();
+    // Height 2: the parent coinbase pays only the pool, and the block is accepted.
+    let t2 = t + 60;
+    let mut b2 = BlockBody { reward_outputs: vec![[2; 64]], ..b.clone() };
+    let h2 = c.template(&tip, 0, &b2, t2).unwrap();
+    b2.header_commitment = h2.commitment();
+    assert_eq!(c.submit(&h2, &Seal::AuxPow(greedy(&h2)), b2, t2).unwrap().1, Submitted::Extended);
 }

@@ -735,8 +735,8 @@ pub(crate) mod tests {
         assert!(matches!(HttpNode::new(&url, "t").request("submitpayment", json!({})), Err(CallFailure::Answer(WalletError::Node(m))) if m == "refused: bad proof"));
         t.join().unwrap();
         // Nobody listens: nothing was sent.
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        let mut gone = HttpNode::new(&format!("http://{free}"), "t");
+        // Port 1: an unprivileged test cannot listen there, so no parallel test takes it.
+        let mut gone = HttpNode::new("http://127.0.0.1:1", "t");
         assert!(matches!(gone.request("submitpayment", json!({})), Err(CallFailure::Unreachable(m)) if m.contains("cannot reach")));
         // `call` reports all of them as node errors, as before.
         assert!(matches!(gone.call("getinfo", json!({})), Err(WalletError::Node(m)) if m.contains("cannot reach")));

@@ -220,6 +220,21 @@ if [ "$BUILD" = 1 ]; then
     done
 fi
 
+# Every key package shipped in network/ must hash to its manifest and meet the security target.
+if [ "$BUILD" = 1 ] && [ -n "$NETWORK" ]; then
+    pkgs=()
+    for s in payment-suites stake-suites; do
+        for p in "$NETWORK/$s"/*/; do [ -f "$p/manifest.txt" ] && pkgs+=("$p"); done
+    done
+    if [ "${#pkgs[@]}" -gt 0 ]; then
+        host="$(triple_of linux)"
+        cargo_build project/packaging/tools/suite-params "$host" --bin suite-params
+        echo "== suite-params: ${#pkgs[@]} key packages" | tee -a "$LOG"
+        "$TARGET_DIR/$host/release/suite-params" "${pkgs[@]}" >> "$LOG" 2>&1 ||
+            { echo "build.sh: a shipped key misses the security target or its manifest (see $LOG)" >&2; exit 1; }
+    fi
+fi
+
 sha_list() { (cd "$1" && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs -d '\n' sha256sum) > "$1/SHA256SUMS"; }
 
 for t in $TARGETS; do

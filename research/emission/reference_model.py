@@ -314,6 +314,7 @@ V2_INTERVAL = 87_600
 V2_PREMINE = 1_890_000 * 100_000_000
 V2_FOUNDER = 1_260_000 * 100_000_000
 V2_FOUNDER_BLOCKS = 3 * 365 * 2880  # 3,153,600: three 365-day years at 30 s (owner, 2026-12-03)
+# From V2_FOUNDER_BLOCKS + 1 the development share ends: 60% miner, 40% staking (owner, 2026-12-09).
 V2_BUDGET = CAP - V2_PREMINE - 2 * V2_FOUNDER
 V2_YEAR = 365 * 2880
 
@@ -399,7 +400,10 @@ V2_CASES = [
 
 def v2_row(rid, h):
     base = v2_base(h)
-    st, dev = base * 3 // 10, base // 10
+    if h > V2_FOUNDER_BLOCKS:
+        st, dev = base * 4 // 10, 0
+    else:
+        st, dev = base * 3 // 10, base // 10
     f = v2_founder(h)
     pre = V2_PREMINE if h == 0 else 0
     k = (h - 1) // V2_INTERVAL if h else 0

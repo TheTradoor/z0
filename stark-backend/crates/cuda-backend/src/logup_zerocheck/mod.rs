@@ -31,7 +31,7 @@ use openvm_stark_backend::{
         eq_uni_poly, eval_eq_mle, eval_eq_sharp_uni, eval_eq_uni, eval_eq_uni_at_one,
         UnivariatePoly,
     },
-    proof::{column_openings_by_rot, BatchConstraintProof, GkrProof},
+    proof::{column_openings_by_rot_cols, BatchConstraintProof, GkrProof},
     prover::{
         fractional_sumcheck_gkr::Frac, poly::eq_sharp_uni_poly, stacked_pcs::StackedLayout,
         sumcheck::sumcheck_round0_deg, ColMajorMatrix, DeviceMultiStarkProvingKey,
@@ -517,21 +517,21 @@ where
 
     let column_openings = prover.into_column_openings()?;
 
-    let need_rot_per_trace = proving_ctx
+    let rot_per_trace = proving_ctx
         .per_trace
         .iter()
-        .map(|(air_idx, _)| mpk.per_air[*air_idx].vk.params.need_rot)
+        .map(|(air_idx, _)| mpk.per_air[*air_idx].vk.rot_columns())
         .collect::<Vec<_>>();
     // Observe common main openings first, and then preprocessed/cached
-    for (need_rot, openings) in need_rot_per_trace.iter().zip(column_openings.iter()) {
-        for (claim, claim_rot) in column_openings_by_rot(&openings[0], *need_rot) {
+    for (rot, openings) in rot_per_trace.iter().zip(column_openings.iter()) {
+        for (claim, claim_rot) in column_openings_by_rot_cols(&openings[0], &rot[0]).expect("openings") {
             transcript.observe_ext(claim);
             transcript.observe_ext(claim_rot);
         }
     }
-    for (need_rot, openings) in need_rot_per_trace.iter().zip(column_openings.iter()) {
-        for part in openings.iter().skip(1) {
-            for (claim, claim_rot) in column_openings_by_rot(part, *need_rot) {
+    for (rot, openings) in rot_per_trace.iter().zip(column_openings.iter()) {
+        for (part, rot) in openings.iter().zip(rot).skip(1) {
+            for (claim, claim_rot) in column_openings_by_rot_cols(part, rot).expect("openings") {
                 transcript.observe_ext(claim);
                 transcript.observe_ext(claim_rot);
             }
@@ -701,6 +701,8 @@ pub struct LogupZerocheckGpu<'a, HS: GpuHashScheme> {
     zerocheck_tilde_evals: Vec<EF>,
     logup_tilde_evals: Vec<[EF; 2]>,
     needs_next_per_trace: Vec<bool>,
+    // per trace, per opening part, per column: the rotated opening is sent
+    rot_per_trace: Vec<Vec<Vec<bool>>>,
 
     trace_interactions: Vec<Option<TraceInteractionMeta>>,
     // round0: Round0Buffers,
@@ -791,6 +793,11 @@ impl<'a, HS: GpuHashScheme> LogupZerocheckGpu<'a, HS> {
             .iter()
             .map(|(air_idx, _)| pk.per_air[*air_idx].vk.params.need_rot)
             .collect::<Vec<_>>();
+        let rot_per_trace = proving_ctx
+            .per_trace
+            .iter()
+            .map(|(air_idx, _)| pk.per_air[*air_idx].vk.rot_columns())
+            .collect::<Vec<_>>();
 
         Ok(Self {
             alpha_logup,
@@ -837,6 +844,7 @@ impl<'a, HS: GpuHashScheme> LogupZerocheckGpu<'a, HS> {
             zerocheck_tilde_evals: vec![EF::ZERO; num_airs_present],
             logup_tilde_evals: vec![[EF::ZERO; 2]; num_airs_present],
             needs_next_per_trace,
+            rot_per_trace,
             trace_interactions,
             pk,
             prev_s_eval: EF::ZERO,
@@ -1872,10 +1880,12 @@ impl<'a, HS: GpuHashScheme> LogupZerocheckGpu<'a, HS> {
 
         // At the end, we've folded all MLEs so they only have one row equal to evaluation at `\vec
         // r`.
-        for (&need_rot, mat_evals) in self
+        let rot_per_trace = std::mem::take(&mut self.rot_per_trace);
+        for ((&need_rot, mat_evals), rot_parts) in self
             .needs_next_per_trace
             .iter()
             .zip(std::mem::take(&mut self.mat_evals_per_trace))
+            .zip(&rot_per_trace)
         {
             // GPU matrices are doubled-width (original + rotated), so we need to split them
             // First, copy all matrices to host and split them
@@ -1937,16 +1947,19 @@ impl<'a, HS: GpuHashScheme> LogupZerocheckGpu<'a, HS> {
             let common_main_rot = split_mats.pop().unwrap();
             let common_main = split_mats.pop().unwrap();
 
+            // a rotation nothing reads on the next row is not sent
             let openings_of_air = iter::once(&[common_main, common_main_rot] as &[_])
                 .chain(split_mats.chunks_exact(2))
-                .map(|pair| {
+                .zip(rot_parts)
+                .map(|(pair, rot)| {
                     let plains = pair[0].as_ref().unwrap();
                     if let Some(rots) = pair[1].as_ref() {
-                        std::iter::zip(plains.columns(), rots.columns())
-                            .flat_map(|(claim, claim_rot)| {
+                        assert_eq!(rot.len(), plains.width());
+                        std::iter::zip(std::iter::zip(plains.columns(), rots.columns()), rot)
+                            .flat_map(|((claim, claim_rot), &r)| {
                                 assert_eq!(claim.len(), 1);
                                 assert_eq!(claim_rot.len(), 1);
-                                [claim[0], claim_rot[0]]
+                                iter::once(claim[0]).chain(r.then_some(claim_rot[0]))
                             })
                             .collect_vec()
                     } else {

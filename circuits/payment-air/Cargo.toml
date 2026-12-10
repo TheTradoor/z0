@@ -29,6 +29,10 @@ memmap2 = { version = "=0.9.12", optional = true }
 z0-relation = { path = "../../crates/z0-relation" }
 z0-crypto = { path = "../../crates/z0-crypto" }
 
+# pa2-prover's allocator on Linux: less peak RAM than glibc malloc (feature `jemalloc`)
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { version = "=0.6.0", optional = true }
+
 [dev-dependencies]
 # examples/verify_bench (span timings of the verifier)
 tracing-subscriber = { version = "=0.3.20", default-features = false, features = ["fmt", "std", "env-filter"] }
@@ -43,6 +47,7 @@ z0-relation = { path = "../../crates/z0-relation", features = ["prover-input"] }
 [features]
 # Suite PA2-D2-PQZK: the z0 fork zk configuration (see src/lib.rs). Build from pqzk/ only.
 pqzk = ["dep:memmap2"]
+jemalloc = ["dep:tikv-jemallocator"]
 
 [profile.release]
 debug = 1

@@ -34,7 +34,7 @@ use crate::{
     create::{build_create_m, parse_create_input},
     exit::{build_exit_with, parse_exit_input},
     unbond::{build_unbond_with, parse_unbond_input},
-    suite::{add_verifier, manifest_entries, StakeProgram},
+    suite::{add_verifier_cached, manifest_entries, StakeProgram},
     verifier::StakeVerifier,
 };
 
@@ -172,7 +172,7 @@ impl StakeProver {
         // the pk's verifying key matched the manifest line: encode and verify exactly as the node will
         let mut v = StakeVerifier::with_params(params);
         v.key_mode = mode;
-        add_verifier(&mut v, program, pk.get_vk(), self.log_stacked_height)?;
+        add_verifier_cached(&mut v, program, pk.get_vk(), self.log_stacked_height, Some(&self.cache))?;
         let shape = match program {
             StakeProgram::Attest => v.attestation.as_ref().map(|x| &x.inner),
             StakeProgram::Exit => v.exit.as_ref().map(|x| &x.inner),

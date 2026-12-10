@@ -1192,7 +1192,7 @@ impl Wallet {
     }
 
     pub fn balance(&self) -> Balance {
-        self.scan.balance()
+        self.scan.balance_with(&self.capability_hex)
     }
 
     /// Atomically replace the wallet file (encrypted, fresh nonce, mode 0600 on unix).

@@ -38,17 +38,35 @@ impl<HS: GpuHashScheme> DeviceDataTransporter<HS::SC, GenericGpuBackend<HS>> for
     ) -> DeviceMultiStarkProvingKey<GenericGpuBackend<HS>> {
         let device_ctx = &self.device_ctx;
         let _span = info_span!("transport_pk_to_device").entered();
+        // AIRs that share one host commitment (`shared-preprocessed`) share its device copy
+        let mut shared: Vec<(*const StackedPcsData<F, HS::Digest>, Arc<StackedPcsDataGpu<F, HS::Digest>>)> = Vec::new();
         let per_air = mpk
             .per_air
             .iter()
             .map(|pk| {
                 let preprocessed_data = pk.preprocessed_data.as_ref().map(|d| {
-                    transport_and_unstack_single_data_h2d::<HS>(
-                        d.as_ref(),
-                        self.prover_config(),
-                        device_ctx,
-                    )
-                    .unwrap()
+                    if d.layout.mat_starts.len() == 1 {
+                        return transport_and_unstack_single_data_h2d::<HS>(
+                            d.as_ref(),
+                            self.prover_config(),
+                            device_ctx,
+                        )
+                        .unwrap();
+                    }
+                    let idx = pk.vk.preprocessed_data.as_ref().map_or(0, |v| v.mat_index());
+                    let key = Arc::as_ptr(d);
+                    let data = match shared.iter().find(|(k, _)| *k == key) {
+                        Some((_, data)) => data.clone(),
+                        None => {
+                            let data = Arc::new(
+                                transport_pcs_data_h2d::<HS::Digest>(d, self.prover_config(), device_ctx).unwrap(),
+                            );
+                            shared.push((key, data.clone()));
+                            data
+                        }
+                    };
+                    let trace = transport_matrix_h2d_col_major(&d.mat_view(idx).to_matrix(), device_ctx).unwrap();
+                    CommittedTraceData { commitment: d.commit().unwrap(), trace, data }
                 });
                 let other_data = AirDataGpu::new(pk, device_ctx).unwrap();
                 let num_monomials = other_data

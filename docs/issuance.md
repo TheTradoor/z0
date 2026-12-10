@@ -1,6 +1,6 @@
 # Native issuance (consensus)
 
-The base subsidy of every block splits into 60% for miners, 30% for stakers and 10% for development. The main and test profiles also issue a genesis premine and a founders' reward. There is no protocol pool. Parent-chain revenue (DigiByte, Dogecoin and Quantus coinbases) follows a separate rule, 100% to the treasury addresses (`parent-chains.md`).
+The base subsidy of every block splits into 60% for miners, 30% for stakers and 10% for development. On main and test the development share ends with the founders' reward: from height 3,153,601 the split is 60% miners and 40% stakers. The main and test profiles also issue a genesis premine and a founders' reward. There is no protocol pool. Parent-chain revenue (DigiByte, Dogecoin and Quantus coinbases) follows a separate rule, 100% to the treasury addresses (`parent-chains.md`).
 
 ## Supply and allocation (main profile)
 
@@ -18,13 +18,23 @@ The base subsidy splits per block:
 | Share of the base subsidy | Rule | Z0 over the whole schedule | Share of cap |
 |---|---|---:|---:|
 | Miner | the rest: 60% plus every rounding atom | 35,154,000 | 55.80% |
-| Staking budget | `floor(3c/10)`, paid only against claims | 17,577,000 | 27.90% |
-| Development | `floor(c/10)` | 5,859,000 | 9.30% |
+| Staking budget | `floor(3c/10)`, from height 3,153,601 `floor(4c/10)`, paid only against claims | about 20,408,145 | 32.39% |
+| Development | `floor(c/10)` through height 3,153,600, then 0 | about 3,027,855 | 4.81% |
 
-1. The last two columns are 60%, 30% and 10% of 58,590,000 Z0. Because of the floors the development and staking totals are slightly lower and the miner total slightly higher.
-2. Premine, founders' reward and development share together: 1,890,000 + 2,520,000 + 5,859,000 = 10,269,000 Z0, 16.30% of the cap.
+1. Totals of 58,590,000 Z0 of base issuance, 30,278,552 Z0 of it in the first three years. Because of the floors the development and staking totals are slightly lower and the miner total slightly higher.
+2. Premine, founders' reward and development share together: 1,890,000 + 2,520,000 + 3,027,855 = 7,437,855 Z0, 11.81% of the cap.
 3. Staking budget that is not claimed is never issued, so the issued total can stay below 63,000,000 Z0 permanently.
 4. The dev profile has no premine and no founders' reward and uses a different schedule (section "Dev profile amounts").
+
+## Emission curve
+
+![z0 block reward and total supply over 30 years](img/emission.svg)
+
+1. The base block reward starts at 13.37671661 Z0 and falls by 2% every 87,600 blocks, about once a month at 30 s blocks. There is no halving and no sudden step.
+2. After one year a block pays 10.50 Z0, after five years 3.98 Z0, after ten 1.18 Z0.
+3. About 24% of the cap exists after one year, 72% after five, 92% after ten and 99% after twenty. The last block reward is paid about 72.5 years after launch, and the total is then exactly 63,000,000 Z0.
+4. The chart counts the whole staking share. Staking budget that nobody claims is never issued, so the real supply can stay below the curve.
+5. `scripts/emission-chart.py` draws the chart from the same integer rules as `z0-core`.
 
 ## Dev profile amounts (`z0-core`)
 
@@ -176,7 +186,7 @@ Implemented in `z0-core` as the profile parameters `EmissionParams::main()` (and
 | Base subsidy | geometric: -2% every 87,600 blocks (one "protocol month", about 30.4 days) | frozen 240-period table, 21,900-block periods |
 | Genesis premine | 1,890,000 Z0 (3%) to the launch reserve | none |
 | Founders' reward | 1,260,000 Z0 (2%) to each of two founders, over heights 1 to 3,153,600 (three years at 30 s) | none |
-| Base split | 60% miner / 30% staking budget / 10% development | same |
+| Base split | 60% miner / 30% staking budget / 10% development, 60% / 40% / 0 from height 3,153,601 | 60 / 30 / 10 |
 | Staking epoch | 2,880 blocks (24 h) | 1,440 blocks |
 | Reward maturity | 20,160 blocks (one week) | 10,080 blocks |
 | Claim window K | 1 epoch | 1 epoch |

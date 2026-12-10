@@ -1,7 +1,7 @@
 use core::fmt;
 
 use crate::params::DEV_PARAMS;
-use crate::{planned_allocation, Allocation, Amount, AmountError, EmissionParams, ISSUANCE_CAP};
+use crate::{Allocation, Amount, AmountError, EmissionParams, ISSUANCE_CAP};
 
 /// Validated monetary totals: everything ever issued and burned.
 ///
@@ -178,7 +178,7 @@ impl BlockBudget {
             height,
             scheduled,
             capped,
-            allocation: planned_allocation(capped),
+            allocation: params.allocation(height, capped),
             founders,
             premine,
         }

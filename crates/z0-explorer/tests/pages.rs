@@ -121,7 +121,7 @@ fn dev_profile_pages() {
     for p in b["block"]["payments"].as_array().unwrap() {
         assert!(p.as_object().unwrap().keys().all(|k| allowed.contains(&k.as_str())), "payment fields: {p}");
     }
-    let (miner, staking, dev) = z0_explorer::model::split(z0_core::EmissionParams::dev().base_subsidy(7).atomic());
+    let (miner, staking, dev) = z0_explorer::model::split(z0_core::EmissionParams::dev(), 7, z0_core::EmissionParams::dev().base_subsidy(7).atomic());
     assert_eq!((b["scheduled"]["miner"].as_u64(), b["scheduled"]["staking_budget"].as_u64(), b["scheduled"]["development"].as_u64()), (Some(miner), Some(staking), Some(dev)));
     let page = html(&ex, "/block/7", "");
     check_document("/block/7", &page, "DEV");

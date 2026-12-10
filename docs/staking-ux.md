@@ -342,17 +342,10 @@ Formulas the ledger uses:
   that damage because votes count only inside proof-of-work blocks (staking-proposal section 6.1). That
   is why a week can be enough where pure proof-of-stake chains use three or four.
 
-| Chain | Wait to get stake back | Notes |
+| z0 | Wait to get stake back | Notes |
 |---|---|---|
-| Cosmos Hub | 21 days | unbonding period, slashable throughout |
-| Polkadot | 28 days | |
-| Ethereum | variable | an exit queue limited by churn (minutes when empty, weeks under load), then about 27 hours, then the withdrawal sweep (days) |
-| Solana | about 2-3 days | until the end of the epoch |
-| Cardano | none | stake is never locked and never slashed |
-| Dusk | short | to my knowledge stake waits about 2 epochs (4,320 blocks) to become active, and unstaking has no long unbonding period |
-| Decred | no voluntary exit | a ticket matures 256 blocks (about 20 h), votes at a random time (about 28 days on average, expiry after about 142 days), and its funds are spendable 256 blocks later |
-| z0 today | term (30-360 days) + 9 days | no early exit |
-| **z0 decided** | **7-8 days** | all of the 7 are the evidence window |
+| Before | term (30-360 days) + 9 days | no early exit |
+| **Decided** | **7-8 days** | all of the 7 are the evidence window |
 
 The other chains' figures are from their public documentation as I remember it; check them before
 quoting them outside. Seven days is short by comparison. Do not shorten it further before the

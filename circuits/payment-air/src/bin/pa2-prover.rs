@@ -11,7 +11,8 @@
 //! `serve` is the session mode the wallet starts and owns: requests on stdin, answers on stdout
 //! (`Prover::serve`; no network port). The manifest pin is checked before the ready line, the
 //! last shape's loaded key stays in memory between proofs, and the server exits when the wallet
-//! closes its stdin.
+//! closes its stdin. A request `warm <n>x<m>` (e.g. `warm 1x2`) loads that shape's key ahead of
+//! the first proof and answers `{"warm":"1x2"}`.
 //!
 //! `prove` reads the private prover input (`encode_private_transport_input` bytes; it carries the
 //! ledger context the payment is proven against), proves it with the CPU engine, verifies the
@@ -27,8 +28,19 @@
 //!
 //! `info` prints the build (`backend`, `zeroize_on_free`, `params_id`) as one JSON line; a GPU
 //! build reports `"backend":"cuda"` and must report `"zeroize_on_free":true` (DESIGN 17.3).
+//!
+//! On a CPU with AVX2, builds beside it take over (the release ships all three; each is
+//! optional): `pa2-prover-cuda` gets `serve` and `info` when its own `info` reports a usable
+//! device that zeroes freed memory (`--device gpu`: always, and it refuses clearly when it cannot
+//! prove); `pa2-prover-avx2`, the same program with AVX2 field arithmetic, gets everything else.
+//! All of them make the same proofs. Both other builds are made with AVX2, so without it this
+//! build proves.
 
 use std::path::PathBuf;
+
+#[cfg(all(target_os = "linux", feature = "jemalloc"))]
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 use payment_air::{
     payment::parse_transport_input,
@@ -130,6 +142,7 @@ fn zeroize_on_drop(v: Vec<u8>) -> Zeroed {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    builds::route(&args);
     let r = match args.get(1).map(String::as_str) {
         Some("prove") => prove(&args),
         Some("serve") => serve(&args),
@@ -147,5 +160,177 @@ fn main() {
     if let Err(e) = r {
         println!("{{\"error\":{}}}", json_str(&e));
         std::process::exit(1);
+    }
+}
+
+mod builds {
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    fn beside(name: &str) -> Option<PathBuf> {
+        let me = std::env::current_exe().ok()?;
+        let p = me.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        p.is_file().then_some(p)
+    }
+
+    fn command(exe: &Path) -> Command {
+        let mut cmd = Command::new(exe);
+        cmd.env(ROUTED, "1");
+        // the CUDA memory manager reserves 8 TB of device address space by default, which WDDM refuses
+        if cfg!(windows) && std::env::var_os("VPMM_VA_SIZE").is_none() {
+            cmd.env("VPMM_VA_SIZE", (32u64 << 30).to_string());
+        }
+        cmd
+    }
+
+    /// The `info` line of the CUDA build, if it reports a usable device that zeroes freed memory.
+    fn usable(exe: &Path) -> Option<String> {
+        let out = command(exe).arg("info").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (out.status.success() && line.contains("\"backend\":\"cuda\"") && line.contains("\"zeroize_on_free\":true")).then_some(line)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn avx2() -> bool {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn avx2() -> bool {
+        false
+    }
+
+    /// Hand the command to a faster build beside this one when it can run here; returns only if
+    /// this build proves.
+    pub fn route(args: &[String]) {
+        // a build started by another one proves itself
+        if std::env::var_os(ROUTED).is_some() || !avx2() {
+            return;
+        }
+        quiet_errors();
+        cuda(args);
+        if !cfg!(target_feature = "avx2") {
+            if let Some(exe) = beside("pa2-prover-avx2") {
+                run(command(&exe).args(&args[1..]), "pa2-prover-avx2");
+            }
+        }
+    }
+
+    const ROUTED: &str = "Z0_PA2_ROUTED";
+
+    /// Hand `serve` and `info` to the CUDA build when it can prove here; returns only if not.
+    fn cuda(args: &[String]) {
+        let device = args.iter().position(|a| a == "--device").and_then(|i| args.get(i + 1)).map(String::as_str);
+        let serve = match args.get(1).map(String::as_str) {
+            Some("serve") => true,
+            Some("info") => false,
+            _ => return,
+        };
+        if !matches!(device, None | Some("auto") | Some("gpu")) {
+            return;
+        }
+        let Some(exe) = beside("pa2-prover-cuda") else { return };
+        if device != Some("gpu") {
+            match usable(&exe) {
+                Some(line) if !serve => {
+                    println!("{line}");
+                    std::process::exit(0);
+                }
+                Some(_) => {}
+                None => return,
+            }
+        }
+        run(command(&exe).args(&args[1..]), "pa2-prover-cuda");
+    }
+
+    #[cfg(unix)]
+    fn run(cmd: &mut Command, name: &str) {
+        use std::os::unix::process::CommandExt;
+        let e = cmd.exec();
+        eprintln!("pa2-prover: cannot start {name} ({e}); proving here");
+    }
+
+    #[cfg(windows)]
+    fn run(cmd: &mut Command, name: &str) {
+        if let Err(e) = win::kill_children_with_me() {
+            eprintln!("pa2-prover: {e}");
+        }
+        match cmd.status() {
+            Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+            Err(e) => eprintln!("pa2-prover: cannot start {name} ({e}); proving here"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn quiet_errors() {}
+
+    /// No system dialog for a missing DLL or a crash of the CUDA build (children inherit the mode).
+    #[cfg(windows)]
+    fn quiet_errors() {
+        // SAFETY: sets a process flag only
+        unsafe { win::SetErrorMode(0x0001 | 0x0002 | 0x8000) };
+    }
+
+    #[cfg(windows)]
+    mod win {
+        use std::ffi::c_void;
+        use std::ptr::{null, null_mut};
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct Basic {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct Extended {
+            basic: Basic,
+            io_counters: [u64; 6],
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
+            fn SetInformationJobObject(job: *mut c_void, class: i32, info: *mut c_void, len: u32) -> i32;
+            fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+            fn GetCurrentProcess() -> *mut c_void;
+            pub fn SetErrorMode(mode: u32) -> u32;
+        }
+
+        /// Put this process, and so the CUDA build it starts, in a job that ends both when this
+        /// process ends: a wallet that kills its prover also stops the proof on the GPU. The job
+        /// handle stays open until exit.
+        pub fn kill_children_with_me() -> Result<(), &'static str> {
+            // SAFETY: Win32 calls with a laid-out, initialised structure; the handle is checked
+            unsafe {
+                let job = CreateJobObjectW(null_mut(), null());
+                if job.is_null() {
+                    return Err("no job object");
+                }
+                let mut info = Extended::default();
+                info.basic.limit_flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                let len = std::mem::size_of::<Extended>() as u32;
+                if SetInformationJobObject(job, 9, &mut info as *mut Extended as *mut c_void, len) == 0 {
+                    return Err("job object limits refused");
+                }
+                if AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
+                    return Err("job object assignment refused");
+                }
+            }
+            Ok(())
+        }
     }
 }

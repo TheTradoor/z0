@@ -1,4 +1,4 @@
-//! Native block issuance enforced by consensus: 60% miner, 30% stakers, 10% development.
+//! Native block issuance enforced by consensus: 60% miner, 30% stakers, 10% development, and 60% / 40% / 0 once the development share ends (main and test, height 3,153,601).
 //!
 //! Every reward output is a RecipientV2 payment note whose **public opening** travels in the
 //! block (`BlockBody::reward_openings`, same order as `reward_outputs`). Validators rebuild each

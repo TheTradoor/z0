@@ -100,8 +100,8 @@
 //!   the context the ledger derives at the reference height. The payment can be mined in blocks
 //!   up to `valid_until_height`; it stays in the mempool across new tips until then.
 //!   "payments are not enabled on this node" without a configured verifier.
-//! * `getmempool` -> `{count, bytes, ids: [hex], entries: [{id, reference_height}]}` (template
-//!   order: fee descending, then arrival)
+//! * `getmempool` -> `{count, bytes, ids: [hex], entries: [{id, reference_height}], ready: [hex]}` (template
+//!   order: fee descending, then arrival; `ready`: the ids off the Dandelion stem, which a template may take)
 //!
 //! * Staking (P4, S1; refused unless the node runs a stake verifier, see `staking`):
 //!   - `getstakinginfo` -> `{enabled, height, epoch, epoch_blocks, next_height, attestation_window:
@@ -1214,6 +1214,8 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
                 "bytes": pool.bytes(),
                 "ids": pool.ids().iter().map(hex::encode).collect::<Vec<_>>(),
                 "entries": pool.entries().iter().map(|(id, r)| json!({"id": hex::encode(id), "reference_height": r})).collect::<Vec<_>>(),
+                // Off the stem, so a template may take them.
+                "ready": pool.ids().iter().filter(|id| !pool.is_embargoed(id)).map(hex::encode).collect::<Vec<_>>(),
             }))
         }
         Some(m @ ("getsupply" | "gettxstatus" | "getblockinfo" | "getblocksummary" | "getissuance" | "getdevfund" | "getburns" | "getregistrybucket" | "getregistry" | "resolveaddress")) => {

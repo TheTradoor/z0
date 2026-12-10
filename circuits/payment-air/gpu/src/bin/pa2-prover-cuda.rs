@@ -1,4 +1,4 @@
-//! `pa2-prover-cuda`, the CUDA build of `pa2-prover` (started by the `pa2-prover` launcher) (payment-air DESIGN 17): same command line and output as the CPU
+//! `pa2-prover-cuda`, the CUDA build of `pa2-prover` (started by the CPU `pa2-prover` beside it) (payment-air DESIGN 17): same command line and output as the CPU
 //! binary, proving with the stark-backend CUDA engine. Built against the z0 fork's
 //! `openvm-cuda-common` with `zeroize-on-free`; `info` and `prove` run a probe first
 //! (a buffer of 0xA5 freed and reallocated must read back as zeros) and report
@@ -11,6 +11,7 @@
 //! pa2-prover info
 //! ```
 
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 // The CUDA engine of the build's configuration: upstream (suites PA2-D2 / PA2-V1) or, with
@@ -26,7 +27,7 @@ use openvm_cuda_common::{
 };
 use openvm_stark_backend::{p3_field::PrimeCharacteristicRing, StarkEngine};
 use payment_air::{
-    payment::parse_transport_input,
+    payment::{parse_transport_input, Shape},
     prover::Prover,
 };
 
@@ -67,7 +68,12 @@ fn zeroize_probe() -> Result<bool, String> {
 }
 
 fn zeroize_ok() -> Result<bool, String> {
-    Ok(cfg!(feature = "zeroize-on-free") && zeroize_probe()?)
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let probe = std::panic::catch_unwind(zeroize_probe);
+    std::panic::set_hook(hook);
+    let probe = probe.map_err(|_| "no usable CUDA device".to_string())?;
+    Ok(cfg!(feature = "zeroize-on-free") && probe?)
 }
 
 fn arg(args: &[String], name: &str) -> Result<String, String> {
@@ -99,8 +105,6 @@ fn gpu_upload(
     d
 }
 
-/// `serve`: the wallet-owned session (stdin/stdout, `Prover::serve`); the CUDA engine and the
-/// last shape's device key stay resident between proofs. `--cpu` serves with the CPU engine.
 #[link(name = "cudart")]
 extern "C" {
     fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
@@ -124,9 +128,12 @@ fn gib(b: u64) -> String {
 ///
 /// `--device auto` (default): each proof runs on the GPU when the measured peak GPU memory of its
 /// shape ([`payment_air::gpu_peak_bytes`]) fits this device, else on the CPU engine in this
-/// process (progress phase `cpu_fallback`); a GPU failure (out of memory) also falls back to the
-/// CPU. `--device gpu`: always the GPU; a failure (out of memory) is an error naming the memory
-/// the shape needs.
+/// process (progress phase `cpu_fallback`). Any GPU failure falls back to the CPU: no usable CUDA
+/// device or a failed zeroize probe at start (the server then reports `"backend":"cpu"`), and a
+/// panic or an error once the GPU took over (device key, proof, self-check). A GPU proof refused
+/// by the self-check turns the GPU off for the rest of the session. Every proof handed out has
+/// passed the self-check with the pinned keys, whichever engine made it.
+/// `--device gpu`: always the GPU; a failure is an error naming the memory the shape needs.
 /// `--device cpu` (or the older `--cpu`): CPU engine only. The CUDA engine and the last shape's
 /// device key stay resident between proofs; so does the CPU engine's key once used.
 fn serve(args: &[String]) -> Result<(), String> {
@@ -138,50 +145,94 @@ fn serve(args: &[String]) -> Result<(), String> {
         None => "auto".into(),
     };
     let cpu_engine = payment_air::engine(20);
+    let cpu_ready = |why: Option<&str>| {
+        let why = why.map(|w| format!(",\"gpu_error\":{}", json_str(w))).unwrap_or_default();
+        format!(
+            "{{\"ready\":true,\"backend\":\"cpu\",\"device\":{}{why},\"zeroize_on_free\":false,\"params_id\":{}}}",
+            json_str(&device),
+            json_str(PARAMS_ID)
+        )
+    };
     if device == "cpu" {
-        let ready = format!("{{\"ready\":true,\"backend\":\"cpu\",\"device\":\"cpu\",\"zeroize_on_free\":false,\"params_id\":{}}}", json_str(PARAMS_ID));
-        return p.serve(&cpu_engine, &mut |_, t| t, &ready, &mut stdin, &mut stdout);
+        return p.serve(&cpu_engine, &mut |_, t| t, &cpu_ready(None), &mut stdin, &mut stdout);
     }
     if device != "auto" && device != "gpu" {
         return Err(format!("unknown --device {device} (auto, gpu or cpu)"));
     }
-    if !zeroize_ok()? {
-        return Err("this CUDA build does not zero freed device memory; refusing to serve".to_string());
-    }
+    let auto = device == "auto";
+    let started = match zeroize_ok() {
+        Ok(true) => std::panic::catch_unwind(|| GpuEngine::new(payment_air::params(20)))
+            .map_err(|_| "the CUDA engine could not start".to_string()),
+        Ok(false) => Err("this CUDA build does not zero freed device memory".to_string()),
+        Err(e) => Err(e),
+    };
+    let engine = match started {
+        Ok(e) => e,
+        Err(e) if auto => return p.serve(&cpu_engine, &mut |_, t| t, &cpu_ready(Some(&e)), &mut stdin, &mut stdout),
+        Err(e) => return Err(format!("{e}; refusing to serve on the GPU")),
+    };
     let total = gpu_total_bytes();
     let ready = format!(
         "{{\"ready\":true,\"backend\":\"cuda\",\"device\":{},\"gpu_total_bytes\":{total},\"zeroize_on_free\":true,\"params_id\":{}}}",
         json_str(&device),
         json_str(PARAMS_ID)
     );
-    let engine = GpuEngine::new(payment_air::params(20));
-    let (mut gpu_keep, mut cpu_keep) = (None, None);
-    let auto = device == "auto";
-    p.serve_with(&ready, &mut stdin, &mut stdout, &mut |bytes, ctx, shape, progress| {
+    let (gpu_keep, cpu_keep) = (RefCell::new(None), RefCell::new(None));
+    let gpu_on = Cell::new(true);
+    // `gpu` always tries the GPU (a failure becomes a clear error); `auto` only when it fits
+    let use_gpu = |shape| gpu_on.get() && (!auto || payment_air::gpu_peak_bytes(shape) <= total);
+    let prove = &mut |bytes: &[u8], ctx: &z0_relation::TransportContext, shape: Shape, progress: &mut dyn FnMut(payment_air::prover::Progress)| {
         let need = payment_air::gpu_peak_bytes(shape);
-        // `gpu` always tries the GPU (a failure becomes a clear error); `auto` only when it fits
-        if !auto || need <= total {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                p.prove_with(&engine, &mut gpu_upload, bytes, ctx, &mut *progress, &mut gpu_keep)
-            }));
-            match r {
-                Ok(r) => return r,
-                Err(_) => {
-                    // the device key may be half-built: drop it, the next GPU proof reloads
-                    gpu_keep = None;
-                    if !auto {
-                        return Err(format!(
-                            "the GPU prover failed on shape {}x{} (out of GPU memory? it needs about {} under {PARAMS_ID}, this GPU has {}); use --device auto or cpu",
-                            shape.n_in, shape.n_out, gib(need), gib(total)
-                        ));
-                    }
-                }
+        if use_gpu(shape) {
+            let mut reached = "";
+            let r = {
+                let mut seen = |e: payment_air::prover::Progress| {
+                    reached = e.phase;
+                    progress(e)
+                };
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    p.prove_with(&engine, &mut gpu_upload, bytes, ctx, &mut seen, &mut gpu_keep.borrow_mut())
+                }))
+            };
+            // before `preprocessed` nothing ran on the GPU: input and key errors are the CPU's too
+            let on_gpu = matches!(reached, "preprocessed" | "prove" | "verify");
+            let failure = match r {
+                Ok(Ok(proof)) => return Ok(proof),
+                Ok(Err(e)) if !on_gpu => return Err(e),
+                Ok(Err(e)) => e,
+                Err(_) => "the GPU prover panicked".to_string(),
+            };
+            // the device key may be half-built: drop it, the next GPU proof reloads
+            *gpu_keep.borrow_mut() = None;
+            if reached == "verify" {
+                gpu_on.set(false);
+            }
+            if !auto {
+                return Err(format!(
+                    "the GPU prover failed on shape {}x{} ({failure}; it needs about {} under {PARAMS_ID}, this GPU has {}); use --device auto or cpu",
+                    shape.n_in, shape.n_out, gib(need), gib(total)
+                ));
             }
         }
         progress(payment_air::prover::Progress { phase: "cpu_fallback", elapsed_s: 0.0 });
-        gpu_keep = None;
-        p.prove_with(&cpu_engine, &mut |_, t| t, bytes, ctx, &mut *progress, &mut cpu_keep)
-    })
+        *gpu_keep.borrow_mut() = None;
+        p.prove_with(&cpu_engine, &mut |_, t| t, bytes, ctx, &mut *progress, &mut cpu_keep.borrow_mut())
+    };
+    let warm = &mut |shape: Shape, progress: &mut dyn FnMut(payment_air::prover::Progress)| {
+        if use_gpu(shape) {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                p.warm_with(&engine, &mut gpu_upload, shape, &mut *progress, &mut gpu_keep.borrow_mut())
+            }));
+            match r {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(e)) if !auto => return Err(e),
+                Err(_) if !auto => return Err("the GPU prover panicked".to_string()),
+                _ => *gpu_keep.borrow_mut() = None,
+            }
+        }
+        p.warm_with(&cpu_engine, &mut |_, t| t, shape, progress, &mut cpu_keep.borrow_mut())
+    };
+    p.serve_with(&ready, &mut stdin, &mut stdout, prove, warm)
 }
 
 /// `oom-test --kind .. --keys .. --manifest .. --cache .. --input <file> [--reserve-mib <n>]
@@ -284,6 +335,68 @@ fn oom_test(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn binding(args: &[String]) -> Result<(), String> {
+    let kind = arg(args, "--kind")?;
+    let mode = payment_air::suite::kind_mode(&kind).ok_or_else(|| format!("unknown --kind {kind}"))?;
+    let hex = arg(args, "--public-key")?;
+    let nib = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let pk: Vec<u8> = (hex.len() % 2 == 0)
+        .then(|| hex.as_bytes().chunks(2).map(|p| Some(nib(p[0])? << 4 | nib(p[1])?)).collect::<Option<Vec<u8>>>())
+        .flatten()
+        .ok_or("--public-key is not hex")?;
+    let b = payment_air::prover::owner_binding(mode, &pk)?;
+    println!("{{\"binding\":\"{}\"}}", b.iter().map(|x| format!("{x:02x}")).collect::<String>());
+    Ok(())
+}
+
+/// `same --kind .. --keys .. --manifest .. --cache .. --input <file> [--seed <n>]` (build feature
+/// `seeded` only, never shipped): proves the input on the GPU and on the CPU with the same seeded
+/// ZK randomness and salts, both self-checked, and prints whether the proof bytes are identical.
+#[cfg(feature = "seeded")]
+fn same(args: &[String]) -> Result<(), String> {
+    use openvm_stark_backend::zk::protocol::test_hooks::set_mask_seed;
+    let p = prover(args)?;
+    let input_path = PathBuf::from(arg(args, "--input")?);
+    let input = std::fs::read(&input_path).map_err(|e| format!("{}: {e}", input_path.display()))?;
+    let ctx = parse_transport_input(&input).ok_or("the input is not a supported payment input")?.context.clone();
+    let seed: u64 = arg(args, "--seed").ok().and_then(|s| s.parse().ok()).unwrap_or(7);
+    let engine = GpuEngine::new(payment_air::params(20));
+    let cpu_engine = payment_air::engine(20);
+    let (mut gk, mut ck) = (None, None);
+    let mut times = vec![];
+    let mut run = |gpu: bool| -> Result<Vec<u8>, String> {
+        set_mask_seed(Some(seed));
+        let t = std::time::Instant::now();
+        let r = if gpu {
+            p.prove_with(&engine, &mut gpu_upload, &input, &ctx, &mut |_| {}, &mut gk)
+        } else {
+            p.prove_with(&cpu_engine, &mut |_, t| t, &input, &ctx, &mut |_| {}, &mut ck)
+        };
+        times.push(t.elapsed().as_secs_f64());
+        r
+    };
+    let g = run(true)?;
+    let c = run(false)?;
+    let g2 = run(true)?;
+    set_mask_seed(None);
+    let digest = |b: &[u8]| payment_air::suite::sha3_hex(b)[..16].to_string();
+    println!(
+        "{{\"same\":{},\"gpu_repeat_same\":{},\"bytes\":{},\"gpu\":\"{}\",\"cpu\":\"{}\",\"seconds\":[{:.2},{:.2},{:.2}]}}",
+        g == c,
+        g == g2,
+        g.len(),
+        digest(&g),
+        digest(&c),
+        times[0],
+        times[1],
+        times[2]
+    );
+    if g != c {
+        return Err("GPU and CPU proofs differ under the same seed".into());
+    }
+    Ok(())
+}
+
 fn prove(args: &[String]) -> Result<(), String> {
     let p = prover(args)?;
     let input_path = PathBuf::from(arg(args, "--input")?);
@@ -319,13 +432,25 @@ fn prove(args: &[String]) -> Result<(), String> {
 }
 
 fn main() {
-    // VPMM_VA_SIZE must be in the environment before the CUDA memory manager initialises (a
-    // static constructor); the `pa2-prover` launcher sets it.
+    // VPMM_VA_SIZE is read when the CUDA memory manager initialises (a static constructor); its
+    // default fits WDDM on Windows.
     let args: Vec<String> = std::env::args().collect();
+    // PROVE_TRACE=1: span timings of the prover on stderr (no witness data)
+    if std::env::var("PROVE_TRACE").as_deref() == Ok("1") {
+        use tracing_subscriber::fmt::format::FmtSpan;
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
+            .with_span_events(FmtSpan::CLOSE)
+            .with_writer(std::io::stderr)
+            .init();
+    }
     let r = match args.get(1).map(String::as_str) {
         Some("prove") => prove(&args),
         Some("serve") => serve(&args),
         Some("oom-test") => oom_test(&args),
+        Some("binding") => binding(&args),
+        #[cfg(feature = "seeded")]
+        Some("same") => same(&args),
         Some("info") => zeroize_ok().map(|z| {
             println!(
                 "{{\"name\":\"pa2-prover\",\"version\":{},\"backend\":\"cuda\",\"zeroize_on_free\":{z},\"params_id\":{}}}",
@@ -333,7 +458,7 @@ fn main() {
                 json_str(PARAMS_ID)
             )
         }),
-        _ => Err("usage: pa2-prover prove --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk> --keys <dir> --manifest <hex> --cache <dir> --input <file> --out <file> [--cpu] | pa2-prover serve --kind <k> --keys <dir> --manifest <hex> --cache <dir> [--device auto|gpu|cpu] | pa2-prover info".into()),
+        _ => Err("usage: pa2-prover prove --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk> --keys <dir> --manifest <hex> --cache <dir> --input <file> --out <file> [--cpu] | pa2-prover serve --kind <k> --keys <dir> --manifest <hex> --cache <dir> [--device auto|gpu|cpu] | pa2-prover binding --kind <k> --public-key <hex> | pa2-prover info".into()),
     };
     if let Err(e) = r {
         println!("{{\"error\":{}}}", json_str(&e));

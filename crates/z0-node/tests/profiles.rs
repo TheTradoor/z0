@@ -226,7 +226,7 @@ fn main_genesis_needs_every_value_and_is_checked() {
         let maturity = if profile == Profile::Main { MAIN_MATURITY } else { 2_880 };
         assert_eq!((p.emission().reward_maturity_blocks, p.reward_accounts.unwrap().maturity_blocks), (maturity, maturity));
         let staking = (p.emission().staking_activation_epochs, p.emission().staking_unlock_lag_epochs);
-        assert_eq!(staking, if profile == Profile::Main && !z0_ledger::z0_core::ONE_DAY { (2, 7) } else { (1, 1) });
+        assert_eq!(staking, if profile == Profile::Main && !z0_ledger::z0_core::ONE_DAY { (1, 7) } else { (1, 1) });
         for floor in [None, Some(z0_node::params::FeeFloorPins { base: 0, per_item: 0 }), Some(z0_node::params::FeeFloorPins { base: 100_000, per_item: 1 })] {
             let mut q = p.clone();
             q.fee_floor = floor;

@@ -38,8 +38,19 @@ pub fn device_memory_used() -> usize {
 
 #[ctor::ctor]
 fn init() {
-    let _ = MEMORY_MANAGER.set(Mutex::new(MemoryManager::new()));
-    tracing::info!("Memory manager initialized at program start");
+    // z0 fork: without a usable device the manager stays unset, so the first device allocation
+    // panics (and can be caught) instead of the process aborting before main
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let manager = std::panic::catch_unwind(MemoryManager::new);
+    std::panic::set_hook(hook);
+    match manager {
+        Ok(m) => {
+            let _ = MEMORY_MANAGER.set(Mutex::new(m));
+            tracing::info!("Memory manager initialized at program start");
+        }
+        Err(_) => tracing::warn!("no usable CUDA device: memory manager not initialized"),
+    }
 }
 
 /// Allocation record for the small-allocation path (`cudaMallocAsync`).

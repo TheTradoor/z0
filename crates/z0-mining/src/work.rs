@@ -123,8 +123,19 @@ pub struct WorkParams {
     /// eases a family no further than its easiest target ([`exponent_cap`]). Below it a family
     /// alone keeps the gap of two and a silence eases without bound. 0 on new networks.
     pub rules_v2_height: u64,
+    /// First height without the treasury rule: from it parent coinbases need not pay the
+    /// treasury and the parent miner keeps the reward. 0 keeps the rule forever. On main and
+    /// test it is the end of the founders' reward (year 3).
+    pub treasury_end_height: u64,
     /// External-revenue treasury rule (SOAP: 100% of the parent miner revenue, see `treasury`).
     pub treasury: TreasuryParams,
+}
+
+impl WorkParams {
+    /// Must a block at `height` pay the parent-chain treasury?
+    pub fn treasury_due(&self, height: u64) -> bool {
+        self.treasury_end_height == 0 || height < self.treasury_end_height
+    }
 }
 
 impl WorkParams {

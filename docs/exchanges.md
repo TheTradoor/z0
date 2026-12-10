@@ -101,7 +101,7 @@ Both servers take `{"method": "...", "params": {...}}` with `Authorization: Bear
 |---|---|---|
 | `get_height` | | `{height, finalized_height}` |
 | `refresh` | | `{height}` after syncing and trial-decrypting now |
-| `get_balance` | | `{balance, unlocked, immature, pending_out, payable_now, merging, height, finalized_height, watch_only, by_role: {miner, development, staking, founder, launch_reserve, received}, per_subaddress: [{index, balance, unlocked}]}` |
+| `get_balance` | | `{balance, unlocked, immature, pending_out, confirming, confirming_at, payable_now, merging, height, finalized_height, watch_only, by_role: {miner, development, staking, founder, launch_reserve, received}, per_subaddress: [{index, balance, unlocked}]}` |
 | `get_address` | | `{index, address, long_address, short_address, short_state, short_registered, short_usable}` (the primary address, index 0, in both forms. `short_address` is null on a network with note version 2. `short_state` is `not_registered`, `confirming`, `usable` or `unsupported`, null when the node did not answer. Give out the short address only when `short_usable` is true) |
 | `register_addresses` | `addresses`, `fee?` | `{job, status, registering}`: one payment that registers up to 32 other wallets' long addresses (version 3) for their short form, each for the registry burn. `registering` lists the addresses not registered yet. `job` is null and `status` says why when there are none or the network has no registry |
 | `register_address` | `fee?` | `{job, status}`: a payment to this wallet that registers its address for the short form, with the registry burn added to the fee. `job` is null and `status` says why when the network has no registry or the address is registered already |

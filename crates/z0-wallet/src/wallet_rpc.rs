@@ -9,7 +9,8 @@
 //!   first, so answers are current.
 //! * `get_balance` -> `{balance, unlocked, immature, pending_out, height, finalized_height,
 //!   per_subaddress: [{index, balance, unlocked}]}`. `unlocked` = spendable now (final, mature,
-//!   not locked by a pending send).
+//!   not locked by a pending send). `confirming` = received payments and own change not yet
+//!   final, spendable from height `confirming_at` (0: none).
 //! * `get_address` -> the primary address (and its short address on a note version 3 network).
 //!   `get_address` also gives `long_address`, `short_state` (`not_registered`, `confirming`,
 //!   `usable`, `unsupported`, null when the node did not say), `short_registered` and
@@ -1043,6 +1044,8 @@ impl WalletService {
             "balance": b.total,
             "unlocked": b.spendable,
             "immature": b.immature,
+            "confirming": b.confirming,
+            "confirming_at": b.confirming_at,
             "pending_out": b.pending_out,
             // What one payment of up to 8 notes can spend now, and what is in merges not final yet.
             "payable_now": payable_now(s, MAX_MULTI_INPUTS),

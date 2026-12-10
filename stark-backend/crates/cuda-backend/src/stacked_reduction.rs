@@ -461,6 +461,7 @@ impl<D: Copy + Clone + Send + Sync + 'static> StackedReductionGpu<D> {
             StackedPcsData2::from_raw(Arc::new(common_main_pcs_data), common_main_traces)
         };
         let mut stacked_per_commit = vec![common_main_stacked];
+        #[cfg(not(feature = "shared-preprocessed"))]
         for (air_idx, air_ctx) in proving_ctx.per_trace.iter() {
             for committed in mpk.per_air[*air_idx]
                 .preprocessed_data
@@ -474,26 +475,44 @@ impl<D: Copy + Clone + Send + Sync + 'static> StackedReductionGpu<D> {
                 stacked_per_commit.push(stacked);
             }
         }
+        // one shared preprocessed commitment (its matrices in trace order), then the cached
+        // commitments in trace order
+        #[cfg(feature = "shared-preprocessed")]
+        {
+            let prep: Vec<_> = proving_ctx
+                .per_trace
+                .iter()
+                .filter_map(|(air_idx, _)| mpk.per_air[*air_idx].preprocessed_data.as_ref())
+                .collect();
+            let all_prep = mpk.per_air.iter().filter(|pk| pk.preprocessed_data.is_some()).count();
+            assert_eq!(prep.len(), all_prep, "shared-preprocessed: every AIR with a preprocessed trace must be present");
+            if let Some(first) = prep.first() {
+                assert!(prep.iter().all(|c| Arc::ptr_eq(&c.data, &first.data)), "preprocessed data is not shared");
+                // SAFETY: the traces are the shared commitment's matrices in its order
+                let stacked = unsafe {
+                    StackedPcsData2::from_raw(first.data.clone(), prep.iter().map(|c| c.trace.clone()).collect())
+                };
+                assert_eq!(stacked.layout().mat_starts.len(), prep.len());
+                stacked_per_commit.push(stacked);
+            }
+            for (_, air_ctx) in proving_ctx.per_trace.iter() {
+                for committed in &air_ctx.cached_mains {
+                    // SAFETY: committed.trace commits to committed.data
+                    let stacked = unsafe {
+                        StackedPcsData2::from_raw(committed.data.clone(), vec![committed.trace.clone()])
+                    };
+                    stacked_per_commit.push(stacked);
+                }
+            }
+        }
 
         debug_assert!(stacked_per_commit
             .iter()
             .all(|d| d.layout().height() == 1 << (l_skip + n_stack)));
 
-        let need_rot_per_trace = proving_ctx
-            .per_trace
-            .iter()
-            .map(|(air_idx, _)| mpk.per_air[*air_idx].vk.params.need_rot)
-            .collect_vec();
-        let mut need_rot_per_commit = vec![need_rot_per_trace];
-        for (air_idx, air_ctx) in proving_ctx.per_trace.iter() {
-            let need_rot = mpk.per_air[*air_idx].vk.params.need_rot;
-            if mpk.per_air[*air_idx].preprocessed_data.is_some() {
-                need_rot_per_commit.push(vec![need_rot]);
-            }
-            for _ in &air_ctx.cached_mains {
-                need_rot_per_commit.push(vec![need_rot]);
-            }
-        }
+        let present = proving_ctx.per_trace.iter().map(|(air_idx, _)| &mpk.per_air[*air_idx].vk).collect_vec();
+        let need_rot_per_commit = openvm_stark_backend::keygen::types::rot_columns_per_commit(&present);
+        assert_eq!(need_rot_per_commit.len(), stacked_per_commit.len());
         let q_widths = stacked_per_commit
             .iter()
             .map(|d| d.layout().width() as u32)
@@ -519,7 +538,8 @@ impl<D: Copy + Clone + Send + Sync + 'static> StackedReductionGpu<D> {
                 debug_assert_ne!(trace.height(), 0);
                 ht_diff_idxs.push(unstacked_cols.len());
                 trace_ptrs.push((trace.buffer().as_ptr(), trace.height(), trace.width()));
-                let need_rot = need_rot_for_commit[mat_idx];
+                let need_rot = &need_rot_for_commit[mat_idx];
+                assert_eq!(need_rot.len(), trace.width());
                 for j in 0..trace.width() {
                     let (_, _j, s) = layout.sorted_cols[idx + j];
                     debug_assert_eq!(_j, j);
@@ -530,7 +550,7 @@ impl<D: Copy + Clone + Send + Sync + 'static> StackedReductionGpu<D> {
                         stacked_row_idx: s.row_idx as u32,
                         stacked_col_idx: s.col_idx as u32,
                     });
-                    need_rot_per_col.push(need_rot);
+                    need_rot_per_col.push(need_rot[j]);
                 }
             }
         }

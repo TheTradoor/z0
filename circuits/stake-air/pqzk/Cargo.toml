@@ -22,7 +22,7 @@ members = []
 path = "lib.rs"
 
 [dependencies]
-stake-air = { path = "..", features = ["pqzk"] }
+stake-air = { path = "..", features = ["pqzk", "jemalloc"] }
 payment-air = { path = "../../payment-air", features = ["pqzk"] }
 openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed", "compact-proof"] }
 openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "cpu-backend", "shared-preprocessed", "compact-proof", "packed-proof"] }

@@ -211,7 +211,7 @@ Caveats that matter more than output length:
   Merz-Rodriguez Garcia "Skipping Class" (ePrint 2026/306: Poseidon2's non-MDS internal matrix
   enables round skipping; a 2^106 improvement for algebraic collisions on one 128-bit set, still within the
   claimed margin); Bak-Jazeron (ePrint 2026/150: CICO for small-field Poseidon2 bounty
-  instances); Grassi-Koschatko-Rechberger (TOSC 2025). The Ethereum Foundation initiative has
+  instances); Grassi-Koschatko-Rechberger (TOSC 2025). Part of the field has
   moved its focus to Poseidon1 for this reason. A "134-bit quantum" claim for 13 elements is
   therefore generic-model only. No quantum algebraic cryptanalysis exists, and none is needed to
   see that the classical design level (128) is the real ceiling.

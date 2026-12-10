@@ -59,6 +59,17 @@ impl Allocation {
     }
 }
 
+/// The split after the development share ends: staking 40% (floored), the miner the rest.
+pub fn late_allocation(subsidy: Amount) -> Allocation {
+    let atomic = u128::from(subsidy.atomic());
+    let staking_budget = atomic * 4 / 10;
+    Allocation {
+        miner: Amount::from_atomic((atomic - staking_budget) as u64),
+        staking_budget: Amount::from_atomic(staking_budget as u64),
+        development_maintenance: Amount::ZERO,
+    }
+}
+
 /// Floor the staking (30%) and development (10%) budgets; the miner gets the rest, including
 /// every rounding atom.
 pub fn planned_allocation(subsidy: Amount) -> Allocation {

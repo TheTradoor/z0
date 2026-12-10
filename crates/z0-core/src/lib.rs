@@ -26,7 +26,7 @@ mod table;
 pub use accounting::{AccountingError, BlockBudget, BlockIssuance, SupplyState};
 pub use amount::{Amount, AmountError};
 pub use emission::{
-    planned_allocation, reward_block_index, scheduled_subsidy, Allocation, ATOMIC_DECIMALS,
+    late_allocation, planned_allocation, reward_block_index, scheduled_subsidy, Allocation, ATOMIC_DECIMALS,
     ATOMIC_UNITS_PER_Z0, BLOCKS_PER_SUBSIDY_PERIOD, BLOCK_TARGET_SECONDS, FIRST_LONG_TERM_HEIGHT,
     ISSUANCE_CAP, ISSUANCE_CAP_ATOMIC, LONG_TERM_SUBSIDY, SUBSIDY_PERIODS, TICKER,
 };

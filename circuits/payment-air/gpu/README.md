@@ -20,3 +20,18 @@ CUDA memory manager fails under WDDM (out of memory at start-up).
 GPU: NVIDIA GeForce RTX 4050 Laptop (6 GB, sm_89, 35 W class). Results:
 `../bench/results/gpu_run1.jsonl`. Proofs are verified by the same engine; proof sizes are
 byte-identical to the CPU backend's for the same AIRs and parameters.
+
+## Wallet prover of the launch format (`pqzk/`)
+
+`pqzk/` builds `pa2-prover-cuda` for the launch parameter set `fork-pq128-zk-m5pre-k2-list4`
+(fork features `zk`, `shared-preprocessed`, `compact-proof`). On Windows run
+`pqzk/build-windows.cmd` from a Windows drive with `payment-air`, `zk-backend-m5` and `project`
+side by side (VS 2022 x64 tools, CUDA 13.x, Rust). It builds for `CUDA_ARCH=75,86,89,120` and links
+the C runtime statically, so the binary needs only system DLLs. On Linux
+`packaging/desktop/build.sh linux` builds it when nvcc is on PATH.
+
+Ship it beside the CPU build of `pa2-prover`: the CPU build hands `serve` and `info` to
+`pa2-prover-cuda` when that build's `info` reports a usable device with zeroize-on-free, and proves
+on the CPU otherwise (no NVIDIA card or driver, `--device cpu`). With
+`--features seeded`, `pa2-prover-cuda same` proves one input on both engines under the same ZK
+seed and compares the bytes; that build must not be shipped.

@@ -28,7 +28,7 @@ two unpublished architecture appendices (v114: **APX-A**, the cash program const
 | D2 | Reward formula | Per epoch, pro rata over the **eligible** weight, not the attesting weight: `reward = floor(D * B / W_elig)`. The share of anyone who does not attest is never issued. |
 | D3 | Epoch length | **1440 blocks (24 h at 60 s).** It fits desktop proving cost and proof sizes. |
 | D4 | Bond shape | **Fixed-term bonds** with public denomination and public activation/unlock epochs. Terms come from a small menu (30 / 90 / 180 / 360 epochs). There is no early exit. |
-| D5 | Timing | Activation delay: **2 epochs**. Evidence/unlock lag U: **7 epochs (= 10080 blocks)**. Minimum term: **30 epochs**. |
+| D5 | Timing | Activation delay: **1 epoch** on main and test, 2 on the dev (1440-block epochs). Evidence/unlock lag U: **7 epochs (= 10080 blocks)**. Minimum term: **30 epochs**. |
 | D6 | Minimum stake | Fixed denominations **1,000 / 10,000 / 100,000 Z0**. There is **one bond per attestation proof**. |
 | D7 | Claim maturity | Claim notes are reward-class notes with the existing **10080-block** maturity. Unlocked principal gets no extra maturity. |
 | D8 | Slashing | **Equivocation only.** The whole bond is forfeited: it can never exit, and burns never restore issuance capacity. There is no downtime slashing; missing an epoch only forfeits that epoch's reward. |
@@ -713,7 +713,7 @@ Code: `crates/z0-ledger/src/stake.rs` (rules, registry, verifier trait), `lib.rs
 ## P5/P6 status (2026-11-29): node relay, staking daemon, wallet (done, dev-native only)
 
 Everything below runs against the P4 ledger with `NativeStakeVerifier`: **not private**. The
-wallet and GUI say so ("DEV staking - not private until the stake proof engine (P2) lands").
+wallet and GUI say so ("DEV staking: not private until the stake proof engine (P2) lands").
 Details for users: `docs/wallet.md`, "Staking".
 
 ### P5: node (`crates/z0-node`)

@@ -975,8 +975,8 @@ impl Node {
         Err(NodeError::Params("payout must be a hex recipient capability for this network".into()))
     }
 
-    /// Template for `family` on the current tip: 60% to `payout`, 10% to development (30%
-    /// staking is issued only when earned; staking is not enabled yet), of the subsidy clipped
+    /// Template for `family` on the current tip: the miner and development shares to `payout` and the
+    /// development fund (60/10, 60/0 from year 3; staking is issued only when earned), of the subsidy clipped
     /// to the capacity left under the issuance cap. Zero shares get no note.
     /// Admitted payments that are still valid on the tip are included (fee descending).
     pub fn template(&self, family: ProofFamily, payout: &str, now: u64) -> Result<TemplateInfo, NodeError> {
@@ -1244,6 +1244,7 @@ impl Node {
         self.template_with(family, (reward_outputs, reward_openings), now)
     }
 
+    #[cfg(feature = "test-hooks")]
     fn template_with(
         &self,
         family: ProofFamily,

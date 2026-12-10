@@ -8,9 +8,20 @@ use crate::hash_fields;
 
 /// Dev default: one epoch is 1440 blocks. Epoch `e` covers heights `[e*L, (e+1)*L)`.
 pub const EPOCH_BLOCKS: u64 = 1440;
-/// A bond created in epoch `c` is first eligible to attest epoch `c + 2` on the dev and on main
-/// ([`StakeParams::activation_delay_epochs`]; one epoch on a chain whose maturity is one epoch).
+/// A bond created in epoch `c` is first eligible to attest epoch `c + 2` on the dev; one epoch
+/// on chains with day-long epochs ([`StakeParams::activation_delay_epochs`]).
 pub const ACTIVATION_DELAY_EPOCHS: u64 = 2;
+/// Epochs at least this long (one day at 30 s, main and test) activate a bond after one epoch.
+pub const DAY_EPOCH_BLOCKS: u64 = 2880;
+
+/// The activation delay of a chain with `epoch_blocks`-long epochs, before the unlock lag cap.
+pub const fn activation_delay_for(epoch_blocks: u64) -> u64 {
+    if epoch_blocks >= DAY_EPOCH_BLOCKS {
+        1
+    } else {
+        ACTIVATION_DELAY_EPOCHS
+    }
+}
 /// Evidence window on the dev and on main. A bond can exit only at an epoch `>= unlock_epoch +
 /// 7`, so every attestation (all at epochs `< unlock_epoch`) stays slashable for at least 7
 /// epochs, the claim maturity in epochs ([`StakeParams::unlock_lag_epochs`]).
@@ -82,8 +93,8 @@ pub const fn epoch_of_height(height: u64) -> u64 {
 /// key set: the staking epoch length (bond creation and exit take their epoch from the
 /// consuming height) and the reward-origin maturity (bond creation inputs). The activation
 /// delay and the unlock lag follow from them: the lag is the maturity in whole epochs, at most
-/// [`UNLOCK_LAG_EPOCHS`], and the delay at most [`ACTIVATION_DELAY_EPOCHS`] and the lag (2 / 7
-/// on the dev and on main, 1 / 1 on test).
+/// [`UNLOCK_LAG_EPOCHS`], and the delay [`activation_delay_for`] the epoch length, at most the
+/// lag (2 / 7 on the dev, 1 / 7 on main, 1 / 1 on test).
 ///
 /// [`StakeParams::DEV`] is the dev network's (1440 / 10,080, the values the relations always
 /// had): every transport, output and key is unchanged. Mainnet emission v2 uses 2880 /
@@ -134,14 +145,15 @@ impl StakeParams {
         }
     }
 
-    /// Epochs from a bond's creation to its activation: [`ACTIVATION_DELAY_EPOCHS`], or the
-    /// unlock lag when that is shorter.
+    /// Epochs from a bond's creation to its activation: [`activation_delay_for`] the epoch
+    /// length, or the unlock lag when that is shorter.
     pub const fn activation_delay_epochs(&self) -> u64 {
         let lag = self.unlock_lag_epochs();
-        if lag < ACTIVATION_DELAY_EPOCHS {
+        let delay = activation_delay_for(self.epoch_blocks);
+        if lag < delay {
             lag
         } else {
-            ACTIVATION_DELAY_EPOCHS
+            delay
         }
     }
 
@@ -200,14 +212,19 @@ mod tests {
     fn delays_follow_the_maturity() {
         let main = StakeParams::from_emission(EmissionParams::main());
         let test = StakeParams::from_emission(EmissionParams::test());
-        let (week, delays) = if z0_core::ONE_DAY { (2880, (1, 1)) } else { (20_160, (2, 7)) };
+        let (week, delays) = if z0_core::ONE_DAY { (2880, (1, 1)) } else { (20_160, (1, 7)) };
         assert_eq!((main.epoch_blocks, main.reward_maturity_blocks), (2880, week));
         assert_eq!((test.epoch_blocks, test.reward_maturity_blocks), (2880, 2880));
         assert_eq!((main.activation_delay_epochs(), main.unlock_lag_epochs()), delays);
         assert_eq!((test.activation_delay_epochs(), test.unlock_lag_epochs()), (1, 1));
         assert_eq!((StakeParams::DEV.activation_delay_epochs(), StakeParams::DEV.unlock_lag_epochs()), (2, 7));
         let short = StakeParams { epoch_blocks: 2880, reward_maturity_blocks: 2 * 2880 + 5, note_version: TAGGED_NOTE_VERSION };
-        assert_eq!((short.activation_delay_epochs(), short.unlock_lag_epochs()), (2, 2));
+        assert_eq!((short.activation_delay_epochs(), short.unlock_lag_epochs()), (1, 2));
+        let half = StakeParams { epoch_blocks: 1440, ..short };
+        assert_eq!((half.activation_delay_epochs(), half.unlock_lag_epochs()), (2, 4));
+        let one = StakeParams { reward_maturity_blocks: 1440, ..half };
+        assert_eq!((one.activation_delay_epochs(), one.unlock_lag_epochs()), (1, 1));
+        assert_eq!((activation_delay_for(2879), activation_delay_for(2880), activation_delay_for(5760)), (2, 1, 1));
         assert!(!StakeParams { reward_maturity_blocks: 2879, ..test }.is_valid());
     }
 }

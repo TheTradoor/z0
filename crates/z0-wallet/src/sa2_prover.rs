@@ -14,7 +14,9 @@
 //! passes `session_key_duty_id(q)`; `None` proves the checkpoint duty (and bonds).
 //!
 //! Cost (stake-air DESIGN 6, CPU, 20 threads): about 15-25 s per proof and 3-4.5 GB of RAM, plus
-//! one key generation per program on first use (30-70 s), cached.
+//! one key generation per program on first use (30-70 s), cached. Keys shipped in the key
+//! package (`<keys>/cache`) seed the cache, and `sa2-prover-avx2` beside the prover is used on
+//! CPUs with AVX2 when it proves the same parameters.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -147,6 +149,14 @@ pub fn check_stake_suite(c: &Sa2Config, rpc: &mut dyn crate::NodeRpc) -> Result<
     Ok(())
 }
 
+/// The AVX2 build beside the configured prover ([`crate::prover::fast_twin`]) when it proves
+/// the same kind and parameters, else the configured one.
+fn fast_exe(c: &Sa2Config, base: &Sa2Info) -> PathBuf {
+    crate::prover::fast_twin(&c.exe)
+        .filter(|t| prover_info(&Sa2Config { exe: t.clone(), ..c.clone() }).is_ok_and(|i| i.params_id == base.params_id && i.kind == base.kind))
+        .unwrap_or_else(|| c.exe.clone())
+}
+
 /// Prove a checked stake `transport` with `sa2-prover`; `duty` for a session-key
 /// registration (`session_key_duty_id(q)`), `None` otherwise. Returns the encoded proof.
 pub fn prove_sa2(
@@ -157,7 +167,9 @@ pub fn prove_sa2(
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, WalletError> {
     c.check()?;
-    prover_info(c)?;
+    let info = prover_info(c)?;
+    crate::prover::seed_cache(&c.keys.join("cache"), &c.cache);
+    let exe = fast_exe(c, &info);
     let base = c.work_dir.clone().unwrap_or_else(std::env::temp_dir);
     let work = WorkDir::create(&base)?;
     let input_path = work.0.join("input.bin");
@@ -183,14 +195,14 @@ pub fn prove_sa2(
     let mut cmd = match c.nice {
         Some(n) if cfg!(unix) => {
             let mut x = crate::prover::command("nice");
-            x.arg("-n").arg(n.to_string()).arg(&c.exe);
+            x.arg("-n").arg(n.to_string()).arg(&exe);
             x
         }
-        _ => crate::prover::command(&c.exe),
+        _ => crate::prover::command(&exe),
     };
     cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let started = Instant::now();
-    let mut child = cmd.spawn().map_err(|e| WalletError::Format(format!("cannot start sa2-prover {}: {e}", c.exe.display())))?;
+    let mut child = cmd.spawn().map_err(|e| WalletError::Format(format!("cannot start sa2-prover {}: {e}", exe.display())))?;
     let (tx, rx) = mpsc::channel::<String>();
     for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>)]
         .into_iter()
@@ -348,6 +360,47 @@ mod tests {
         assert!(check_stake_suite(&c, &mut node("other", &pin, true)).unwrap_err().to_string().contains("kind"));
         // an upstream prover against a zero-knowledge suite: refused on the kind
         assert!(check_stake_suite(&c, &mut node("sa2-pqzk", &pin, true)).unwrap_err().to_string().contains("sa2-pqzk"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shipped_keys_and_the_avx2_twin() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("z0-wallet-sa2-twin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("keys/cache")).unwrap();
+        std::fs::write(d.join("keys/manifest.txt"), "attest x vk
+").unwrap();
+        std::fs::write(d.join("keys/cache/pk2_attest.bin"), "pk").unwrap();
+        std::fs::write(d.join("keys/cache/pk2_attest.sha3"), "sum").unwrap();
+        let script = |name: &str, params: &str| {
+            let exe = d.join(name);
+            std::fs::write(
+                &exe,
+                format!(
+                    "#!/bin/sh
+if [ \"$1\" = info ]; then echo '{{\"backend\":\"cpu\",\"params_id\":\"{params}\",\"kind\":\"sa2-pqzk\"}}'; exit 0; fi
+                     out=\"\"; while [ $# -gt 0 ]; do case \"$1\" in --out) out=\"$2\";; esac; shift; done
+printf {name} > \"$out\"
+"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            exe
+        };
+        let exe = script("sa2-prover", "p1");
+        let c = Sa2Config { exe, suite: 2, keys: d.join("keys"), manifest_sha3_512: "ab".repeat(64), cache: d.join("cache"), nice: None, work_dir: Some(d.clone()) };
+        let no = AtomicBool::new(false);
+        assert_eq!(prove_sa2(&c, b"T", None, &mut |_| {}, &no).unwrap(), b"sa2-prover");
+        assert_eq!(std::fs::read(d.join("cache/pk2_attest.bin")).unwrap(), b"pk");
+        // a twin with other parameters is never used
+        script("sa2-prover-avx2", "p2");
+        assert_eq!(prove_sa2(&c, b"T", None, &mut |_| {}, &no).unwrap(), b"sa2-prover");
+        script("sa2-prover-avx2", "p1");
+        let want: &[u8] = if crate::prover::fast_twin(&c.exe).is_some() { b"sa2-prover-avx2" } else { b"sa2-prover" };
+        assert_eq!(prove_sa2(&c, b"T", None, &mut |_| {}, &no).unwrap(), want);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

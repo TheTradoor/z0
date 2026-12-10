@@ -1568,7 +1568,10 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             println!("tip height:  {}", b.tip);
             println!("total:       {}", format_amount(b.total));
             println!("mature:      {}", format_amount(b.mature));
-            println!("immature:    {}  (rewards mature after {} blocks, payments once final)", format_amount(b.immature), w.reward_maturity());
+            println!("immature:    {}  (rewards mature after {} blocks)", format_amount(b.immature), w.reward_maturity());
+            if b.confirming > 0 {
+                println!("confirming:  {}  (payments and change, spendable at block {})", format_amount(b.confirming), b.confirming_at);
+            }
             println!("spendable:   {}", format_amount(b.spendable));
             println!("pending out: {}", format_amount(b.pending_out));
             println!("  miner:       {}", format_amount(b.miner));
@@ -1589,7 +1592,8 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                     Some(_) => "spent",
                     None if s.is_pending(n) => "pending",
                     None if s.is_spendable(n) => "spendable",
-                    None => "immature",
+                    None if n.is_reward() => "immature",
+                    None => "confirming",
                 };
                 println!("{:>10}  {:>3}  {:<11}  {:>22}  {:<9}  {}", n.height, n.index, role(n.role), format_amount(n.amount), status, &n.commitment[..32]);
             }

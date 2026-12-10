@@ -31,7 +31,7 @@
 //! `1..=r` pay `q + 1` to each founder, heights `r+1..=N` pay `q`, later heights pay 0. Each
 //! founder receives exactly `F`.
 
-use crate::{planned_allocation, Allocation, Amount, ISSUANCE_CAP_ATOMIC, PERIOD_SUBSIDIES_ATOMIC};
+use crate::{late_allocation, planned_allocation, Allocation, Amount, ISSUANCE_CAP_ATOMIC, PERIOD_SUBSIDIES_ATOMIC};
 
 /// Where a protocol output goes. The recipients of main and test are genesis values: they
 /// come from genesis.json (`z0d genesis`), not from this table, whose slots only name them.
@@ -83,6 +83,9 @@ pub struct EmissionParams {
     /// Heights `1..=founder_reward_blocks` pay the founders' reward.
     pub founder_reward_blocks: u64,
     pub founders: [RecipientSlot; 2],
+    /// Heights `1..=development_reward_blocks` split the base subsidy 60/30/10. Later heights
+    /// split it 60/40: the development share goes to the stakers. 0 keeps 60/30/10 for ever.
+    pub development_reward_blocks: u64,
     /// Staking epoch length in blocks (24 h on main; the dev profile keeps 1440 blocks).
     pub staking_epoch_blocks: u64,
     /// Reward-origin maturity in blocks: a week on the dev and on main, a day on test. Staking
@@ -109,6 +112,7 @@ const DEV: EmissionParams = EmissionParams {
     founder_reward_atoms: 0,
     founder_reward_blocks: 0,
     founders: [RecipientSlot::None, RecipientSlot::None],
+    development_reward_blocks: 0,
     staking_epoch_blocks: 1440,
     reward_maturity_blocks: 10_080,
     staking_activation_epochs: 2,
@@ -118,7 +122,7 @@ const DEV: EmissionParams = EmissionParams {
 /// Main's reward maturity and staking activation and unlock lag (blocks, epochs, epochs). The
 /// `one-day` build runs main with test's: the test launch under the main identity.
 #[cfg(not(feature = "one-day"))]
-const MAIN_TIMING: (u64, u64, u64) = (20_160, 2, 7);
+const MAIN_TIMING: (u64, u64, u64) = (20_160, 1, 7);
 #[cfg(feature = "one-day")]
 const MAIN_TIMING: (u64, u64, u64) = (2880, 1, 1);
 
@@ -144,6 +148,7 @@ const MAIN: EmissionParams = EmissionParams {
         RecipientSlot::Placeholder("main founder 1 (genesis.json)"),
         RecipientSlot::Placeholder("main founder 2 (genesis.json)"),
     ],
+    development_reward_blocks: 3_153_600,
     staking_epoch_blocks: 2880,
     reward_maturity_blocks: MAIN_TIMING.0,
     staking_activation_epochs: MAIN_TIMING.1,
@@ -334,6 +339,16 @@ impl EmissionParams {
         }))
     }
 
+    /// The split of the base subsidy `base` of the block at `height`: 60/30/10 while the
+    /// development share runs, then 60/40.
+    pub fn allocation(&self, height: u64, base: Amount) -> Allocation {
+        if self.development_reward_blocks > 0 && height > self.development_reward_blocks {
+            late_allocation(base)
+        } else {
+            planned_allocation(base)
+        }
+    }
+
     /// The full scheduled reward of the block at `height`: premine, founders and the 60/30/10
     /// split of the base subsidy. Equals `EpochSupplyState::block_budget` far from the cap.
     pub fn block_reward(&self, height: u64) -> BlockReward {
@@ -342,7 +357,7 @@ impl EmissionParams {
             premine: self.genesis_premine(height),
             founders: [self.founder_reward(height); 2],
             base,
-            allocation: planned_allocation(base),
+            allocation: self.allocation(height, base),
         }
     }
 

@@ -73,6 +73,7 @@ fn work_params(half_life: u64, future_limit: u64, family_min_spacing: u64) -> Wo
         future_limit,
         family_min_spacing,
         rules_v2_height: 0,
+        treasury_end_height: 0,
         treasury: TreasuryParams::dev(),
     }
 }

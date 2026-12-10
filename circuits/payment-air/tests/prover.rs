@@ -89,6 +89,27 @@ fn cached_keys_bound_to_the_manifest() {
         suite.verify(&f.statement, &proof, &f.context).expect("served proof verifies");
     }
     assert!(lines[answers[2]].contains("not hex"), "{}", lines[answers[2]]);
+    // warm: the key is loaded before the first request, which then proves at once; a shape outside
+    // the manifest or a malformed one is an error answer and the server goes on
+    let requests = format!("warm 1x2
+warm 2x2
+warm 1
+prove {}
+", hex(&encode(&b.fields)));
+    let mut out = Vec::new();
+    p.serve(&engine, &mut |_, t| t, "{\"ready\":true}", &mut std::io::Cursor::new(requests), &mut out).expect("ends at end of input");
+    let out = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    let warmed = lines.iter().position(|l| *l == "{\"warm\":\"1x2\"}").expect("warm answer");
+    assert!(lines[1..warmed].join(" ").contains("\"preprocessed\""), "warm loads the key: {out:.2000}");
+    let errors: Vec<&&str> = lines.iter().filter(|l| l.starts_with("{\"error\"")).collect();
+    assert_eq!(errors.len(), 2, "{out:.2000}");
+    assert!(errors[0].contains("not in the pinned manifest") && errors[1].contains("warm <inputs>x<outputs>"), "{errors:?}");
+    let proved = lines.iter().position(|l| l.starts_with("{\"proof\"")).expect("proof after warm");
+    let after = lines[warmed + 1..proved].join(" ");
+    assert!(!after.contains("\"preprocessed\"") && !after.contains("keygen"), "the warmed key is used: {after}");
+    let proof = unhex(lines[proved].strip_prefix("{\"proof\":\"").unwrap().strip_suffix("\"}").unwrap());
+    suite.verify(&b.fields.statement, &proof, &b.fields.context).expect("proof after warm verifies");
     // a protocol error ends the server; a changed pin is refused before `ready`
     assert!(p.serve(&engine, &mut |_, t| t, "r", &mut std::io::Cursor::new("hello\n"), &mut Vec::new()).is_err());
     assert!(bad.serve(&engine, &mut |_, t| t, "r", &mut std::io::Cursor::new(""), &mut Vec::new()).is_err());

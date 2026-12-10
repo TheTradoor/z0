@@ -48,8 +48,8 @@ impl Default for DandelionParams {
             enabled: true,
             epoch: Duration::from_secs(600),
             fluff_probability: 0.1,
-            embargo_base: Duration::from_secs(30),
-            embargo_mean_extra: Duration::from_secs(15),
+            embargo_base: Duration::from_secs(15),
+            embargo_mean_extra: Duration::from_secs(3),
         }
     }
 }

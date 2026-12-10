@@ -622,7 +622,8 @@ are both final. Then keys holding >= 1/3 of some period's denominator have commi
 vote or a surround.
 
 **Sketch:** finalizing X needs a supermajority link `X -> X+1`, and Y needs a chain of
-supermajority links from a justified root. Any two quorums of >= 2/3 overlap in >= 1/3. The overlapping voters must have voted both a conflicting pair at one target slot and a
+supermajority links from a justified root. Any two quorums of >= 2/3 overlap in >= 1/3. The overlapping
+voters must have voted both a conflicting pair at one target slot and a
 surrounding pair. **Inside one key period every vote of a bond uses the same session key**, so
 the offence is visible as two messages signed by one key, and it is slashable.
 
@@ -830,7 +831,7 @@ should suggest the largest denomination that fits.
      milliseconds.
    - The aggregate must bind the full statement before the first challenge (R1 rules).
 2. **Recursion over per-vote ZK proofs:** only if per-vote ZK is chosen (O1).
-3. **Committee sampling** (Dusk style): rejected for now. A private, ungrindable lottery is a VRF
+3. **Committee sampling**: rejected for now. A private, ungrindable lottery is a VRF
    in all but name (APX-F:2312), and miners could grind its public randomness (section 6.3 of the
    proposal). See question C6.
 
@@ -936,7 +937,7 @@ digests, so the new kinds are bound automatically.
 - **Dandelion++ stem, with a fast profile** [proposal]:
   - the same relay choice as payments (`dandelion.rs`: an outbound stem relay, fluff probability
     0.1);
-  - but a vote embargo of 3 s + Exp(mean 2 s), capped at 10 s, instead of 30 s + Exp(15 s);
+  - but a vote embargo of 3 s + Exp(mean 2 s), capped at 10 s, instead of the payment embargo of 15 s + Exp(3 s);
   - a stem of about 10 hops adds about 1 s, which fits inside a 60 s slot.
   - Registrations use the normal (slow) payment profile, as today.
 - **Also recommended:** the daemon adds a random 0-5 s delay before submitting; staking nodes run

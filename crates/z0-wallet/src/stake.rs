@@ -56,12 +56,12 @@ use z0_relation::{
     NullifierSecret, OriginKindClaim, OriginRecord, PaymentOutput, RecipientCapability, WalletKeys, NATIVE_ASSET_ID,
 };
 use z0_stake::{
-    check_transport_bond_create_bound, check_transport_bond_exit_with, check_transport_unbond, decode_transport_bond_create_input,
+    activation_delay_for, check_transport_bond_create_bound, check_transport_bond_exit_with, check_transport_unbond, decode_transport_bond_create_input,
     decode_transport_bond_exit_input, decode_transport_unbond_input, denominations_for, encode_private_transport_bond_create,
     encode_private_transport_bond_exit, encode_private_transport_unbond, unbond_leave_epoch, BondCreateStatement, BondCreateWitness,
     BondExitStatement, BondExitWitness, BondNote, BondParameters, ExitOutputWitness, StakeParams, TransportBondCreateContext,
     TransportBondExitContext, TransportStakeOriginWitness, TransportUnbondContext, StakeSecret, UnbondStatement, UnbondWitness,
-    ACTIVATION_DELAY_EPOCHS, DENOMINATIONS, EPOCH_BLOCKS, OPEN_TERM_EPOCHS, OPEN_UNLOCK_EPOCH, TERM_MENU_EPOCHS, UNLOCK_LAG_EPOCHS,
+    DENOMINATIONS, EPOCH_BLOCKS, OPEN_TERM_EPOCHS, OPEN_UNLOCK_EPOCH, TERM_MENU_EPOCHS, UNLOCK_LAG_EPOCHS,
 };
 use zeroize::Zeroizing;
 
@@ -547,8 +547,8 @@ pub struct StakingInfo {
     pub open_bonds: bool,
     /// The ended-set root the attestation of `context` names (stake statement v3).
     pub ended_root: Option<[u8; 64]>,
-    /// Epochs from a bond's creation to its activation, and the unlock lag (the dev's and main's
-    /// 2 and 7 when the node does not say).
+    /// Epochs from a bond's creation to its activation, and the unlock lag (when the node does
+    /// not say: the lag 7 and the delay of the epoch length, 2 on the dev and 1 on main).
     pub activation_epochs: u64,
     pub unlock_lag_epochs: u64,
 }
@@ -585,11 +585,13 @@ pub fn staking_info(rpc: &mut dyn NodeRpc) -> Result<StakingInfo, WalletError> {
         Some(c) => c.reward_budget.atomic(),
         None => v.get("open_epochs").and_then(Value::as_array).and_then(|a| a.iter().rev().find_map(|e| e.get("budget").and_then(Value::as_u64))).unwrap_or(0),
     };
+    let epoch_blocks = v.get("epoch_blocks").and_then(Value::as_u64).filter(|b| *b > 0).unwrap_or(EPOCH_BLOCKS);
+    let unlock_lag_epochs = v.get("unlock_lag_epochs").and_then(Value::as_u64).unwrap_or(UNLOCK_LAG_EPOCHS);
     Ok(StakingInfo {
         enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(false),
         height: u(&v, "height")?,
         epoch: u(&w, "epoch")?,
-        epoch_blocks: v.get("epoch_blocks").and_then(Value::as_u64).filter(|b| *b > 0).unwrap_or(EPOCH_BLOCKS),
+        epoch_blocks,
         window_first: u(&w, "first_height")?,
         window_last: u(&w, "last_height")?,
         eligible_weight: v.get("eligible_weight").and_then(Value::as_u64).unwrap_or(0),
@@ -597,8 +599,8 @@ pub fn staking_info(rpc: &mut dyn NodeRpc) -> Result<StakingInfo, WalletError> {
         reward_budget,
         dev_native: v.get("verifier").and_then(Value::as_str).is_none_or(|s| s == "dev-native"),
         open_bonds: v.get("open_bonds").and_then(Value::as_bool).unwrap_or(false),
-        activation_epochs: v.get("activation_epochs").and_then(Value::as_u64).unwrap_or(ACTIVATION_DELAY_EPOCHS),
-        unlock_lag_epochs: v.get("unlock_lag_epochs").and_then(Value::as_u64).unwrap_or(UNLOCK_LAG_EPOCHS),
+        activation_epochs: v.get("activation_epochs").and_then(Value::as_u64).unwrap_or(activation_delay_for(epoch_blocks).min(unlock_lag_epochs)),
+        unlock_lag_epochs,
         ended_root: match v.get("attestation_context").and_then(|c| c.get("ended_root")) {
             Some(Value::String(_)) => Some(h64(v.get("attestation_context").expect("present"), "ended_root")?),
             _ => None,
@@ -1677,8 +1679,9 @@ pub fn clear_stake_queue(wallet: &mut Wallet) {
 }
 
 /// Run the stake queue to the end: for each queued bond, a self-payment of exactly
-/// `denomination + fee` when no such note is spendable (proven by `prove_send`, as a merge),
-/// waiting until it can be spent, then the bond creation ([`create_bond_timed`], `term` only on
+/// `denomination + fee` when no such note exists (proven by `prove_send`, as a merge; all of
+/// them at once when other notes cover them, so their waits overlap), waiting until it can be
+/// spent, then the bond creation ([`create_bond_timed`], `term` only on
 /// fixed-term chains). Saves through `save` after every step, so a restart resumes without a
 /// double spend or a duplicate bond. Stops with an error (the queue and the bonds made so far
 /// stay) when the balance runs out or the node stalls. Returns the bonds created.
@@ -1716,28 +1719,99 @@ pub fn run_stake_queue(
             made.push(created);
             continue;
         }
-        let scan = wallet.scan();
-        if stake_prep_waiting(scan, need) {
-            let h = scan.cursor().map_or(0, |c| c.height);
-            if h != last.0 {
-                last = (h, std::time::Instant::now());
-            } else if last.1.elapsed().as_secs() > timing.stall_secs {
-                return Err(WalletError::Node(format!("the node stayed at height {h} for {} s while a stake preparation was pending", timing.stall_secs)));
+        // A self-payment of exactly the bond + fee for every queued bond still without such a
+        // note, each from another spendable note, so their waits for finality overlap. The change
+        // returns to this wallet.
+        let queue = wallet.staking().stake_queue.clone();
+        // Never spend a note one of the queued bonds is waiting for.
+        let reserved: Vec<u64> = queue.iter().filter_map(|q| q.checked_add(fee)).collect();
+        for (i, q) in queue.iter().enumerate() {
+            let n = q.checked_add(fee).ok_or_else(|| err("amount overflows"))?;
+            let wanted = queue[..=i].iter().filter(|x| *x == q).count();
+            if exact_supply(wallet.scan(), n) >= wanted {
+                continue;
             }
-            std::thread::sleep(std::time::Duration::from_secs(timing.poll_secs));
-            continue;
+            notice(&format!("bond {} of {total}: preparing a note of exactly {} (a payment to this wallet)", made.len() + i + 1, format_amount(n)));
+            let guard = slot.acquire(&mut || notice("another proof holds the prover slot: waiting for it"))?;
+            // The first bond takes what the wallet has; a later one waits for change.
+            let Some(prepared) = prepare_bond_note(wallet, keys, rpc, n, send_fee, &reserved, i == 0)? else { break };
+            let (proof, suite) = prove_send(&prepared)?;
+            drop(guard);
+            crate::send::submit_and_record(wallet, rpc, &prepared, &proof, suite, now_unix())?;
+            save(wallet)?;
+            last = (u64::MAX, std::time::Instant::now());
         }
-        // A self-payment of exactly `need` (its change returns to this wallet).
-        notice(&format!("bond {} of {total}: preparing a note of exactly {} (a payment to this wallet)", made.len() + 1, format_amount(need)));
-        let req = crate::send::SendRequest { recipient: wallet.capability().to_vec(), label: STAKE_PREP_LABEL.into(), amount: need, fee: send_fee };
-        let guard = slot.acquire(&mut || notice("another proof holds the prover slot: waiting for it"))?;
-        let prepared = crate::send::prepare_send(wallet, keys, rpc, &req)?;
-        let (proof, suite) = prove_send(&prepared)?;
-        drop(guard);
-        crate::send::submit_and_record(wallet, rpc, &prepared, &proof, suite, now_unix())?;
-        save(wallet)?;
-        last = (u64::MAX, std::time::Instant::now());
+        let scan = wallet.scan();
+        let h = scan.cursor().map_or(0, |c| c.height);
+        if h != last.0 {
+            last = (h, std::time::Instant::now());
+        } else if last.1.elapsed().as_secs() > timing.stall_secs {
+            return Err(WalletError::Node(format!("the node stayed at height {h} for {} s while a stake preparation was pending", timing.stall_secs)));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(timing.poll_secs));
     }
+}
+
+/// The self-payment that makes one note of exactly `need` for a bond, from the smallest
+/// spendable note that covers it and whose amount is not in `reserved` (with `merge`, from
+/// several notes when no single one does). It can pay only this wallet: the recipient is the
+/// wallet's own address and the change returns to it. `None`: no such input.
+pub fn prepare_bond_note(
+    wallet: &Wallet,
+    keys: &WalletKeys,
+    rpc: &mut dyn NodeRpc,
+    need: u64,
+    send_fee: u64,
+    reserved: &[u64],
+    merge: bool,
+) -> Result<Option<crate::send::PreparedSend>, WalletError> {
+    let req = crate::send::SendRequest { recipient: wallet.capability().to_vec(), label: STAKE_PREP_LABEL.into(), amount: need, fee: send_fee };
+    let floor = crate::send::fee_floor(wallet, &crate::node::node_info(rpc)?, 1)?;
+    let scan = wallet.scan();
+    let input = scan
+        .notes
+        .iter()
+        .filter(|x| scan.is_spendable(x) && x.amount >= need.saturating_add(send_fee.max(floor)) && !reserved.contains(&x.amount))
+        .min_by_key(|x| x.amount)
+        .cloned();
+    match input {
+        Some(x) => crate::send::prepare_send_notes_with(wallet, keys, rpc, &req, vec![x], &crate::send::SendOptions::default()).map(Some),
+        None if merge => crate::send::prepare_send(wallet, keys, rpc, &req).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Blocks until every bond of `bonds` (each `amount + fee`) has a spendable note of its exact
+/// amount: `Some(0)` now, `None` while some note is neither there nor on its way.
+pub fn bond_notes_ready_in(scan: &ScanState, bonds: &[u64], fee: u64) -> Option<u64> {
+    let tip = scan.cursor().map_or(0, |c| c.height);
+    let lag = tip.saturating_sub(scan.spendable_height());
+    let mut worst = 0;
+    let mut sizes: Vec<u64> = bonds.iter().filter_map(|b| b.checked_add(fee)).collect();
+    sizes.sort_unstable();
+    sizes.dedup();
+    for need in sizes {
+        let count = bonds.iter().filter(|b| b.checked_add(fee) == Some(need)).count();
+        let mut waits: Vec<u64> = scan
+            .notes
+            .iter()
+            .filter(|n| n.amount == need && n.spent_height.is_none() && !scan.is_pending(n))
+            .map(|n| if scan.is_spendable(n) { 0 } else { n.height.saturating_sub(scan.spendable_height()).max(1) })
+            .collect();
+        let sent = scan.pending.iter().filter(|p| p.to == STAKE_PREP_LABEL && p.mined_height.is_none() && p.amount == need).count();
+        waits.extend(std::iter::repeat_n(lag + 1, sent));
+        waits.sort_unstable();
+        worst = worst.max(*waits.get(count - 1)?);
+    }
+    Some(worst)
+}
+
+/// Notes of exactly `need` this wallet has or is making: unspent ones (spendable or waiting to
+/// be deep enough) and stake preparations not mined yet.
+pub fn exact_supply(scan: &ScanState, need: u64) -> usize {
+    let notes = scan.notes.iter().filter(|n| n.amount == need && n.spent_height.is_none() && !scan.is_pending(n)).count();
+    let sent = scan.pending.iter().filter(|p| p.to == STAKE_PREP_LABEL && p.mined_height.is_none() && p.amount == need).count();
+    notes + sent
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2216,14 +2290,21 @@ mod tests {
         s.anchor = 80;
         s.pending.push(prep);
         assert!(stake_prep_waiting(&s, need), "not mined yet");
+        assert_eq!((exact_supply(&s, need), exact_supply(&s, need + 1)), (1, 0), "a note on its way");
+        assert_eq!(bond_notes_ready_in(&s, &[need], 0), Some(1));
+        assert_eq!(bond_notes_ready_in(&s, &[need, need], 0), None, "one note for two bonds");
         s.pending[0].mined_height = Some(85);
         s.notes.push(note(85));
         assert!(stake_prep_waiting(&s, need), "mined, its note above the anchor height");
+        assert_eq!(exact_supply(&s, need), 1, "counted once: as the note, not also as the payment");
+        assert_eq!(bond_notes_ready_in(&s, &[need], 0), Some(5), "mined at 85, spendable from anchor 85");
         s.anchor = 95;
         assert!(!stake_prep_waiting(&s, need), "spendable: the queue goes on while the send waits for finality");
         assert!(matches!(find_exact_note(&s, need), ExactNote::Found(_)));
+        assert_eq!(bond_notes_ready_in(&s, &[need - 1000], 1000), Some(0));
         s.notes[0].spent_height = Some(96);
         assert!(!stake_prep_waiting(&s, need), "used by the bond; the next bond prepares its own note");
+        assert_eq!(exact_supply(&s, need), 0);
     }
 
     #[test]

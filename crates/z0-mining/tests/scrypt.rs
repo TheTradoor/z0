@@ -109,6 +109,7 @@ fn three_families_share_one_chain_at_180s_each() {
         future_limit: z0_mining::work::FUTURE_LIMIT,
         family_min_spacing: 0,
         rules_v2_height: 0,
+        treasury_end_height: 0,
         treasury: TreasuryParams::dev(),
     };
     assert_eq!(work.family_spacing(), 180);

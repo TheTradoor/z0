@@ -14,7 +14,8 @@
 //!
 //! Alternatively ([`Pa2Config`], `ProverConfig::pa2`), the payment-air prover `pa2-prover` (a
 //! payment suite >= 2, payment-air DESIGN 17), run as `pa2-prover serve`: one server per wallet
-//! process, started on the first proof and fed over its stdin/stdout pipes (the raw
+//! process, started in the background when the wallet starts ([`warm_pa2_server`]) or on the
+//! first proof, and fed over its stdin/stdout pipes (the raw
 //! input bytes go through the pipe, never to disk; JSON progress lines; a proof self-checked
 //! against the suite's pinned keys). The server keeps the loaded proving key, so later proofs of
 //! the same shape skip loading it. [`check_suite`] compares the wallet's key manifest with the
@@ -382,15 +383,38 @@ pub struct Pa2Info {
     pub params_id: String,
 }
 
+/// The answers of `pa2-prover info` seen in this process, by executable, size and change time.
+type InfoKey = (PathBuf, u64, Option<std::time::SystemTime>);
+static INFO: std::sync::Mutex<Vec<(InfoKey, Pa2Info)>> = std::sync::Mutex::new(Vec::new());
+
 /// Run `pa2-prover info` and check the build is safe to hand witness data to: a CUDA build must
 /// zero freed device memory (`zeroize_on_free`; the CUDA prover reports it only if
-/// the feature is compiled in and its runtime probe passes).
+/// the feature is compiled in and its runtime probe passes). The answer is kept while the file
+/// stays the same.
 pub fn prover_info(p: &Pa2Config) -> Result<Pa2Info, WalletError> {
-    let out = command(&p.exe)
+    exe_info(&p.exe)
+}
+
+fn exe_info(exe: &Path) -> Result<Pa2Info, WalletError> {
+    let key = std::fs::metadata(exe).ok().map(|m| (exe.to_path_buf(), m.len(), m.modified().ok()));
+    let mut seen = INFO.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, info)) = key.as_ref().and_then(|k| seen.iter().find(|(s, _)| s == k)) {
+        return Ok(info.clone());
+    }
+    let info = run_info(exe)?;
+    if let Some(k) = key {
+        seen.retain(|(s, _)| s.0 != k.0);
+        seen.push((k, info.clone()));
+    }
+    Ok(info)
+}
+
+fn run_info(exe: &Path) -> Result<Pa2Info, WalletError> {
+    let out = command(exe)
         .arg("info")
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| WalletError::Format(format!("cannot start pa2-prover {}: {e}", p.exe.display())))?;
+        .map_err(|e| WalletError::Format(format!("cannot start pa2-prover {}: {e}", exe.display())))?;
     let line = String::from_utf8_lossy(&out.stdout);
     let v: serde_json::Value = line
         .lines()
@@ -435,6 +459,8 @@ pub const PA2_EXPECTED_PROVE_SECS: u64 = 60;
 
 /// How long a starting `pa2-prover serve` may take to check its manifest and report ready.
 const PA2_READY_SECS: u64 = 120;
+/// The longest wait for a warm answer while the server runs (it may be making proving keys).
+const PA2_WARM_SECS: u64 = 1800;
 
 /// The running `pa2-prover serve` of this wallet process (payment-air DESIGN 17): started on the
 /// first payment-air proof and kept for the next ones, so the proving key and its preprocessed
@@ -454,6 +480,8 @@ struct Pa2Server {
     lines: mpsc::Receiver<String>,
     /// `params_id` of its ready line.
     params_id: String,
+    /// Shapes whose proving keys it has loaded ahead (`warm 1x2`).
+    warmed: Vec<&'static str>,
 }
 
 impl Drop for Pa2Server {
@@ -476,6 +504,58 @@ impl Pa2Server {
 /// Stop the payment-air prover server, if one runs (wallet shutdown, settings change).
 pub fn stop_pa2_server() {
     *PA2_SERVER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Start this process's `pa2-prover serve` in the background, so that the first payment does
+/// not wait for it (and the shipped proving keys are in the cache by then), and have it load
+/// the keys of the likely payment shapes: 1 -> 2, and 2 -> 2 for a wallet with `notes` of two
+/// or more. A failure here is reported by the first proof.
+pub fn warm_pa2_server(cfg: &ProverConfig, notes: usize) {
+    let Some(p) = cfg.pa2.clone() else { return };
+    if cfg.check().is_err() {
+        return;
+    }
+    let cfg = cfg.clone();
+    let _ = std::thread::Builder::new().name("z0-pa2-warm".into()).spawn(move || {
+        let mut held = PA2_SERVER.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (p.clone(), cfg.nice, cfg.device.clone());
+        if !held.as_mut().is_some_and(|s| s.key == key && s.is_running()) {
+            *held = start_pa2_server(&cfg, &p, &mut |_| {}, &AtomicBool::new(false), Instant::now()).ok();
+        }
+        let shapes: &[&'static str] = if notes >= 2 { &["1x2", "2x2"] } else { &["1x2"] };
+        if held.as_mut().is_some_and(|s| !warm_shapes(s, shapes)) {
+            *held = None;
+        }
+    });
+}
+
+/// Ask the server to load the keys of `shapes` and wait for each answer, so that no line of it
+/// is taken for a proof's. A shape the key package lacks is no error. Making a missing proving
+/// key can take minutes on a busy machine, so the wait lasts while the server runs, up to
+/// [`PA2_WARM_SECS`]. `false`: the server stopped or never answered, and it is not used again.
+fn warm_shapes(server: &mut Pa2Server, shapes: &[&'static str]) -> bool {
+    for shape in shapes {
+        if server.child.is_none() || server.warmed.contains(shape) {
+            continue;
+        }
+        if writeln!(server.input, "warm {shape}").and_then(|_| server.input.flush()).is_err() {
+            return false;
+        }
+        let deadline = Instant::now() + Duration::from_secs(PA2_WARM_SECS);
+        loop {
+            let line = match server.lines.recv_timeout(Duration::from_secs(1)) {
+                Ok(line) => line,
+                Err(mpsc::RecvTimeoutError::Timeout) if server.is_running() && Instant::now() < deadline => continue,
+                Err(_) => return false,
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            if v.get("warm").is_some() || v.get("error").is_some() || v.get("proof").is_some() {
+                break;
+            }
+        }
+        server.warmed.push(shape);
+    }
+    true
 }
 
 fn line_reader(from: impl std::io::Read + Send + 'static) -> mpsc::Receiver<String> {
@@ -532,6 +612,48 @@ fn wait_ready(server: &mut Pa2Server, what: &str, within: Duration, progress: &m
     }
 }
 
+/// The AVX2 build shipped beside `exe` (`pa2-prover-avx2`), when this CPU has AVX2. Same
+/// parameters and proofs, about twice as fast as the baseline x86-64 build.
+pub fn fast_twin(exe: &Path) -> Option<PathBuf> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return None;
+        }
+        let stem = exe.file_stem()?.to_str()?;
+        let twin = exe.with_file_name(format!("{stem}-avx2{}", std::env::consts::EXE_SUFFIX));
+        twin.is_file().then_some(twin)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = exe;
+        None
+    }
+}
+
+/// Copy the proving keys shipped with a key package (`<keys>/cache`) into the user's cache, where
+/// missing. The prover checks each against the manifest before use and rebuilds a bad one, so
+/// a stale or damaged copy costs only the key generation it would have cost anyway.
+pub fn seed_cache(from: &Path, to: &Path) -> usize {
+    let Ok(dir) = std::fs::read_dir(from) else { return 0 };
+    let mut copied = 0;
+    for e in dir.flatten() {
+        let name = e.file_name();
+        let Some(bin) = name.to_str().filter(|n| n.starts_with("pk2_") && n.ends_with(".bin")) else { continue };
+        let sum = format!("{}.sha3", bin.trim_end_matches(".bin"));
+        if to.join(bin).is_file() || !from.join(&sum).is_file() || std::fs::create_dir_all(to).is_err() {
+            continue;
+        }
+        let tmp = to.join(format!("{bin}.seed"));
+        let ok = std::fs::copy(e.path(), &tmp).is_ok()
+            && std::fs::copy(from.join(&sum), to.join(&sum)).is_ok()
+            && std::fs::rename(&tmp, to.join(bin)).is_ok();
+        let _ = std::fs::remove_file(&tmp);
+        copied += usize::from(ok);
+    }
+    copied
+}
+
 fn start_pa2_server(
     cfg: &ProverConfig,
     p: &Pa2Config,
@@ -539,13 +661,38 @@ fn start_pa2_server(
     cancel: &AtomicBool,
     started: Instant,
 ) -> Result<Pa2Server, WalletError> {
+    seed_cache(&p.keys.join("cache"), &p.cache);
+    if let Some(twin) = fast_twin(&p.exe) {
+        // the twin gets the witness only if it is a CPU build of the parameters checked with the node
+        let same = |i: &Pa2Info| i.backend == "cpu";
+        if let (Ok(a), Ok(b)) = (exe_info(&p.exe), exe_info(&twin)) {
+            if same(&b) && a.params_id == b.params_id {
+                match spawn_pa2_server(cfg, p, &twin, progress, cancel, started) {
+                    Ok(s) if s.params_id == a.params_id => return Ok(s),
+                    Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
+                    _ => {}
+                }
+            }
+        }
+    }
+    spawn_pa2_server(cfg, p, &p.exe, progress, cancel, started)
+}
+
+fn spawn_pa2_server(
+    cfg: &ProverConfig,
+    p: &Pa2Config,
+    exe: &Path,
+    progress: &mut dyn FnMut(&ProveProgress),
+    cancel: &AtomicBool,
+    started: Instant,
+) -> Result<Pa2Server, WalletError> {
     let mut cmd = match cfg.nice {
         Some(n) if cfg!(unix) => {
             let mut c = command("nice");
-            c.arg("-n").arg(n.to_string()).arg(&p.exe);
+            c.arg("-n").arg(n.to_string()).arg(exe);
             c
         }
-        _ => command(&p.exe),
+        _ => command(exe),
     };
     cmd.arg("serve")
         .arg("--kind")
@@ -560,7 +707,7 @@ fn start_pa2_server(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = cmd.spawn().map_err(|e| WalletError::Format(format!("cannot start pa2-prover {}: {e}", p.exe.display())))?;
+    let mut child = cmd.spawn().map_err(|e| WalletError::Format(format!("cannot start pa2-prover {}: {e}", exe.display())))?;
     let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
         (Some(i), Some(o)) => (i, o),
         _ => {
@@ -569,7 +716,7 @@ fn start_pa2_server(
             return Err(WalletError::Format("pa2-prover: no pipes".into()));
         }
     };
-    let mut server = Pa2Server { key: (p.clone(), cfg.nice, cfg.device.clone()), child: Some(child), input: Box::new(stdin), lines: line_reader(stdout), params_id: String::new() };
+    let mut server = Pa2Server { key: (p.clone(), cfg.nice, cfg.device.clone()), child: Some(child), input: Box::new(stdin), lines: line_reader(stdout), params_id: String::new(), warmed: Vec::new() };
     wait_ready(&mut server, "pa2-prover serve", Duration::from_secs(PA2_READY_SECS), progress, cancel, started)?;
     Ok(server)
 }
@@ -598,7 +745,7 @@ fn connect_pa2_server(cfg: &ProverConfig, p: &Pa2Config, address: &str, progress
     let stream = stream.ok_or_else(|| bad(last))?;
     let _ = stream.set_nodelay(true);
     let reader = stream.try_clone().map_err(|e| bad(e.to_string()))?;
-    let mut server = Pa2Server { key: (p.clone(), cfg.nice, cfg.device.clone()), child: None, input: Box::new(stream), lines: line_reader(reader), params_id: String::new() };
+    let mut server = Pa2Server { key: (p.clone(), cfg.nice, cfg.device.clone()), child: None, input: Box::new(stream), lines: line_reader(reader), params_id: String::new(), warmed: Vec::new() };
     wait_ready(&mut server, &format!("remote prover {address}"), within, progress, cancel, started)?;
     Ok(server)
 }
@@ -1154,7 +1301,7 @@ mod tests {
             format!("if [ \"$1\" = info ]; then echo '{{{j}}}'; exit 0; fi\ntest \"$1\" = serve || exit 2\necho $$ >> \"$0.starts\"\necho \"$*\" > \"$0.args\"\necho '{{\"ready\":true,{j}}}'")
         };
         // each request: the proof is the input itself
-        let ok = script("ok.sh", &format!("{}\nwhile read -r cmd hex; do echo '{{\"phase\":\"prove\",\"elapsed_s\":0.1}}'; echo \"{{\\\"proof\\\":\\\"$hex\\\"}}\"; done", info("cpu", false)));
+        let ok = script("ok.sh", &format!("{}\nwhile read -r cmd hex; do if [ \"$cmd\" = warm ]; then echo \"$hex\" >> \"$0.warm\"; echo \"{{\\\"warm\\\":\\\"$hex\\\"}}\"; continue; fi; echo '{{\"phase\":\"prove\",\"elapsed_s\":0.1}}'; echo \"{{\\\"proof\\\":\\\"$hex\\\"}}\"; done", info("cpu", false)));
         let fail = script("fail.sh", &format!("{}\nwhile read -r cmd hex; do echo '{{\"error\":\"shape 3x3 is not in the pinned manifest\"}}'; done", info("cuda", true)));
         let unsafe_gpu = script("unsafe.sh", &format!("{}\nwhile read -r cmd hex; do touch \"$0.ran\"; done", info("cuda", false)));
         let work = d.join("work");
@@ -1198,6 +1345,22 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(!unsafe_gpu.with_extension("sh.ran").exists(), "no request reached the unsafe build");
         stop_pa2_server();
+        // started in the background: the next proof uses that server
+        let before = starts(&ok);
+        warm_pa2_server(&cfg(&ok), 2);
+        let t = Instant::now();
+        while starts(&ok) == before && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(starts(&ok), before + 1);
+        assert_eq!(prove(&cfg(&ok), b"{\"input\":[\"0x01ab\"]}", &mut |_| {}, &no).unwrap().proof, vec![0xab], "the warm answers are not taken for the proof");
+        let warmed = || std::fs::read_to_string(ok.with_extension("sh.warm")).unwrap_or_default();
+        assert_eq!(warmed(), "1x2\n2x2\n");
+        warm_pa2_server(&cfg(&ok), 2);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(starts(&ok), before + 1);
+        assert_eq!(warmed(), "1x2\n2x2\n", "each shape once");
+        stop_pa2_server();
         assert!(std::fs::read_dir(&work).unwrap().count() == 0, "nothing written to the work directory");
         // params_id from the node: the suite check compares it with the prover's
         let node = |params: Option<&str>| {
@@ -1212,6 +1375,68 @@ mod tests {
         assert!(check_suite(&cfg(&ok), &mut node(None)).unwrap_err().to_string().contains("params_id"));
         assert!(check_suite(&cfg(&unsafe_gpu), &mut node(Some("p1"))).unwrap_err().to_string().contains("does not zero freed device memory"));
         assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0, "work directories removed");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The AVX2 build beside the configured prover serves when the CPU has AVX2 and the build
+    /// reports the same parameters; otherwise the configured one does.
+    #[cfg(unix)]
+    #[test]
+    fn the_avx2_twin_serves_when_the_cpu_has_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("z0-pa2-twin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("keys")).unwrap();
+        std::fs::write(d.join("keys/manifest.txt"), "").unwrap();
+        let script = |name: &str, params: &str| {
+            let j = format!("\"backend\":\"cpu\",\"zeroize_on_free\":false,\"params_id\":\"{params}\"");
+            let p = d.join(name);
+            let body = format!("#!/bin/sh\nif [ \"$1\" = info ]; then echo '{{{j}}}'; exit 0; fi\nbasename \"$0\" >> \"$(dirname \"$0\")/started\"\necho '{{\"ready\":true,{j}}}'\nwhile read -r cmd hex; do echo \"{{\\\"proof\\\":\\\"$hex\\\"}}\"; done\n");
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let exe = script("pa2-prover", "p1");
+        let cfg = ProverConfig {
+            nice: None,
+            ..ProverConfig::pa2(Pa2Config { exe, suite: 2, kind: "pa2-v1".into(), keys: d.join("keys"), manifest_sha3_512: "ab".repeat(64), cache: d.join("cache") })
+        };
+        let p = cfg.pa2.clone().unwrap();
+        let no = AtomicBool::new(false);
+        let run = || {
+            let mut s = start_pa2_server(&cfg, &p, &mut |_| {}, &no, Instant::now()).unwrap();
+            assert_eq!(request_proof(&mut s, Zeroizing::new(vec![0xab]), None, &mut |_| {}, &no, Instant::now()).unwrap(), vec![0xab]);
+            std::fs::read_to_string(d.join("started")).unwrap().lines().last().unwrap().to_string()
+        };
+        assert_eq!(run(), "pa2-prover");
+        script("pa2-prover-avx2", "p1");
+        let avx2 = cfg!(target_arch = "x86_64") && fast_twin(&p.exe).is_some();
+        assert_eq!(run(), if avx2 { "pa2-prover-avx2" } else { "pa2-prover" });
+        script("pa2-prover-avx2", "p2-other");
+        assert_eq!(run(), "pa2-prover", "a twin of other parameters never gets the witness");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn shipped_proving_keys_seed_the_cache() {
+        let d = std::env::temp_dir().join(format!("z0-pa2-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (from, to) = (d.join("keys/cache"), d.join("cache"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        for (name, bytes) in [("pk2_1x2.bin", "a"), ("pk2_1x2.sha3", "s"), ("pk2_2x2.bin", "b"), ("pk2_4x2.bin", "new"), ("pk2_4x2.sha3", "n"), ("notes.txt", "x")] {
+            std::fs::write(from.join(name), bytes).unwrap();
+        }
+        std::fs::write(to.join("pk2_4x2.bin"), "own").unwrap();
+        assert_eq!(seed_cache(&from, &to), 1);
+        let read = |n: &str| std::fs::read_to_string(to.join(n)).ok();
+        assert_eq!((read("pk2_1x2.bin"), read("pk2_1x2.sha3")), (Some("a".into()), Some("s".into())));
+        assert_eq!(read("pk2_2x2.bin"), None, "no digest file, not copied");
+        assert_eq!(read("pk2_4x2.bin").as_deref(), Some("own"), "a key already there is the prover's business");
+        assert_eq!(read("notes.txt"), None);
+        assert_eq!(std::fs::read_dir(&to).unwrap().count(), 3);
+        assert_eq!(seed_cache(&from, &to), 0);
+        assert_eq!(seed_cache(&d.join("none"), &to), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -293,7 +293,7 @@ fn v2_profile_intervals() {
     // delays.
     let test = EmissionParams::test();
     assert_eq!((test.reward_maturity_blocks, test.staking_activation_epochs, test.staking_unlock_lag_epochs), (2_880, 1, 1));
-    let main_timing = if z0_core::ONE_DAY { (2_880, 1, 1) } else { (20_160, 2, 7) };
+    let main_timing = if z0_core::ONE_DAY { (2_880, 1, 1) } else { (20_160, 1, 7) };
     assert_eq!((main.reward_maturity_blocks, main.staking_activation_epochs, main.staking_unlock_lag_epochs), main_timing);
     assert_ne!(test.launch_reserve, main.launch_reserve);
     assert!(matches!(test.launch_reserve, RecipientSlot::Placeholder(_)));
@@ -416,4 +416,23 @@ fn dev_profile_reproduces_todays_vectors_byte_for_byte() {
         out.push(fields.join(","));
     }
     assert_eq!(out.join("\n") + "\n", DEV_GOLDEN);
+}
+
+#[test]
+fn development_share_goes_to_stakers_when_the_founders_reward_ends() {
+    let main = EmissionParams::main();
+    let last = main.founder_reward_blocks;
+    assert_eq!(main.development_reward_blocks, last);
+    let base = main.base_subsidy(last);
+    let before = main.allocation(last, base);
+    assert_eq!(before.development_maintenance().atomic(), base.atomic() / 10);
+    assert_eq!(before.staking_budget().atomic(), (base.atomic() as u128 * 3 / 10) as u64);
+    let base = main.base_subsidy(last + 1);
+    let after = main.allocation(last + 1, base);
+    assert_eq!(after.development_maintenance(), Amount::ZERO);
+    assert_eq!(after.staking_budget().atomic(), (base.atomic() as u128 * 4 / 10) as u64);
+    assert_eq!(after.miner().atomic() + after.staking_budget().atomic(), base.atomic());
+    assert_eq!(main.block_reward(last + 1).allocation, after);
+    let dev = EmissionParams::dev();
+    assert_eq!(dev.allocation(u64::MAX / 2, base), z0_core::planned_allocation(base));
 }

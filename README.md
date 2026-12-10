@@ -16,6 +16,19 @@ openvm-stark-backend) are in `circuits/` and `stark-backend/`.
 Status: release candidate. The public mainnet has not started. Open cryptographic questions are
 listed in `docs/crypto-review.md`, known limitations in `docs/known-limitations.md`.
 
+## At a glance
+
+| | |
+|---|---|
+| Block time | 30 s, three proof-of-work families |
+| Supply | 63,000,000 Z0 cap. The block reward starts at 13.38 Z0 and falls 2% every month |
+| Finality | 6 to 10 blocks, about 4 minutes, once 10% of the issued supply is staked in at least 16 bonds |
+| Payment proof | 1.9 MB. 4 to 5 s on an NVIDIA GPU, 25 to 42 s on a CPU, 1.5 to 1.7 GB of RAM |
+
+![z0 block reward and total supply over 30 years](docs/img/emission.svg)
+
+Details: `docs/why-z0.md`, `docs/issuance.md`, `docs/finality-design.md`.
+
 ## Repository layout
 
 | Path | Contents |

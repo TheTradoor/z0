@@ -100,6 +100,8 @@ pub enum WalletError {
     WrongChain { wallet: String, node: String },
     /// Refused to overwrite an existing file.
     Exists(String),
+    /// The request cannot run now; the message says what to do instead.
+    Refused(String),
 }
 
 impl fmt::Display for WalletError {
@@ -112,6 +114,7 @@ impl fmt::Display for WalletError {
             Self::Node(m) => write!(f, "node: {m}"),
             Self::WrongChain { wallet, node } => write!(f, "wrong chain: wallet is for {wallet}, node serves {node}"),
             Self::Exists(p) => write!(f, "{p} already exists; refusing to overwrite"),
+            Self::Refused(m) => f.write_str(m),
         }
     }
 }

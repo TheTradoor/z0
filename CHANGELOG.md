@@ -5,6 +5,24 @@ are listed with the height or genesis at which they take effect.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-12
+
+Mainnet release.
+
+### Changed
+
+- Relay: a payment leaves the stem after 15 s plus an exponential delay with a mean of 3 s
+  (capped at 12 s), instead of 30 s plus a mean of 15 s.
+- RPC: `getmempool` lists in `ready` the payments that are off the stem and may enter a block
+  template.
+- Wallet RPC: `get_balance` reports `confirming` and `confirming_at` for received payments and
+  change that are not final yet.
+- Desktop wallet: faster send, receive and sync; the Send page shows the steps beside the
+  description.
+- Payment prover: proofs on an NVIDIA GPU in 4 to 5 s, an AVX2 build for CPUs, lower memory.
+- Explorer: new layout.
+- Docs: emission curve, measured prover time and memory, finality from the stake floor.
+
 ## [0.1.0-premainnet.3] - 2026-12-08
 
 ### Changed

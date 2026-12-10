@@ -109,6 +109,7 @@ impl Prover {
         started: Instant,
     ) -> Result<MultiStarkProvingKey<SC>, String> {
         self.check_cache_dir()?;
+        self.seed(&format!("pk2_{}x{}.bin", shape.n_in, shape.n_out));
         let want = self.pinned_vk_digest(shape)?;
         let legacy = self.legacy_pk_path(shape);
         let _ = std::fs::remove_file(legacy.with_extension("sha3"));
@@ -211,26 +212,7 @@ impl Prover {
         // the witness traces are zeroed on every exit path, including an unwinding panic (a GPU
         // out-of-memory in a server that then retries on the CPU)
         let mut traces = WipeTraces(built.traces);
-        let want = self.pinned_vk_digest(shape)?;
-        if keep.as_ref().is_some_and(|k| k.shape != shape || k.vk_digest != want) {
-            // free the other shape's device data before loading this one
-            *keep = None;
-        }
-        if keep.is_none() {
-            let pk = self.proving_key(shape, &built.airs, progress, started)?;
-            progress(Progress { phase: "preprocessed", elapsed_s: started.elapsed().as_secs_f64() });
-            let d_pk = device_proving_key(engine, upload, &pk, &built.airs)?;
-            // the pk's verifying key matched the manifest line: verify exactly as the node will
-            let verifier = crate::payment::PaymentVerifier::from_vk_v(
-                crate::engine(self.log_stacked_height),
-                self.mode,
-                shape,
-                pk.get_vk(),
-                built.maturity,
-                built.note_version,
-            )?;
-            *keep = Some(Loaded { shape, vk_digest: want, d_pk, verifier });
-        }
+        self.load(engine, upload, shape, &built.airs, built.maturity, built.note_version, progress, started, keep)?;
         let loaded = keep.as_ref().expect("loaded above");
         progress(Progress { phase: "prove", elapsed_s: started.elapsed().as_secs_f64() });
         // each trace leaves the guard only when it is handed to `upload` (which zeroes the host copy
@@ -256,9 +238,89 @@ impl Prover {
         Ok(bytes)
     }
 
+    /// Load `shape`'s key into `keep` as its first proof would (key cache or keygen, preprocessed
+    /// rebuild, verifier): the `warm` request of a server, so the wallet's first send proves at once.
+    pub fn warm_with<E>(
+        &self,
+        engine: &E,
+        upload: &mut dyn FnMut(&E, RowMajorMatrix<F>) -> <E::PB as ProverBackend>::Matrix,
+        shape: Shape,
+        progress: &mut dyn FnMut(Progress),
+        keep: &mut Option<Loaded<E::PB>>,
+    ) -> Result<(), String>
+    where
+        E: StarkEngine<SC = SC>,
+    {
+        let started = Instant::now();
+        let m = read_suite_manifest(&self.keys, &self.manifest_sha3_512)?;
+        let airs = crate::payment::setup_airs(self.mode, shape, m.note_version)?;
+        self.load(engine, upload, shape, &airs, m.maturity, m.note_version, progress, started, keep)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load<E>(
+        &self,
+        engine: &E,
+        upload: &mut dyn FnMut(&E, RowMajorMatrix<F>) -> <E::PB as ProverBackend>::Matrix,
+        shape: Shape,
+        airs: &[openvm_stark_backend::AirRef<SC>],
+        maturity: u64,
+        note_version: u16,
+        progress: &mut dyn FnMut(Progress),
+        started: Instant,
+        keep: &mut Option<Loaded<E::PB>>,
+    ) -> Result<(), String>
+    where
+        E: StarkEngine<SC = SC>,
+    {
+        let want = self.pinned_vk_digest(shape)?;
+        if keep.as_ref().is_some_and(|k| k.shape != shape || k.vk_digest != want) {
+            // free the other shape's device data before loading this one
+            *keep = None;
+        }
+        if keep.is_none() {
+            let pk = self.proving_key(shape, airs, progress, started)?;
+            progress(Progress { phase: "preprocessed", elapsed_s: started.elapsed().as_secs_f64() });
+            let d_pk = device_proving_key(engine, upload, &pk, airs)?;
+            // the pk's verifying key matched the manifest line: verify exactly as the node will,
+            // with the verifier's preprocessed tree cached beside the key
+            let name = format!("prep_{}x{}.bin", shape.n_in, shape.n_out);
+            self.seed(&name);
+            let prep = self.cache.join(name);
+            let verifier = crate::payment::PaymentVerifier::from_vk_cached(
+                crate::engine(self.log_stacked_height),
+                self.mode,
+                shape,
+                pk.get_vk(),
+                maturity,
+                note_version,
+                Some(&prep),
+            )?;
+            *keep = Some(Loaded { shape, vk_digest: want, d_pk, verifier });
+        }
+        Ok(())
+    }
+
     /// The manifest is readable and matches the pin (a server checks this before `ready`).
     pub fn check_pin(&self) -> Result<(), String> {
         manifest_entries(&self.keys, &self.manifest_sha3_512).map(|_| ())
+    }
+
+    /// Copies `name` from the key package's `cache/` when the cache has none: a release ships the
+    /// proving keys (with their `.sha3`) and the verifier trees of the common shapes there. The
+    /// copy is checked on load like any cache file.
+    fn seed(&self, name: &str) {
+        let (from, to) = (self.keys.join("cache").join(name), self.cache.join(name));
+        let sum = from.with_extension("sha3");
+        let key = name.starts_with("pk2_");
+        if to.exists() || !from.is_file() || (key && !sum.is_file()) || std::fs::create_dir_all(&self.cache).is_err() {
+            return;
+        }
+        let tmp = to.with_extension("seed");
+        if std::fs::copy(&from, &tmp).is_ok() && (!key || std::fs::copy(&sum, to.with_extension("sha3")).is_ok()) {
+            let _ = std::fs::rename(&tmp, &to);
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 
     /// An empty cache path would put the keys in the working directory (and miss them from
@@ -277,6 +339,8 @@ impl Prover {
     /// The manifest pin is checked first, then `ready_line` is written. Each request is one line
     /// `prove <hex of the input>`; the answer is progress lines (`{"phase": ..}`) then
     /// `{"proof":"<hex>"}` or `{"error": ..}` (the server keeps serving after a failed proof).
+    /// A line `warm <n>x<m>` loads that shape's key ahead of its first proof (progress lines,
+    /// then `{"warm":"<n>x<m>"}` or `{"error": ..}`); it carries no secret.
     /// The request line and the decoded input are zeroed after each proof. End of input (the
     /// wallet closed the pipe or exited) or a line `quit` ends the server; any other line is a
     /// protocol error and ends it too.
@@ -295,10 +359,15 @@ impl Prover {
         <E::PD as OpeningProver<E::PB, E::TS>>::OpeningProof: Into<(StackingProof<SC>, WhirProof<SC>)>,
         ProverError<E>: std::fmt::Debug,
     {
-        let mut keep = None;
-        self.serve_with(ready_line, input, out, &mut |bytes, ctx, _shape, progress| {
-            self.prove_with(engine, upload, bytes, ctx, progress, &mut keep)
-        })
+        let keep = std::cell::RefCell::new(None);
+        let upload = std::cell::RefCell::new(upload);
+        self.serve_with(
+            ready_line,
+            input,
+            out,
+            &mut |bytes, ctx, _shape, progress| self.prove_with(engine, &mut **upload.borrow_mut(), bytes, ctx, progress, &mut keep.borrow_mut()),
+            &mut |shape, progress| self.warm_with(engine, &mut **upload.borrow_mut(), shape, progress, &mut keep.borrow_mut()),
+        )
     }
 
     /// The `serve` loop with the proof itself left to `prove` (input bytes, their context and
@@ -309,6 +378,7 @@ impl Prover {
         input: &mut dyn std::io::BufRead,
         out: &mut dyn std::io::Write,
         prove: &mut dyn FnMut(&[u8], &TransportContext, Shape, &mut dyn FnMut(Progress)) -> Result<Vec<u8>, String>,
+        warm: &mut dyn FnMut(Shape, &mut dyn FnMut(Progress)) -> Result<(), String>,
     ) -> Result<(), String> {
         let io = |e: std::io::Error| format!("channel: {e}");
         self.check_pin()?;
@@ -324,8 +394,27 @@ impl Prover {
             if text == b"quit" {
                 return Ok(());
             }
+            if let Some(name) = text.strip_prefix(b"warm ") {
+                let shape = std::str::from_utf8(name)
+                    .ok()
+                    .and_then(|n| n.split_once('x'))
+                    .and_then(|(i, o)| Shape::new(i.parse().ok()?, o.parse().ok()?));
+                let mut progress =
+                    |e: Progress| _ = writeln!(out, "{{\"phase\":\"{}\",\"elapsed_s\":{:.3}}}", e.phase, e.elapsed_s).and_then(|_| out.flush());
+                let answer = match shape {
+                    Some(shape) => warm(shape, &mut progress).map(|_| shape),
+                    None => Err("protocol: expected `warm <inputs>x<outputs>`".into()),
+                };
+                match answer {
+                    Ok(sh) => writeln!(out, "{{\"warm\":\"{}x{}\"}}", sh.n_in, sh.n_out),
+                    Err(e) => writeln!(out, "{{\"error\":{}}}", json_string(&e)),
+                }
+                .and_then(|_| out.flush())
+                .map_err(io)?;
+                continue;
+            }
             let Some(hex) = text.strip_prefix(b"prove ") else {
-                return Err("protocol: expected `prove <hex>` or `quit`".into());
+                return Err("protocol: expected `prove <hex>`, `warm <n>x<m>` or `quit`".into());
             };
             let answer = (|| {
                 let bytes = Wipe(hex_decode(hex).ok_or("protocol: the request is not hex")?);

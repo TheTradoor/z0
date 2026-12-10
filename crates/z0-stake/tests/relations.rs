@@ -21,6 +21,8 @@ use z0_stake::*;
 fn approved_parameters() {
     assert_eq!(EPOCH_BLOCKS, 1440);
     assert_eq!(ACTIVATION_DELAY_EPOCHS, 2);
+    assert_eq!(StakeParams::DEV.activation_delay_epochs(), 2);
+    assert_eq!((DAY_EPOCH_BLOCKS, activation_delay_for(DAY_EPOCH_BLOCKS)), (2880, 1));
     assert_eq!(UNLOCK_LAG_EPOCHS, 7);
     assert_eq!(UNLOCK_LAG_EPOCHS * EPOCH_BLOCKS, 10_080);
     assert_eq!(TERM_MENU_EPOCHS, [30, 90, 180, 360]);

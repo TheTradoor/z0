@@ -446,6 +446,11 @@ impl StakingDaemon {
         &self.log
     }
 
+    /// The wallet file this daemon attests for.
+    pub fn wallet_path(&self) -> &Path {
+        &self.wallet_path
+    }
+
     pub fn barrier(&self) -> Option<u64> {
         self.signer.history().barrier(&self.chain)
     }

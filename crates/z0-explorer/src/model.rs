@@ -74,11 +74,11 @@ fn base_period(em: &EmissionParams) -> u64 {
     }
 }
 
-/// The 60 / 30 / 10 split of a base subsidy: (miner, staking budget, development).
-pub fn split(subsidy: u64) -> (u64, u64, u64) {
-    let staking = subsidy / 10 * 3 + (subsidy % 10) * 3 / 10;
-    let development = subsidy / 10;
-    (subsidy - staking - development, staking, development)
+/// The split of a base subsidy at `height`: (miner, staking budget, development). 60/30/10,
+/// 60/40 once the development share has ended.
+pub fn split(em: &EmissionParams, height: u64, subsidy: u64) -> (u64, u64, u64) {
+    let a = em.allocation(height, z0_core::Amount::from_atomic(subsidy));
+    (a.miner().atomic(), a.staking_budget().atomic(), a.development_maintenance().atomic())
 }
 
 /// The next base-subsidy reduction after the tip.
@@ -105,7 +105,7 @@ pub fn reduction(em: &EmissionParams, height: u64) -> Value {
 
 /// Estimated staking APR in percent: the yearly staking budget over the eligible weight.
 pub fn staking_apr(em: &EmissionParams, height: u64, eligible_weight: u64) -> Value {
-    let per_block = split(em.base_subsidy(height + 1).atomic()).1;
+    let per_block = split(em, height + 1, em.base_subsidy(height + 1).atomic()).1;
     let blocks_per_year = 365 * 86_400 / em.block_target_seconds;
     let percent = (eligible_weight > 0).then(|| per_block as f64 * blocks_per_year as f64 / eligible_weight as f64 * 100.0);
     json!({
@@ -443,8 +443,8 @@ impl Explorer {
             "pending"
         };
         let subsidy = em.filter(|_| height > 0).map(|e| e.base_subsidy(height).atomic());
-        let scheduled = subsidy.map(|s| {
-            let (m, st, d) = split(s);
+        let scheduled = subsidy.zip(em).map(|(s, e)| {
+            let (m, st, d) = split(e, height, s);
             json!({"base_subsidy": s, "miner": m, "staking_budget": st, "development": d, "founder_each": em.map(|e| e.founder_reward(height).atomic())})
         });
         let rewards_total: u64 = block["rewards"].as_array().map(|a| a.iter().map(|r| u(&r["amount"])).sum()).unwrap_or(0);
@@ -536,7 +536,7 @@ impl Explorer {
             // Totals since genesis, in the node's family order, named by `family_names`.
             "family_blocks_total": info["family_blocks"],
             "family_names": info["family_names"],
-            "miner_share_per_block": em.map(|e| split(e.base_subsidy(u(&info["height"]) + 1).atomic()).0),
+            "miner_share_per_block": em.map(|e| { let h = u(&info["height"]) + 1; split(e, h, e.base_subsidy(h).atomic()).0 }),
             "anchoring": {"enabled": anchors["enabled"], "required_from": anchors["required_from"], "dev_qpow_unanchored": anchors["dev_qpow_unanchored"], "chains": chains},
             "charts": {"blocks_per_hour": self.blocks_per_hour(48), "block_intervals": intervals},
         }))
@@ -685,7 +685,7 @@ impl Explorer {
                 .map(|j| {
                     let first = j * period + 1;
                     let s = e.base_subsidy(first).atomic();
-                    let (m, st, d) = split(s);
+                    let (m, st, d) = split(e, first, s);
                     json!({"period": j, "first_height": first, "base_subsidy": s, "miner": m, "staking_budget": st, "development": d, "founder_each": e.founder_reward(first).atomic(), "current": j == k, "seconds_until": first.saturating_sub(height) * e.block_target_seconds})
                 })
                 .collect();
@@ -863,7 +863,8 @@ mod tests {
         assert_eq!(u(&reduction(main, 87_601)["next_height"]), 175_201);
         assert_eq!(u(&reduction(main, 0)["next_height"]), 87_601);
         // Height 1 split.
-        assert_eq!(split(1_337_671_661), (802_602_997, 401_301_498, 133_767_166));
+        assert_eq!(split(main, 1, 1_337_671_661), (802_602_997, 401_301_498, 133_767_166));
+        assert_eq!(split(main, 3_153_601, 1_000), (600, 400, 0));
         // APR: budget per block * blocks per year / weight.
         let apr = staking_apr(main, 0, 1_000_000 * 100_000_000);
         let want = 401_301_498f64 * 1_051_200.0 / 1e14 * 100.0;

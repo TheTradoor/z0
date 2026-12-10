@@ -41,10 +41,11 @@
 //!   root) and, to keep leaf i of the note and origin trees the same note, the origin tree
 //!   gets an `Ordinary` record for it that can never be used: a payment opening cannot have a
 //!   bond commitment (separate SHA3-512 domains). The public registry records denomination,
-//!   term, activation (`creation + 2`) and unlock (`activation + term`).
+//!   term, activation (`creation +` the activation delay: 2 on the dev, 1 on main and test) and
+//!   unlock (`activation + term`).
 //! * **W_elig(e)** = sum denominations of registry bonds with `activation <= e < unlock`, minus
 //!   the weight of slashed bonds (see evidence). Bonds active in e were created by epoch
-//!   e - 2, so W_elig(e) is fixed before epoch e starts.
+//!   e - 1, so W_elig(e) is fixed before epoch e starts.
 //! * **Attestation + claim** for epoch E is accepted only in blocks of epoch E at heights
 //!   `>= E*L + 60` (the checkpoint is depth-final), E >= 1. The ledger requires: duty =
 //!   `checkpoint_duty_id()`; `checkpoint_id = checkpoint_id(E)`; `snapshot_anchor` = the

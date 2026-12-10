@@ -223,6 +223,20 @@ pub struct ScanState {
     /// restarted server answers for them and takes up the unfinished ones. Kept across rescans.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub jobs: BTreeMap<u64, JobRecord>,
+    /// Payments the user confirmed while no note covered them yet: the desktop wallet sends
+    /// each once one does. Kept across rescans.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_sends: Vec<QueuedSend>,
+}
+
+/// A payment the user confirmed that waits for a spendable note (recipient, amount and fee as
+/// typed).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedSend {
+    pub recipient: String,
+    pub amount: String,
+    pub fee: String,
+    pub created_unix: u64,
 }
 
 /// One background job of the wallet server: what was asked and how far it got.
@@ -371,8 +385,9 @@ pub enum Apply {
     Mismatch,
 }
 
-/// Unspent notes at the scanned tip. `total = mature + immature`; `spendable` is the part of
-/// `mature` not locked by a pending send.
+/// Unspent notes at the scanned tip. `total` leaves out the notes a pending send spends and
+/// counts the change on its way, so a payment never makes funds look gone; `spendable` is the
+/// part of `mature` not locked by a pending send.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Balance {
     pub total: u64,
@@ -387,9 +402,14 @@ pub struct Balance {
     pub launch_reserve: u64,
     /// Received payment outputs (including our own change).
     pub received: u64,
-    /// Notes locked by a submitted payment that is not mined yet.
+    /// Notes locked by a submitted payment that is not mined yet (not in `total`).
     pub pending_out: u64,
     pub spendable: u64,
+    /// This wallet's payment notes waiting for confirmations, and the change of its own
+    /// payments before it is found (in `total`, not in `immature`).
+    pub confirming: u64,
+    /// The height from which the first of them can be spent (0: none).
+    pub confirming_at: u64,
     /// Tip height the maturity was computed at.
     pub tip: u64,
 }
@@ -706,19 +726,63 @@ impl ScanState {
 
     /// Balance at the scanned tip (unspent notes only).
     pub fn balance(&self) -> Balance {
+        self.balance_with("")
+    }
+
+    /// Our outputs of payments this wallet sent that are not notes yet: the change, and the
+    /// payment itself when it pays `own` (this wallet's capability, hex). Each with the height
+    /// from which it can be spent.
+    pub fn unfound_outputs(&self, own: &str) -> Vec<(u64, u64)> {
         let tip = self.cursor().map_or(0, |c| c.height);
+        let lag = tip.saturating_sub(self.spendable_height());
+        let mut out = Vec::new();
+        for p in &self.pending {
+            let Some(s) = self.sent.iter().find(|s| s.id == p.id) else { continue };
+            let mut own_outputs = Vec::new();
+            if p.change > 0 && s.change_outputs.len() == 1 {
+                own_outputs.push((s.change_outputs[0].as_str(), p.change));
+            }
+            if !own.is_empty() && s.recipient == own && p.amount > 0 {
+                own_outputs.push((s.commitment.as_str(), p.amount));
+            }
+            let at = p.mined_height.unwrap_or(tip + 1) + lag;
+            for (c, amount) in own_outputs {
+                if !self.notes.iter().any(|n| n.commitment == c) {
+                    out.push((amount, at));
+                }
+            }
+        }
+        out
+    }
+
+    /// [`Self::balance`] counting the outputs [`Self::unfound_outputs`] finds for `own`.
+    pub fn balance_with(&self, own: &str) -> Balance {
+        let tip = self.cursor().map_or(0, |c| c.height);
+        let lag = tip.saturating_sub(self.spendable_height());
         let mut b = Balance { tip, ..Balance::default() };
+        let confirm = |b: &mut Balance, amount: u64, at: u64| {
+            b.confirming = b.confirming.saturating_add(amount);
+            b.confirming_at = if b.confirming_at == 0 { at } else { b.confirming_at.min(at) };
+        };
+        for (amount, at) in self.unfound_outputs(own) {
+            b.total = b.total.saturating_add(amount);
+            confirm(&mut b, amount, at);
+        }
         for n in self.notes.iter().filter(|n| n.spent_height.is_none()) {
-            b.total = b.total.saturating_add(n.amount);
+            if self.is_pending(n) {
+                b.pending_out = b.pending_out.saturating_add(n.amount);
+            } else {
+                b.total = b.total.saturating_add(n.amount);
+            }
             let mature = if n.is_reward() { is_mature_after(n.height, tip, self.maturity()) } else { n.height <= self.spendable_height() };
             if mature {
                 b.mature = b.mature.saturating_add(n.amount);
-            } else {
+            } else if n.is_reward() {
                 b.immature = b.immature.saturating_add(n.amount);
+            } else if !self.is_pending(n) {
+                confirm(&mut b, n.amount, n.height + lag);
             }
-            if self.is_pending(n) {
-                b.pending_out = b.pending_out.saturating_add(n.amount);
-            } else if self.is_spendable(n) {
+            if self.is_spendable(n) {
                 b.spendable = b.spendable.saturating_add(n.amount);
             }
             let role = match n.role {

@@ -76,6 +76,8 @@ zk = [
     "openvm-stark-backend/zk",
     "openvm-stark-sdk/zk",
 ]
+# z0 fork, M5: one preprocessed commitment shared by all AIRs, as the CPU backend.
+shared-preprocessed = ["openvm-stark-backend/shared-preprocessed", "openvm-stark-sdk/shared-preprocessed"]
 test-utils = ["openvm-stark-backend/test-utils"]
 
 [[bin]]

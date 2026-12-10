@@ -16,10 +16,10 @@ z0 is digital cash built for privacy and for the time after quantum computers.
 2. Post-quantum cryptography. Authorization uses ML-DSA-87 (FIPS 204), note delivery uses ML-KEM-1024 (FIPS 203), commitments and nullifiers use SHA3 and SHAKE, and the proof system is a hash-based STARK whose Merkle trees and transcript use Poseidon2 over the BabyBear field.
 3. Merged mining. Blocks are sealed by three proof-of-work families that are merge-mined with DigiByte (SHA256d and Scrypt), Dogecoin (Scrypt) and Quantus (QPoW).
 
-- **Final in about 20 minutes, with staking.** Payments are final after about 20 minutes. Stakers earn 30% of every block and will later make finality faster.
+- **Final in about 4 minutes, with staking.** Once at least 10% of the issued supply is staked in at least 16 bonds, a block is final 6 to 10 blocks after it. Stakers earn 30% of every block's base subsidy, 40% after the first three years.
 
 4. Exchange tooling. Exchanges get a wallet server with subaddresses, payment proofs and view keys (`exchanges.md`).
-5. The largest open items are proof size and proving time on a CPU.
+5. A payment proof takes 4 to 5 s on an NVIDIA GPU and 25 to 42 s on a CPU. Proof size is the largest open item.
 
 ## What makes z0 different
 
@@ -58,39 +58,45 @@ The zero-knowledge property of the proofs rests on a masking construction that i
 4. Treasury rule. Consensus requires that 100% of the value of the parent-chain coinbase goes to the z0 treasury address of that chain. The three treasury addresses are fixed in the source and at genesis and are single-key addresses held by the project. A parent-chain miner who seals z0 blocks is paid in Z0 only.
 5. A z0 seal references a recent parent-chain header. The seal hash must meet the z0 target and does not have to be a valid parent block.
 
-### 4. Final in about 20 minutes, faster later
+### 4. Final in about 4 minutes, once enough is staked
 
-- **What it means.** Like a cheque that has cleared: after about **20 blocks (about 20 minutes)** a z0 block can no longer be undone on a node. Wallets and the exchange API show a plain `final: true` flag (`exchanges.md` section 5).
-- **Today.** A simple depth rule (dev).
-- **Planned.** Staking checkpoints become finality, and the wait is then lowered toward 1 block (`roadmap.md` gate 3).
+- **What it means.** A final block can never be undone on any honest node. Wallets and the exchange API show a plain `final: true` flag (`exchanges.md` section 5).
+- **When it starts.** Finality is switched on by stake, not by a date. It needs both:
+  1. eligible stake of at least **10% of all Z0 issued** so far, and
+  2. at least **16 bonds**.
+
+  The node checks both once per key period (360 blocks, 3 hours). Until they hold, the chain runs on proof of work alone, like any proof-of-work chain, and exchanges count confirmations.
+- **How fast.** A checkpoint every **5 blocks**. Stakers vote on it, and a link between two checkpoints counts with votes of at least 2/3 of the eligible stake. A block is final **6 to 10 blocks** after it, **about 4 minutes** on average at 30 s blocks.
+- **Why the floor.** Finality never rests on a small stake or a few bonds while most coins are not staked. If the stake later falls below the floor, the last final block stays final and new blocks run on proof of work until the floor holds again.
 - **After the first release.** "Aegis" instant confirmations are planned (`roadmap.md`).
 
 ### 5. Staking
 
 1. 30% of every block's base subsidy is set aside as the staking budget of its epoch. An epoch is 2,880 blocks, 24 hours at the block target.
-2. A staker locks coins in bonds of 100, 1,000, 10,000 or 100,000 Z0. The minimum stake is 100 Z0. A bond has no fixed term. It becomes active 2 epochs after creation and can exit 8 epochs after the epoch of its unbond request.
+2. A staker locks coins in bonds of 100, 1,000, 10,000 or 100,000 Z0. The minimum stake is 100 Z0. A bond has no fixed term. It becomes active 1 epoch after creation and can exit 8 epochs after the epoch of its unbond request.
 3. An active bond attests once per epoch and claims its share of the previous epoch's budget. Budget that nobody claims is never issued.
-4. Checkpoint votes count once a tenth of the supply is bonded in at least 16 bonds. Until then no stake finality exists. A checkpoint is every 10th block, and a link between checkpoints needs votes of at least 2/3 of the full eligible weight.
+4. Checkpoint votes count once a tenth of the issued supply is bonded in at least 16 bonds. Until then no stake finality exists. A checkpoint is every 5th block, and a link between checkpoints needs votes of at least 2/3 of the full eligible weight (section 4).
 5. Penalties. Two attestations for one epoch duty with different checkpoints reveal the bond's stake secret: that removes the bond from staking and returns its coins through a normal exit. Two conflicting checkpoint votes by one session key remove that key from voting for the rest of its 360-block key period, and the bond is not forfeited. Being offline has no penalty.
 6. Staking is not anonymous in the way payments are. See `privacy.md`, "Staking".
 
-### 6. Proof size and proving time
+### 6. Proof size, proving time and memory
 
-Measured on 2026-12-06 with the CPU prover on an Intel Core i9-13900H under WSL2 (23 GB RAM), parameter set `fork-pq128-zk-m5pre-k2-list4`, one fresh proof each:
+Measured on 2026-12-09 with the release provers on a laptop with an Intel Core i9-13900H (20 threads, AVX2) and an NVIDIA RTX 4050 Laptop GPU (6 GB), parameter set `fork-pq128-zk-m5pre-k2-list4`, launch keys `pa2-main` and `sa2-main`. Every time includes the prover's own check of the proof against the pinned keys. Single runs vary by about 30% with machine load.
 
-| Proof | Proof bytes | Prove (s) | Verify from bytes (s) | Peak memory (GiB) |
-|---|---:|---:|---:|---:|
-| payment 1x2 | 1,924,984 | 44.1 | 1.29 | 1.74 |
-| payment 2x2 | 2,120,751 | 51.1 | 1.60 | not remeasured |
-| payment 8x2 | 2,764,999 | 201.1 | 3.70 | 5.37 |
-| stake attestation | 1,798,994 | 31.9 | 0.81 | 1.2 to 1.6 |
-| bond creation, 1 input | 1,452,281 | 30.4 | 0.84 | 1.2 to 1.6 |
-| bond exit | 1,887,982 | 41.0 | 1.37 | 1.2 to 1.6 |
+| Proof | Proof bytes | CPU | NVIDIA GPU | Peak RAM | Verify (s) |
+|---|---:|---:|---:|---:|---:|
+| payment 1x2 | 1,924,984 | 25 to 42 s | 4 to 5 s | 1.5 to 1.7 GB on CPU, 0.5 to 0.6 GB with GPU | 1.29 |
+| payment 2x2 | 2,120,751 | 58 to 72 s | about 10 s | 2.5 GB on CPU | 1.60 |
+| payment 8x2 | 2,764,999 | 61 to 65 s | CPU (note 3) | 5.4 GB | 3.70 |
+| stake attestation | 1,798,994 | 31 to 36 s | CPU only | 1.4 GB | 0.81 |
+| bond creation, 1 input | 1,452,281 | about 30 s | CPU only | 1.2 to 1.6 GB | 0.84 |
+| bond exit | 1,887,982 | 35 to 39 s | CPU only | 1.4 GB | 1.37 |
 
-1. Payments ran as the wallet's prover runs them, with the proving key from its cache (loading it took 11 to 22 s more). The peak memory of the payments (1.74 and 5.37 GiB) and of the stake proofs (1.2 to 1.6 GB, with cached keys) was measured after the proof sizes, which did not change. The first proof of a prover session also builds the proving key, which takes minutes per shape.
-2. The shapes 1x1, 2x1, 3x2, 4x2 and 6x2 were not measured with this parameter set. The 8x2 proof took 98 s and 93 s with the release `pa2-prover` and the pinned key package (2026-12-07); the 201 s above is not explained yet.
-3. GPU proving of this format has not been measured.
-4. Security: 128 bits under the list-decoding bound of BCHKS25, which is not yet refereed, and about 117 bits under refereed bounds (`known-limitations.md`, 1.1). A later release can move to parameters proven under refereed bounds, or to smaller proofs (`roadmap.md`).
+1. The wallet ships three payment provers and uses the fastest one the computer supports: a CUDA build when an NVIDIA GPU of the RTX 20 series or newer is present, an AVX2 build on most CPUs, and a baseline build for older CPUs. The lower CPU times are Windows, the higher ones Linux.
+2. A 1x2 payment on the GPU uses 2.4 GB of video memory. The wallet starts the prover and loads the proving keys while you sign in, so the first payment is not slower than the next.
+3. An 8x2 payment does not fit in 6 GB of video memory, so the CUDA build proves it on the CPU.
+4. Verification is measured on the CPU of a node. Proof sizes are the same on every prover.
+5. Security: 128 bits under the list-decoding bound of BCHKS25, which is not yet refereed, and about 117 bits under refereed bounds (`known-limitations.md`, 1.1). A later release can move to parameters proven under refereed bounds, or to smaller proofs (`roadmap.md`).
 
 ### 7. Exchange integration
 
@@ -149,7 +155,7 @@ No. They keep mining those chains and add z0 through merged mining. A pool runs 
 For every z0 block, consensus requires the parent-chain coinbase used in the seal to pay 100% of its value to the z0 treasury address of that chain. Miners are paid in Z0. The treasury addresses are single-key addresses held by the project, and the protocol does not constrain how those funds are used.
 
 **How long until a deposit is safe?**
-About 20 blocks, roughly 20 minutes, when the wallet shows `final`. This should get shorter once staking checkpoints arrive (`exchanges.md` section 5).
+When the wallet shows `final`: 6 to 10 blocks, about 4 minutes, once at least 10% of the issued supply is staked in at least 16 bonds. Before that, and whenever stakers are offline, the chain runs on proof of work alone and an exchange counts confirmations (`exchanges.md` section 5).
 
 **What can an exchange or auditor see?**
 
@@ -164,9 +170,14 @@ Yes. The genesis block issues 1,890,000 Z0 to one output that the code names the
 |---|---:|---:|---|
 | Genesis premine (launch reserve) | 1,890,000 | 3.00% | one output in the genesis block, unlocked |
 | Founders' reward | 2,520,000 | 4.00% | 1,260,000 Z0 to each of two founders, paid per block over heights 1 to 3,153,600 (three years at 30 s): 0.39954338 Z0 per founder per block for the first 2,836,800 blocks, then 0.39954337 Z0. Each output has the reward maturity of 20,160 blocks |
-| Development share | 5,859,000 | 9.30% | 10% of the base subsidy of every block |
-| Staking budget | 17,577,000 | 27.90% | 30% of the base subsidy of every block, paid only against staking claims. Unclaimed budget is never issued |
+| Development share | about 3,027,855 | 4.81% | 10% of the base subsidy of every block for the first three years (heights 1 to 3,153,600), then 0 |
+| Staking budget | about 20,408,145 | 32.39% | 30% of the base subsidy of every block, 40% after the first three years, paid only against staking claims. Unclaimed budget is never issued |
 | Miners | 35,154,000 | 55.80% | 60% of the base subsidy of every block, plus rounding atoms and fees |
 | Total | 63,000,000 | 100.00% | |
 
-The three shares of the base subsidy are computed per block with floor rounding and the miner receives the rounding atoms, so the development and staking totals are slightly below the figures shown and the miner total slightly above. The base subsidy is 58,590,000 Z0 in total: 63,000,000 minus the premine and the founders' reward. The premine, the founders' reward and the development share together are 10,269,000 Z0, 16.30% of the cap. `issuance.md` has the schedule by height.
+The three shares of the base subsidy are computed per block with floor rounding and the miner receives the rounding atoms, so the development and staking totals are approximate and the miner total is slightly above the figure shown. The base subsidy is 58,590,000 Z0 in total: 63,000,000 minus the premine and the founders' reward. The premine, the founders' reward and the development share together are about 7,437,855 Z0, 11.81% of the cap. `issuance.md` has the schedule by height.
+
+**How does the block reward change over time?**
+It falls by 2% every 87,600 blocks, about once a month at 30 s blocks. It starts at 13.38 Z0 per block, is 10.50 Z0 after one year and 3.98 Z0 after five. There is no halving and no sudden step. About 24% of the cap exists after one year, 72% after five and 99% after twenty. The last block reward is paid about 72.5 years after launch.
+
+![z0 block reward and total supply over 30 years](img/emission.svg)

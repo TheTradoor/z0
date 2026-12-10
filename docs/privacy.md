@@ -126,7 +126,7 @@ Opt-in disclosure: a payment proof (`z0pay1...`, `wallet.md`) reveals one note's
 | --- | --- | --- |
 | epoch | 600 s | Each node re-picks its stem relay (one random OUTBOUND peer) and its mode every epoch; a relay that disconnects is replaced at once. |
 | fluff probability | 0.1 | Per node per epoch: a fluff node broadcasts the stem payments it receives. Expected stem length 1/0.1 = 10 hops. |
-| embargo | 30 s + Exp(mean 15 s), extra capped at 60 s | A node that sent a payment along the stem fluffs it itself if it has not seen it fluffed by then. |
+| embargo | 15 s + Exp(mean 3 s), extra capped at 12 s | A node that sent a payment along the stem fluffs it itself if it has not seen it fluffed by then. |
 | own payments | always stem | The origin never fluffs first (fluff only if it has no outbound peer). |
 
 * Stem messages are `NewStemPayment` (a new variant, so `NewPayment` keeps its fields and meaning:

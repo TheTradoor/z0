@@ -351,6 +351,40 @@ Read-only. One row per parent block that a best-chain z0 block's seal names: the
 | `treasury_amount` | What the parent coinbase pays the treasury, in the parent chain's base units; null for Quantus. |
 | `amount_source` | `coinbase`, or `from parent node` when the amount is not in z0 data (Quantus). |
 
+### 3.8 getmininginfo
+
+Read-only, no parameters. The next block of each family on the current tip: its target and the difficulty and hashrate that target stands for. For pool pages and monitoring.
+
+```json
+{"method": "getmininginfo", "params": {}}
+```
+
+```json
+{"result": {
+  "height": 123456,
+  "tip_time": 1796100000,
+  "families": [
+    {"family": "sha256d", "blocks": 41200, "target_hex": "<64 hex>", "expected_hashes": 9.0e16,
+     "difficulty": 2.1e7, "spacing_seconds": 90, "hashrate": 1.0e15},
+    {"family": "qpow", "blocks": 41100, "target_hex": "<64 hex>", "expected_hashes": 9.0e10,
+     "difficulty": 20.95, "spacing_seconds": 90, "hashrate": 1.0e9},
+    {"family": "scrypt", "blocks": 41156, "target_hex": "<64 hex>", "expected_hashes": 4.5e12,
+     "difficulty": 1047.6, "spacing_seconds": 90, "hashrate": 5.0e10}
+  ]
+}}
+```
+
+| Field | Meaning |
+|---|---|
+| `height`, `tip_time` | The tip the values are for. |
+| `family` | `sha256d`, `qpow` or `scrypt`, in the order of `getinfo`'s `family_names`. |
+| `blocks` | Blocks of this family on the best chain. |
+| `target_hex` | Target of the family's next block, big-endian (as `getblocktemplate` gives it). |
+| `expected_hashes` | Hashes expected per block at that target: 2^256 / (target + 1). The same unit as the pool's share `weight`. |
+| `difficulty` | `expected_hashes` / 2^32, the usual pool difficulty. |
+| `spacing_seconds` | The family's block spacing in force. |
+| `hashrate` | Hashes per second that find a block every `spacing_seconds` at this target: the network hashrate the difficulty is set for. |
+
 ## 4. Parent header feed
 
 ### 4.1 Rules

@@ -202,3 +202,21 @@ fn the_feed_takes_a_dogecoin_header_as_the_dogecoin_node_serialises_it() {
     assert_eq!(state["chains"][1]["tip_height"], 6_485_095);
     assert_eq!(state["chains"][1]["tip_hash"], display(info("doge", 6_485_095).0));
 }
+
+#[test]
+fn mining_info_gives_each_family_its_difficulty() {
+    let (node, _) = Node::open_with(&dir("mininginfo"), params()).unwrap();
+    let node = Mutex::new(node);
+    let r = call(&node, "getmininginfo", json!({}));
+    let fams = r["families"].as_array().unwrap();
+    assert_eq!(fams.len(), 3);
+    assert_eq!(r["height"], 0);
+    for f in fams {
+        let hashes = f["expected_hashes"].as_f64().unwrap();
+        assert!(hashes >= 1.0, "{f}");
+        assert!((f["difficulty"].as_f64().unwrap() * 4_294_967_296.0 - hashes).abs() <= hashes * 1e-12);
+        assert!(f["spacing_seconds"].as_u64().unwrap() > 0);
+        assert_eq!(f["target_hex"].as_str().unwrap().len(), 64);
+    }
+    assert_eq!(fams[2]["family"], "scrypt");
+}

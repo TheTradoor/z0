@@ -75,6 +75,10 @@
 //!   [{id, ticker, families, active, implemented, tip_height, tip_time, tip_age, max_tip_age,
 //!   fresh, pooled_headers, max_headers_per_block, feed_last_accepted, feed_last_refused}],
 //!   reasons: [text]}. `last_refused` and `feed_last_refused` are {time, age, reason} or null.
+//! * `getmininginfo` -> {height, tip_time, families: [{family, blocks, target_hex,
+//!   expected_hashes, difficulty, spacing_seconds, hashrate}]}: the next block of each family.
+//!   `expected_hashes` is the work of its target (2^256 / (target + 1)), `difficulty` that over
+//!   2^32, `hashrate` the hashes per second that find it every `spacing_seconds`.
 //! * `getanchorstate` -> {enabled, required_from, dev_qpow_unanchored, next_height, chains:
 //!   [{id, name, ticker, families, parent, cochild_aux_chain_id, active, implemented, tip_hash
 //!   (display order), tip_height, tip_time, next_bits, freshness_n, max_tip_age,
@@ -245,6 +249,11 @@ fn hex_param(p: &Value, k: &str) -> Result<Vec<u8>, String> {
 
 /// Most blocks one `getblocks` call returns.
 pub const MAX_GETBLOCKS: u64 = 500;
+
+/// A 256-bit value as a float (work and hashrates for display).
+fn to_f64(x: z0_mining::U320) -> f64 {
+    x.to_be_bytes().map_or(f64::INFINITY, |b| b.iter().fold(0.0, |a, &d| a * 256.0 + f64::from(d)))
+}
 
 fn family_name(f: ProofFamily) -> &'static str {
     match f {
@@ -1134,6 +1143,31 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
                 (peers.len() - outbound, outbound)
             });
             Ok(crate::stall::report(&node.lock().unwrap(), peers, now()))
+        }
+        Some("getmininginfo") => {
+            let n = node.lock().unwrap();
+            let c = n.chain();
+            let spacing = c.tip_family_spacing();
+            let families: Vec<Value> = c
+                .work_params()
+                .families
+                .iter()
+                .zip(c.tip_lanes())
+                .zip(spacing)
+                .map(|((f, l), secs)| {
+                    let hashes = to_f64(z0_mining::work::work(l.next_target));
+                    json!({
+                        "family": family_name(f.family),
+                        "blocks": l.blocks,
+                        "target_hex": l.next_target.to_be_bytes().map(hex::encode),
+                        "expected_hashes": hashes,
+                        "difficulty": hashes / 4_294_967_296.0,
+                        "spacing_seconds": secs,
+                        "hashrate": hashes / secs.max(1) as f64,
+                    })
+                })
+                .collect();
+            Ok(json!({"height": n.height(), "tip_time": c.tip_time(), "families": families}))
         }
         Some("submitblock") => (|| {
             let header = hex_param(&params, "header_hex")?;

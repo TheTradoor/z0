@@ -51,6 +51,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: python3 scripts/tests/test_pool_share.py
       - run: cargo test --locked --workspace --exclude z0-wallet-gui
       - run: cargo test --locked -p z0-node --features pqzk --lib
 

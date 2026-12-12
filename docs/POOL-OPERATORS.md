@@ -766,6 +766,8 @@ scripts/pool-share.sh --token-file <data_dir>/rpc-token --from 1000 --to 2000 --
 
 It reads the `getpoolshare` rows, asks the DigiByte, Litecoin and Dogecoin nodes `getblockheader` and the Quantus node `chain_getBlockHash` and its finalized head, and prints each row with its status (`matured`, `waiting`, `orphaned` or `unknown chain`) and the totals per pool and parent chain.
 
+For DigiByte, Litecoin and Dogecoin, a block stays `waiting` when the node reports warmup or returns an inconclusive header reply. The next run checks it again. A block-not-found reply or a confirmation count of -1 marks the block `orphaned`.
+
 | Option | Meaning |
 |---|---|
 | `--json` | Output as JSON |

@@ -20,7 +20,8 @@ use z0_wallet::{
     prepare_send, receive, record_pending, submit_suite, sync, KdfParams, NodeRpc, NoteRole, PreparedSend, SendRequest, Wallet, WalletError,
 };
 
-pub const T0: u64 = 1_900_000_000;
+// Wallet jobs use the wall clock. Keep the fixture genesis before their creation time.
+pub const T0: u64 = 1_700_000_000;
 pub const PASS: &[u8] = b"wallet flow passphrase";
 /// The fee of every test send: the standard `low` wallet tier (`z0_wallet::FEE_TIERS`).
 pub const FEE: u64 = 1_000;

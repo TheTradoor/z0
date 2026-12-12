@@ -470,6 +470,8 @@ pub struct SyncReport {
     /// Whether the wallet checked the header chain itself (light mode with the network's
     /// rules). False: the node was trusted for the chain.
     pub verified: bool,
+    /// The wallet held data of an earlier chain of the network and dropped it.
+    pub new_chain: bool,
     /// What the user should know: nodes that disagree, lag or served bad data, a public
     /// node used without header checks.
     pub warnings: Vec<String>,
@@ -530,7 +532,7 @@ const MIN_SECONDS_PER_BLOCK: u64 = 10;
 /// started again from a new genesis. A state that knows its genesis time compares it; an older
 /// state without one is on another chain when the node's chain is too young to have reached
 /// the scanned height.
-fn on_another_chain(scan: &crate::scan::ScanState, genesis_time: u64, now: u64) -> bool {
+pub(crate) fn on_another_chain(scan: &crate::scan::ScanState, genesis_time: u64, now: u64) -> bool {
     let Some(cursor) = scan.cursor() else { return false };
     if genesis_time == 0 {
         return false;
@@ -601,11 +603,10 @@ pub fn sync(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<SyncReport, Wa
     if on_another_chain(wallet.scan(), info.genesis_time, now_unix()) {
         // The network started again from a new genesis: nothing scanned so far is on it.
         report.rewound_blocks += wallet.scan().next_height();
-        let scan = wallet.scan_mut();
-        scan.reset();
-        scan.finalized = 0;
-        scan.anchor = 0;
+        wallet.scan_mut().start_new_chain(info.genesis_time);
+        report.new_chain = true;
     }
+    report.new_chain |= wallet.scan_mut().drop_before_genesis(info.genesis_time) > 0;
     if rpc.third_party() {
         report.warnings.push(UNVERIFIED_NODE.to_string());
     }

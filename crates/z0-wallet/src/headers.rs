@@ -63,6 +63,7 @@ pub struct LightRules {
     pub chain_id: [u8; 32],
     /// Blocks a reward note ages before it can be spent (the emission profile's).
     pub reward_maturity: u64,
+    pub genesis_time: u64,
 }
 
 impl LightRules {
@@ -76,6 +77,7 @@ impl LightRules {
             genesis_outputs: chain.ledger().genesis_body().reward_outputs.clone(),
             chain_id: params.chain().chain_id,
             reward_maturity: params.emission().reward_maturity_blocks,
+            genesis_time: params.genesis_time,
         })
     }
 
@@ -567,6 +569,12 @@ pub fn light_sync(wallet: &mut Wallet, servers: &mut [Server<'_>], rules: &Light
         return Err(WalletError::Format("the network rules are for another chain than this wallet".into()));
     }
     let mut report = SyncReport::default();
+    if crate::node::on_another_chain(wallet.scan(), rules.genesis_time, now) {
+        report.rewound_blocks += wallet.scan().next_height();
+        wallet.scan_mut().start_new_chain(rules.genesis_time);
+        report.new_chain = true;
+    }
+    report.new_chain |= wallet.scan_mut().drop_before_genesis(rules.genesis_time) > 0;
     let mut chain = match HeaderChain::restore(rules.clone(), &wallet.scan().headers) {
         Some(c) => c,
         None => HeaderChain::new(rules.clone()),
@@ -637,6 +645,9 @@ pub fn light_sync(wallet: &mut Wallet, servers: &mut [Server<'_>], rules: &Light
     }
     scan.finalized = reported.min(scanned_tip);
     scan.reward_maturity = rules.reward_maturity;
+    if rules.genesis_time != 0 {
+        scan.genesis_time = rules.genesis_time;
+    }
     let (expired, completed) = scan.settle_pending(scanned_tip);
     report.expired_pending = expired;
     report.completed_pending = completed;

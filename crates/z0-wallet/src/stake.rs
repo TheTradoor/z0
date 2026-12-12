@@ -2092,6 +2092,25 @@ pub fn daemon_log_path(wallet_path: &Path) -> PathBuf {
     sibling(wallet_path, "staking-log")
 }
 
+/// Move the staking journals of an earlier chain of the network (signing and vote journals,
+/// registration queue, daemon log) into `<wallet>.previous-chain-<n>/`. The keystore stays.
+/// Returns the folder when anything was moved.
+pub fn set_aside_chain_files(wallet_path: &Path) -> std::io::Result<Option<PathBuf>> {
+    let files: Vec<PathBuf> = [journal_path(wallet_path), daemon_log_path(wallet_path), wallet_path.with_extension("votes"), wallet_path.with_extension("votes.lock"), wallet_path.with_extension("registrations")]
+        .into_iter()
+        .filter(|f| f.exists())
+        .collect();
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let dir = (1..).map(|n| sibling(wallet_path, &format!("previous-chain-{n}"))).find(|d| !d.exists()).expect("a free name");
+    std::fs::create_dir_all(&dir)?;
+    for f in files {
+        std::fs::rename(&f, dir.join(f.file_name().expect("a file name")))?;
+    }
+    Ok(Some(dir))
+}
+
 fn sibling(wallet_path: &Path, ext: &str) -> PathBuf {
     let mut name = wallet_path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(format!(".{ext}"));
@@ -2306,6 +2325,24 @@ pub fn menu_for(open: bool) -> (Vec<u64>, Vec<u64>) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn journals_of_an_earlier_chain_are_set_aside_and_the_keystore_stays() {
+        let d = std::env::temp_dir().join(format!("z0-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let w = d.join("w.json");
+        assert!(set_aside_chain_files(&w).unwrap().is_none());
+        for f in [keystore_path(&w), journal_path(&w), daemon_log_path(&w), w.with_extension("votes"), w.with_extension("registrations")] {
+            std::fs::write(f, "x").unwrap();
+        }
+        let dir = set_aside_chain_files(&w).unwrap().unwrap();
+        assert_eq!(dir, d.join("w.json.previous-chain-1"));
+        assert!(keystore_path(&w).exists());
+        assert!(!journal_path(&w).exists() && !w.with_extension("votes").exists() && !w.with_extension("registrations").exists());
+        assert!(dir.join("w.json.stakesign").exists() && dir.join("w.registrations").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
     use super::*;
 
     #[test]

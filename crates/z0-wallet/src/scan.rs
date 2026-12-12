@@ -645,6 +645,30 @@ impl ScanState {
         before - self.next_height()
     }
 
+    /// Forget everything learned on an earlier chain of the network (it started again from a
+    /// new genesis): blocks, notes, sends, queued sends and jobs. Only the keys, kept outside
+    /// the scan state, carry over.
+    pub fn start_new_chain(&mut self, genesis_time: u64) {
+        *self = ScanState { genesis_time, ..ScanState::default() };
+    }
+
+    /// Drop sends, queued sends and jobs made before the chain's genesis: they belong to an
+    /// earlier chain of the network. Returns how many were dropped.
+    pub fn drop_before_genesis(&mut self, genesis_time: u64) -> usize {
+        // An hour of slack for a clock that was a little behind.
+        let old = |t: u64| t != 0 && t.saturating_add(3600) < genesis_time;
+        if genesis_time == 0 {
+            return 0;
+        }
+        let before = self.pending.len() + self.sent.len() + self.queued_sends.len() + self.jobs.len() + self.transfer_requests.len();
+        self.pending.retain(|p| !old(p.created_unix));
+        self.sent.retain(|p| !old(p.created_unix));
+        self.queued_sends.retain(|q| !old(q.created_unix));
+        self.jobs.retain(|_, j| !old(j.created_unix));
+        self.transfer_requests.retain(|_, r| !old(r.created_unix));
+        before - (self.pending.len() + self.sent.len() + self.queued_sends.len() + self.jobs.len() + self.transfer_requests.len())
+    }
+
     /// Forget all blocks and notes (a rescan from genesis finds them again). Pending sends and
     /// learned nullifiers are kept; pending sends are no longer considered mined.
     pub fn reset(&mut self) {
@@ -858,6 +882,30 @@ mod tests {
         s.finalized = 20;
         s.settle_pending(26);
         assert!(s.witness_sets.is_empty());
+    }
+
+    #[test]
+    fn an_earlier_chain_is_forgotten_and_a_fresh_wallet_is_left_alone() {
+        let genesis = 1_797_033_600;
+        let send = |id: &str, t: u64| -> PendingSpend {
+            serde_json::from_str(&format!(r#"{{"id":"{id}","inputs":[],"nullifiers":[],"outputs":[],"amount":1,"fee":1,"change":0,"to":"x","reference_height":1,"valid_until_height":90,"created_unix":{t}}}"#)).unwrap()
+        };
+        let mut s = ScanState { birthday: 9, finalized: 56, ..ScanState::default() };
+        s.pending = vec![send("old", genesis - 86_400), send("new", genesis + 60)];
+        s.queued_sends.push(QueuedSend { created_unix: genesis - 86_400, ..QueuedSend::default() });
+        assert_eq!(s.drop_before_genesis(genesis), 2);
+        assert_eq!(s.pending.len(), 1);
+        assert_eq!(s.pending[0].id, "new");
+        assert_eq!(s.drop_before_genesis(genesis), 0);
+
+        s.start_new_chain(genesis);
+        assert_eq!(s, ScanState { genesis_time: genesis, ..ScanState::default() });
+
+        let mut fresh = ScanState::default();
+        fresh.pending.push(send("now", genesis + 3600));
+        let before = fresh.clone();
+        assert_eq!(fresh.drop_before_genesis(genesis), 0);
+        assert_eq!(fresh, before);
     }
 
     #[test]

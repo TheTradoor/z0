@@ -56,8 +56,9 @@ fn check_document_linking(path: &str, page: &str, badge: &str, hosts: &[&str]) {
         assert!(page.contains(&format!(">{label}</a>")), "{path}: nav {label}");
     }
     if badge.is_empty() {
-        // Main stays clean: no badge, no network label in the header.
-        assert!(!page.contains("class=\"badge"), "{path}: main shows no badge");
+        // Main stays clean: no badge, no network label in the header (pool tags are fine).
+        let header = page.split("class=\"badge ").skip(1).any(|r| !r.starts_with("pool"));
+        assert!(!header, "{path}: main shows no badge");
     } else {
         assert!(page.contains(&format!(">{badge}</span>")), "{path}: profile badge {badge}");
     }
@@ -704,10 +705,10 @@ fn blocks_show_transactions_and_the_pool() {
     assert!(home.contains("<th>Pool</th>"));
     assert!(z0_explorer::parse_pool_names(r#"{"pools": [{"name": "x"}]}"#).is_err());
 
-    // Without pool names: no Pool column.
+    // Without pool names the column stays, named from coinbase tags, never from the config.
     let (plain, _) = explorer(&chain, History::memory());
     let page = html(&plain, "/blocks", "");
-    assert!(!page.contains("<th>Pool</th>") && page.contains("Transactions"));
+    assert!(page.contains("<th>Pool</th>") && page.contains("Transactions") && !page.contains("Second Pool"));
 }
 
 #[test]

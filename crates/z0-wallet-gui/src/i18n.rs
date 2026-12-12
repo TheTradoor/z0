@@ -222,10 +222,10 @@ fn entries(po: &str) -> Vec<(String, String)> {
         s.clear();
     };
     for line in po.lines().map(str::trim) {
-        if line.starts_with("msgid ") {
+        if let Some(v) = line.strip_prefix("msgid ") {
             flush(&mut id, &mut s, skip, &mut out);
             skip = false;
-            id = unquote(&line[6..]);
+            id = unquote(v);
             field = Some(true);
         } else if line.starts_with("msgid_plural") || line.starts_with("msgctxt") {
             skip = true;

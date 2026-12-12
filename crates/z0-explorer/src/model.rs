@@ -410,19 +410,26 @@ impl Explorer {
         }))
     }
 
-    /// Block rows with `transactions` (payments and stake transactions) and, when pool names are
-    /// configured, `pool`: the pool whose payout address the block pays, `Solo` for any other
-    /// address, null when the node does not say.
+    /// Block rows with `transactions` (payments and stake transactions) and `pool`: the name the
+    /// pool writes into the parent coinbase, else the configured pool whose payout address the
+    /// block pays, `Solo` for any other address, null when the node does not say.
     fn tag_blocks(&self, blocks: &Value) -> Value {
         let mut rows: Vec<Value> = blocks.as_array().cloned().unwrap_or_default();
         for r in &mut rows {
             r["transactions"] = json!(u(&r["payments"]) + u(&r["stake"]));
         }
-        if self.pool_names.is_empty() || rows.is_empty() {
+        if rows.is_empty() {
             return Value::Array(rows);
         }
         let heights: Vec<u64> = rows.iter().map(|r| u(&r["height"])).collect();
         let (lo, hi) = (*heights.iter().min().unwrap(), *heights.iter().max().unwrap());
+        let mut tags: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+        let headers = self.opt("getheaders", json!({"from": lo.max(1), "count": (hi - lo.max(1) + 1).min(500)}));
+        for x in headers["headers"].as_array().into_iter().flatten() {
+            if let (Some(h), Some(name)) = (x["height"].as_u64(), x["seal"].as_str().and_then(coinbase_pool)) {
+                tags.insert(h, name);
+            }
+        }
         let share = self.opt("getpoolshare", json!({"from_height": lo, "to_height": hi}));
         let mut paid: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
         for x in share["rows"].as_array().into_iter().flatten() {
@@ -434,6 +441,10 @@ impl Explorer {
         let names = self.pool_long_names();
         for r in &mut rows {
             let h = u(&r["height"]);
+            if let Some(name) = tags.get(&h) {
+                r["pool"] = json!(name);
+                continue;
+            }
             r["pool"] = match paid.get(&h) {
                 Some(a) => json!(names.iter().find(|(_, l)| l == a).map_or("Solo", |(n, _)| n.as_str())),
                 None if known && h > 0 => json!("Solo"),
@@ -956,8 +967,72 @@ impl MainnetHint for EmissionParams {
     }
 }
 
+/// The pool name in a block seal's parent coinbase: the text a pool writes into its scriptSig,
+/// such as `/z0-pool/solopool.site/` (solopool.site) or `/miners.science/`. Our own pool's bare
+/// `/z0-pool/` is "z0 pool". None for a Quantus seal or a coinbase without readable text.
+pub(crate) fn coinbase_pool(seal_hex: &str) -> Option<String> {
+    use z0_mining::btc::{Tx, TxForm};
+    let bytes = crate::addr::unhex(seal_hex)?;
+    let aux = match z0_mining::Seal::from_bytes(&bytes)? {
+        z0_mining::Seal::AuxPow(a) | z0_mining::Seal::ScryptAuxPow(a) => a,
+        z0_mining::Seal::Qpow(_) => return None,
+    };
+    let tx = [TxForm::Segwit, TxForm::Dogecoin, TxForm::Legacy].into_iter().find_map(|f| Tx::from_bytes(&aux.coinbase_tx, f).ok())?;
+    pool_tag(&tx.inputs.first()?.script_sig)
+}
+
+fn pool_tag(script: &[u8]) -> Option<String> {
+    // The merge-mining commitment holds 32 random bytes that can look like text.
+    let mut raw = script.to_vec();
+    if let Some(at) = raw.windows(4).position(|w| w == [0xfa, 0xbe, 0x6d, 0x6d]) {
+        raw.drain(at..(at + 44).min(raw.len()));
+    }
+    let word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b' ');
+    let mut best: &[u8] = &[];
+    for start in (0..raw.len()).filter(|&i| raw[i] == b'/') {
+        let (mut i, mut end) = (start + 1, None);
+        loop {
+            let seg = raw[i..].iter().take_while(|&&b| word(b)).count();
+            if seg < 2 || raw.get(i + seg) != Some(&b'/') {
+                break;
+            }
+            i += seg + 1;
+            end = Some(i);
+        }
+        if let Some(end) = end.filter(|&e| e - start > best.len()) {
+            best = &raw[start..end];
+        }
+    }
+    let text = if best.is_empty() {
+        let run = raw.split(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))).filter(|r| r.len() >= 4 && r.ends_with(b"/")).max_by_key(|r| r.len())?;
+        String::from_utf8_lossy(run).into_owned()
+    } else {
+        String::from_utf8_lossy(best).into_owned()
+    };
+    let parts: Vec<&str> = text.split('/').map(str::trim).filter(|p| !p.is_empty()).collect();
+    let name = match parts.as_slice() {
+        [] => return None,
+        ["z0-pool"] => "z0 pool",
+        [.., last] if parts.len() > 1 && parts[0] == "z0-pool" => last,
+        [first, ..] => first,
+    };
+    Some(name.chars().take(32).collect())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pool_names_come_from_the_coinbase_text() {
+        let sig = |text: &str| [&[3u8, 0x40, 0x3c, 0x7a, 0x01, 0x2a, 0x47, 0x01][..], text.as_bytes(), &[0, 1, 2]].concat();
+        assert_eq!(pool_tag(&sig("/z0-pool/solopool.site/")).as_deref(), Some("solopool.site"));
+        assert_eq!(pool_tag(&sig("/z0-pool/")).as_deref(), Some("z0 pool"));
+        assert_eq!(pool_tag(&sig("/miners.science/")).as_deref(), Some("miners.science"));
+        assert_eq!(pool_tag(&sig("mmU/")).as_deref(), Some("mmU"));
+        assert_eq!(pool_tag(&[3, 0x40, 0x3c, 0x7a, 1, 2]), None);
+        let commitment = hex::decode("04bc3e7901fabe6d6dbd7ebfaa3a20ea655a13e5d7096c3ee06ec7218f45534385043e76372f10105e04000000000000002f7a302d706f6f6c2f0000190f05020000").unwrap();
+        assert_eq!(pool_tag(&commitment).as_deref(), Some("z0 pool"));
+    }
+
     use super::*;
 
     #[test]

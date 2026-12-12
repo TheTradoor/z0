@@ -109,8 +109,18 @@ def check(row):
     chain, h = row["parent_chain"], row["parent_hash"]
     if chain in ("DGB", "DOGE", "LTC"):
         r = parent(chain, "getblockheader", [h])
-        c = (r.get("result") or {}).get("confirmations", -1)
-        if c < 0:
+        if not isinstance(r, dict):
+            return {"status": "waiting"}
+        error = r.get("error")
+        if error is not None:
+            # getblockheader uses -5 for a missing block. A node in warmup cannot answer yet.
+            missing = isinstance(error, dict) and error.get("code") == -5
+            return {"status": "orphaned" if missing else "waiting"}
+        header = r.get("result")
+        c = header.get("confirmations") if isinstance(header, dict) else None
+        if type(c) is not int or c < -1:
+            return {"status": "waiting"}
+        if c == -1:
             return {"status": "orphaned"}
         return {"status": "matured" if c >= maturity[chain] else "waiting", "confirmations": c, "maturity": maturity[chain]}
     if chain == "QTC":

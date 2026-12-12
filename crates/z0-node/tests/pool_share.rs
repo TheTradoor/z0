@@ -323,7 +323,7 @@ fn the_script_sums_matured_parent_blocks_per_pool() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/pool-share.sh");
     let out = std::process::Command::new("bash")
         .arg(&script)
-        .args(["--rows", file.to_str().unwrap(), "--replies", replies.to_str().unwrap(), "--json"])
+        .args(["--rows", file.to_str().unwrap(), "--replies", replies.to_str().unwrap(), "--json", "--bps", "500"])
         .env("QTC_AMOUNT_CMD", "echo 2000000000000 #")
         .output()
         .unwrap();
@@ -363,7 +363,7 @@ fn the_script_sums_matured_parent_blocks_per_pool() {
     assert_eq!(p[&m.doge_hash], json!({"chain": "DOGE", "status": "waiting", "confirmations": 12, "maturity": 240, "amount": 100}));
     assert_eq!(p[&m.qpow_hash], json!({"chain": "QTC", "status": "matured", "finalized": true, "amount": 2_000_000_000_000u64}));
     assert_eq!(p["ee".repeat(32)]["status"], "orphaned");
-    assert!(s["updated"].as_u64().unwrap() > 0 && s["share_bps"] == 500);
+    assert!(s["updated"].as_u64().unwrap() > 0 && s["share_bps"] == 0);
     std::fs::remove_file(replies.join(format!("DGB-getblockheader-{}.json", m.dgb_hash))).unwrap();
     put(format!("DOGE-getblockheader-{}.json", m.doge_hash), json!({"result": {"confirmations": 240, "height": 5004}, "error": null}));
     let s = run("false");

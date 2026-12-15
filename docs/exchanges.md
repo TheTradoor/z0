@@ -1,8 +1,24 @@
 # Exchange integration guide
 
-Status: this guide describes the release candidate. The public mainnet has not started, and the test network can be reset. Payment proofs are zero-knowledge proofs whose open cryptographic questions are listed in docs/privacy.md and docs/known-limitations.md.
+Status: z0 mainnet has been live since 12 December 2026, 00:00 UTC. Payment proofs are zero-knowledge proofs whose open cryptographic questions are listed in docs/privacy.md and docs/known-limitations.md.
+
+
+| | |
+|---|---|
+| Network | `z0-main` |
+| Mainnet launch | 12 December 2026, 00:00 UTC |
+| Chain id | `7a302d6d61696e00000000000000000000000000000000000000000000000000` |
+| Block time | 30 s, three proof-of-work families |
+| Smallest unit | 1 Z0 = 100,000,000 atoms (8 decimals) |
+| Maximum supply | 63,000,000 Z0 |
+| Coinbase maturity | 20,160 blocks (7 days) |
+| Address prefix | `z01` |
+| Ports | RPC 9930, P2P 9931 |
+| Proof compression | Phase I pending |
+| Docker | https://github.com/z0-Network/z0-Docker |
 
 This guide covers deposits, withdrawals, confirmations, proofs and supply checks for an exchange, a payment processor or a pool. Everything runs on your own machines: a z0 node and a wallet server. No third-party server is involved.
+
 
 ## 1. Components
 
@@ -153,12 +169,6 @@ Mining payouts go to the wallet's normal address. Coinbase openings are public: 
 
 A pool should call `validate_address` when a miner logs in and refuse an address with `payable: false` there, so that no balance builds up for an address the pool cannot pay. Pay under a `request_id` per payout: after a restart of the wallet server the id answers for the job that was under way (section 4).
 
-## Open questions
-
-1. Measured withdrawal times on the hardware exchanges will use, per payment shape, for the mainnet proof suite.
-2. Checkpoint finality to replace depth finality.
-3. A memo field: not planned. Subaddresses replace it.
-4. TLS for the wallet server when it is not on the same host as its client.
 
 ## Short deposit addresses
 
